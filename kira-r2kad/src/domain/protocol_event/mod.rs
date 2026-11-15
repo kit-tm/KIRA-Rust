@@ -9,6 +9,8 @@ pub use forwarding::{
     PathIdTableUpdate,
 };
 
+#[doc(inline)]
+pub use crate::use_cases::northbound::NorthboundRequest;
 use crate::{
     domain::{
         protocol_message::{
@@ -38,6 +40,9 @@ pub enum Input {
     Debug(DebugEvent),
     /// Some underlay connections where changed.
     UnderlayUpdate(UnderlayNeighborUpdate),
+    /// Request of an overlay application (e.g., the DHT module) via the
+    /// [northbound interface](crate::use_cases::northbound).
+    Northbound(NorthboundRequest),
     ///// Failed to send a requested [ProtocolMessage].
     //SendFailed(ProtocolMessage, UnderlayNeighborId),
 }
@@ -76,6 +81,7 @@ impl From<Input> for UseCaseEvent {
                 Self::InjectMessage(nonce, data)
             }
             Input::UnderlayUpdate(up) => Self::UnderlayUpdate(up),
+            Input::Northbound(request) => Self::Northbound(request),
         }
     }
 }

@@ -225,6 +225,7 @@ where
             debug: api_rx,
             protocol_input: pm_receiver_rx,
             underlay: underlay_rx,
+            northbound: None,
         };
 
         let tx_channels = R2KadOutputChannels {
@@ -236,6 +237,24 @@ where
     }
 }
 impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
+    /// Connects a receiver of [northbound interface](kira_r2kad::use_cases::northbound)
+    /// requests of overlay applications (e.g. the DHT module).
+    pub fn with_northbound(mut self, receiver: channels::NorthboundReceiver) -> Self {
+        self.rx_channels.northbound = Some(receiver);
+        self
+    }
+
+    /// Serves the [northbound interface](kira_r2kad::use_cases::northbound) via the
+    /// [varlink service](crate::varlink) `edu.kit.tm.telematics.kira`.
+    ///
+    /// The service runs on a dedicated thread.
+    #[cfg(feature = "varlink")]
+    pub fn serve_varlink(self, config: crate::varlink::VarlinkConfig) -> std::io::Result<Self> {
+        let (sender, receiver) = crate::varlink::channel();
+        crate::varlink::spawn(config, sender)?;
+        Ok(self.with_northbound(receiver))
+    }
+
     /// Create a new [Kira] instance.
     ///
     /// This instance can be started using [Kira::start].

@@ -1,0 +1,65 @@
+# Northbound interface of the KIRA routing daemon.
+#
+# Provides what overlay applications, especially the DHT module, require from KIRA.
+#
+# NodeIDs and keys are hexadecimal strings of 28 characters (112 bit).
+# Messages of overlay applications are sent via the fast-forwarding tier
+# to the IPv6 address of a contact.
+#
+# NOTE: Currently, only sending to existing nodes is supported;
+interface edu.kit.tm.telematics.kira
+
+# An overlay contact of the routing table.
+type Contact (
+  # NodeID of the contact.
+  node_id: string,
+  # IPv6 address of the contact reachable via the fast-forwarding tier.
+  address: string,
+  # Whether the contact is currently valid (reachable).
+  valid: bool,
+  # Overlay path from this node to the contact.
+  # Starts with an underlay neighbor and ends with the contact.
+  path: []string
+)
+
+# Kind of a contact notification.
+type ContactEventKind (valid, invalid, removed, replaced)
+
+# Contact notification (KIRA-3).
+type ContactEvent (
+  kind: ContactEventKind,
+  # The affected contact. For `replaced` this is the new contact.
+  contact: Contact,
+  # For `replaced` only: the contact that has been replaced by `contact`.
+  replaced: ?Contact
+)
+
+# NodeID and IPv6 address of this node.
+method GetNodeId() -> (node_id: string, address: string)
+
+# Up to `n` valid contacts strictly ordered by XOR distance to `key`.
+# This node itself is never part of the result.
+method Closest(key: string, n: int) -> (contacts: []Contact)
+
+# The next overlay hop towards `key`.
+# `next_hop` is null if this node is the closest node to `key` (root).
+method NextHop(key: string) -> (next_hop: ?Contact)
+
+# The contact with the given NodeID; null if it is unknown.
+method GetContact(node_id: string) -> (contact: ?Contact)
+
+# Subscribe to contact notifications. Must be called with `more`.
+# If `initial` is set, a `valid` event is sent for every currently valid contact first.
+method MonitorContacts(initial: bool) -> (event: ContactEvent)
+
+# The given NodeID or key is malformed.
+error InvalidNodeId (node_id: string)
+
+# An argument is out of range.
+error InvalidArgument (argument: string)
+
+# The method has to be called with the `more` flag.
+error ExpectedMore ()
+
+# The routing daemon is not able to answer the request.
+error Unavailable ()

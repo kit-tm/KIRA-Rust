@@ -118,6 +118,13 @@ struct Args {
 
     #[arg(short, long, env = "KIRAD_FORMAT", value_enum, default_value_t)]
     format: R2KadMessageFormat,
+
+    /// Varlink address of the northbound interface (`edu.kit.tm.telematics.kira`),
+    /// e.g. `unix:/run/edu.kit.tm.telematics.kira` or `tcp:[::1]:12345`.
+    /// Use `none` to disable the service.
+    #[cfg(feature = "varlink")]
+    #[arg(long, env = "KIRAD_VARLINK", default_value = kira_lib::varlink::DEFAULT_ADDRESS)]
+    varlink: String,
 }
 
 #[tokio::main]
@@ -326,6 +333,17 @@ async fn main() {
         .build();
 
     let kira = Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender);
+    #[cfg(feature = "varlink")]
+    let kira = if args.varlink == "none" {
+        kira
+    } else {
+        kira.serve_varlink(kira_lib::varlink::VarlinkConfig {
+            address: args.varlink,
+            ip_prefixes,
+            ..Default::default()
+        })
+        .expect("spawning varlink service failed")
+    };
     let mut kira = tokio::task::Builder::new()
         .name("KIRA main loop")
         .spawn(kira.start())

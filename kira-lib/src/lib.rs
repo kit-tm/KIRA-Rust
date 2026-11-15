@@ -28,6 +28,8 @@
 //! - **`format-json`**  —  Protocol Message Format support: Json
 //! - **`api`**  —  API REST service for accessing the DHT and inspecting internal data structures
 //! - **`swagger_doc`**  —  Swagger documentation of the API service.
+//! - **`varlink`**  —  [Varlink](https://varlink.org) service
+//!   [`edu.kit.tm.telematics.kira`](./varlink/edu.kit.tm.telematics.kira.varlink)
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -39,6 +41,8 @@ pub mod format;
 pub mod io;
 pub mod kira;
 pub mod underlay;
+#[cfg(feature = "varlink")]
+pub mod varlink;
 
 #[doc(inline)]
 pub use kira::Kira;

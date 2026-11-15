@@ -28,7 +28,10 @@ use kira_r2kad::domain::{
     UnderlayNeighborDestination,
     UnderlayNeighborId,
     UnderlayNeighborUpdate,
-    protocol_event::DebugEvent,
+    protocol_event::{
+        DebugEvent,
+        NorthboundRequest,
+    },
 };
 pub use kira_r2kad::{
     Input,
@@ -57,6 +60,10 @@ pub type DebugReceiver = Receiver<DebugEvent>;
 /// constructed using [crate::underlay::observe_underlay].
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::UnderlayUpdate] events.
 pub type UnderlayReceiver = Receiver<UnderlayNeighborUpdate>;
+/// [Receiver] of [NorthboundRequests](NorthboundRequest) of overlay applications.
+///
+/// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::Northbound] events.
+pub type NorthboundReceiver = Receiver<NorthboundRequest>;
 
 /// [Sender] of [ProtocolMessages](ProtocolMessage)  to an [UnderlayNeighborDestination].
 ///
@@ -75,6 +82,8 @@ pub struct R2KadInputChannels {
     pub debug: DebugReceiver,
     pub protocol_input: MessageReceiver,
     pub underlay: UnderlayReceiver,
+    /// Requests of overlay applications (optional).
+    pub northbound: Option<NorthboundReceiver>,
 }
 
 /// Instance output channels.
@@ -98,6 +107,9 @@ pub(super) async fn input_fan_in(input_channels: &mut R2KadInputChannels) -> Opt
         Some((msg, src_ulnid)) = input_channels.protocol_input.recv() => {
             Input::Message(msg, src_ulnid)
         }
+        Some(request) = recv_optional(&mut input_channels.northbound) => {
+            Input::Northbound(request)
+        }
         Some(api) = input_channels.debug.recv() => {
             Input::Debug(api)
         }
@@ -105,6 +117,14 @@ pub(super) async fn input_fan_in(input_channels: &mut R2KadInputChannels) -> Opt
     };
 
     Some(input)
+}
+
+/// Receives from an optional channel. Returns [None] immediately if there is no channel.
+async fn recv_optional<T>(receiver: &mut Option<Receiver<T>>) -> Option<T> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => None,
+    }
 }
 
 /// Distributes all [Output] events by an [OutputReceiver] to the dedicated [output
