@@ -253,6 +253,16 @@ async fn main() {
         "Starting node..."
     );
 
+    // Refuse to start before touching the system if another kirad already serves the
+    // varlink address, e.g. a second instance on the same host.
+    #[cfg(feature = "varlink")]
+    if args.varlink != "none"
+        && let Err(e) = kira_lib::varlink::ensure_address_unused(&args.varlink)
+    {
+        tracing::error!(error = %e, "Refusing to start");
+        std::process::exit(1);
+    }
+
     let excluded_interfaces = args.excluded_interfaces.map_or_else(
         // DEFAULT: ignore loopback
         || HashSet::from([NonZeroU32::new(1).unwrap().into()]),
@@ -342,7 +352,10 @@ async fn main() {
             ip_prefixes,
             ..Default::default()
         })
-        .expect("spawning varlink service failed")
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "Starting varlink service failed");
+            std::process::exit(1);
+        })
     };
     let mut kira = tokio::task::Builder::new()
         .name("KIRA main loop")

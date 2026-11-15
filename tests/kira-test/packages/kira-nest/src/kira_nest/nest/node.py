@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -184,13 +185,18 @@ class KIRANode(Node):
     ) -> Popen:
         """Starts kirad in the node's namespace.
 
-        With `append`, the log file is continued (e.g., on a restart) instead of truncated.
+        With `append`, the log file is continued (e.g., on a restart) instead
+        of truncated.
         """
         env_vars = os.environ.copy()
         env_vars["RUST_LOG_STYLE"] = "never"
         env_vars["NO_COLOR"] = "1"
         env_vars["RUST_LOG"] = env_vars.get("RUST_LOG", "info")
         env_vars["RUST_BACKTRACE"] = "1"
+        # All nodes share the host's file system:
+        # A socket file would be claimed by a single node.
+        # _Abstract sockets_ are scoped per network namespace.
+        env_vars["KIRAD_VARLINK"] = "unix:@edu.kit.tm.telematics.kira"
 
         arg: str = " ".join(args)
         with (
@@ -231,10 +237,8 @@ class KIRANode(Node):
         signals = (signal.SIGKILL,) if kill else (signal.SIGTERM, signal.SIGKILL)
         for sig in signals:
             for pid in self.kirad_pids():
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if not self.kirad_pids():

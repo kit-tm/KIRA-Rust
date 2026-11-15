@@ -97,10 +97,31 @@ impl Default for VarlinkConfig {
     }
 }
 
+/// Fails if a varlink service is already listening on `address`.
+///
+/// The listener of the [varlink] crate silently replaces an existing socket file, so
+/// a second kirad on the same host would otherwise steal the socket of a running one.
+/// Stale socket files (nobody answering) are fine; they are replaced on startup.
+///
+/// Note: two services starting at the same time may both pass the check.
+pub fn ensure_address_unused(address: &str) -> std::io::Result<()> {
+    if varlink::Connection::with_address(address).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("a varlink service is already running on {address}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Spawns the varlink service on a dedicated thread.
 ///
 /// The thread runs until the listener fails.
+///
+/// Returns an [AddrInUse](std::io::ErrorKind::AddrInUse) error if a varlink service
+/// already answers on the configured address (see [ensure_address_unused]).
 pub fn spawn(config: VarlinkConfig, requests: NorthboundSender) -> std::io::Result<JoinHandle<()>> {
+    ensure_address_unused(&config.address)?;
     std::thread::Builder::new()
         .name("KIRA varlink".to_string())
         .spawn(move || {
