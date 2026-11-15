@@ -1,7 +1,7 @@
 use std::{
     cmp::Ordering,
-    fmt,
     fmt::{
+        self,
         Debug,
         Formatter,
         LowerHex,
@@ -509,15 +509,33 @@ impl BitXor for &NodeId {
     }
 }
 
-impl FromStr for NodeId {
-    type Err = std::num::ParseIntError;
+/// Error of parsing a [NodeId] from a hexadecimal string, see [NodeId::from_str].
+#[derive(Debug, Clone, PartialEq, Eq, Display, Error)]
+pub enum ParseNodeIdError {
+    /// The string is empty or not a hexadecimal number.
+    #[display("Invalid hexadecimal NodeId: {_0}")]
+    InvalidHex(std::num::ParseIntError),
+    /// The value doesn't fit into [NodeId::BITS].
+    #[display("NodeId exceeds {} bits", NodeId::BITS)]
+    TooLong,
+}
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let hex_str = s.trim().to_lowercase();
-        match u128::from_str_radix(&hex_str, 16) {
-            Ok(value) => Ok(NodeId::from(value)),
-            Err(e) => Err(e),
+impl FromStr for NodeId {
+    type Err = ParseNodeIdError;
+
+    /// Parses a [NodeId] from a hexadecimal string (case-insensitive, without `0x` prefix).
+    ///
+    /// Unlike [`NodeId::from::<u128>`](NodeId::from), this never panics: values wider than
+    /// [NodeId::BITS] are rejected with [ParseNodeIdError::TooLong].
+    fn from_str(hex_str: &str) -> Result<Self, Self::Err> {
+        let value = u128::from_str_radix(hex_str.trim(), 16).map_err(|e| match e.kind() {
+            std::num::IntErrorKind::PosOverflow => ParseNodeIdError::TooLong,
+            _ => ParseNodeIdError::InvalidHex(e),
+        })?;
+        if value > Self::MAX_UVAL {
+            return Err(ParseNodeIdError::TooLong);
         }
+        Ok(Self { node_id: value })
     }
 }
 

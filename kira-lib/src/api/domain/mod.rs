@@ -1,8 +1,6 @@
-use std::{
-    num::ParseIntError,
-    str::FromStr,
-};
+use std::str::FromStr;
 
+use kira_r2kad::domain::ParseNodeIdError;
 use serde::{
     Deserialize,
     Serialize,
@@ -28,7 +26,7 @@ impl From<kira_r2kad::domain::NodeId> for NodeId {
 }
 
 impl TryFrom<NodeId> for kira_r2kad::domain::NodeId {
-    type Error = ParseIntError;
+    type Error = ParseNodeIdError;
 
     fn try_from(value: NodeId) -> Result<Self, Self::Error> {
         Self::from_str(value.node_id.as_str())
