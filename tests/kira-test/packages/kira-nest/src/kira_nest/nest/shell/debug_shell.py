@@ -197,6 +197,7 @@ class DebugShell[T](Cmd):
     def do_exec(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
         cmd = args.cmd
+        print(cmd)
 
         p = node.exec(cmd, logfile=sys.stdout)
         exit_code = p.wait()
@@ -753,7 +754,9 @@ class DebugShell[T](Cmd):
 
     @property
     def _stop_parser(self) -> argparse.ArgumentParser:
-        return self._daemon_parser("Stops kirad of the node (links stay up).", kill=True)
+        return self._daemon_parser(
+            "Stops kirad of the node (links stay up).", kill=True
+        )
 
     @with_argparser("_stop_parser")
     def do_stop(self, args: argparse.Namespace) -> None:
@@ -1294,7 +1297,6 @@ class DebugShell[T](Cmd):
             self.cmdqueue.extend(f.read().splitlines())
 
     def precmd(self, line: str) -> str:
-        line = line.lower()
         if self.file and "playback" not in line:
             print(line, file=self.file)
         if self.print_cmd:
