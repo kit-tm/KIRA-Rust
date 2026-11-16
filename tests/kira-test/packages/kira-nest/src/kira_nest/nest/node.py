@@ -8,6 +8,7 @@ import pathlib
 import re
 import shutil
 import signal
+import socket
 import sys
 import time
 from collections.abc import Iterator
@@ -133,6 +134,41 @@ class KIRANodeApi:
         path = "dht/_dev/local-hashtable"
         return self.call(path)
 
+    def kelly(
+        self,
+        path: str,
+        params: dict[str, str] | None = None,
+        post: bool = False,
+        port: int = 8081,
+    ) -> dict | None:
+        """Calls the REST API of kellyd and returns the decoded JSON response."""
+        url = f"localhost:{port}/kelly/{path}"
+        if params:
+            url += "?" + urlencode(params)
+        method = "-X POST " if post else ""
+        p = self.node.exec(f"curl -sf --max-time 120 {method}'{url}'", logfile=PIPE)
+        stdout, _ = p.communicate()
+        if p.returncode != 0:
+            return None
+        try:
+            return json.loads(stdout)
+        except json.decoder.JSONDecodeError:
+            return None
+
+    def kelly_discover(
+        self, completion: int = 2, requery: int = 0, monitor: bool = False
+    ) -> dict | None:
+        """Runs a KeLLy topology discovery and returns the discovered topology."""
+        params = {
+            "completion": str(completion),
+            "requery": str(requery),
+            "monitor": str(monitor).lower(),
+        }
+        return self.kelly("discover", params, post=True)
+
+    def kelly_topology(self) -> dict | None:
+        return self.kelly("topology")
+
     def node_id(self) -> NodeID | None:
         path = "node-id"
         res = self.call(path)
@@ -156,6 +192,7 @@ class KIRANode(Node):
         self.config: NodeConfig = config
         # binary of the last started kirad, which identifies its processes
         self.__kirad_binary: pathlib.Path | None = None
+        self.__kellyd_binary: pathlib.Path | None = None
         self.__node_id: NodeID | None = None
         self.__path_table_id: int | None = None
 
@@ -213,6 +250,8 @@ class KIRANode(Node):
             stats_path = pathlib.Path(stats_dir).resolve()
             stats_path.mkdir(parents=True, exist_ok=True)
             env_vars["BENCH_PATH"] = str(stats_path / f"{self:02}.json")
+        # an environment variable, which older daemons without control interface ignore
+        env_vars["KIRAD_CONTROL_SOCKET"] = str(self.control_socket)
 
         arg: str = " ".join(args)
         self.__kirad_binary = binary.resolve()
@@ -229,12 +268,44 @@ class KIRANode(Node):
                 env_vars=env_vars,
             )
 
+    @property
+    def control_socket(self) -> pathlib.Path:
+        """Path of the Unix domain socket of kirad's local control interface."""
+        return self.logfile.with_suffix(".sock")
+
+    def control(self, request: dict, timeout: float = 5.0) -> dict:
+        """Sends a request to the control interface of kirad, returns the response."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(self.control_socket))
+            sock.sendall(json.dumps(request).encode() + b"\n")
+            with sock.makefile("rb") as lines:
+                return json.loads(lines.readline())
+
+    def subscribe(self, timeout: float = 5.0) -> socket.socket:
+        """Subscribes to changes of kirad's routing state.
+
+        Returns the connected socket, from which events can be read line by line.
+        """
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(str(self.control_socket))
+        sock.sendall(b'{"request":"subscribe"}\n')
+        return sock
+
     def kirad_pids(self) -> list[int]:
         """Returns the process ids of kirad in the node's namespace.
 
         These are the processes running the binary kirad was last started from (the
         binary may have any name), otherwise those whose command is `kirad`.
         """
+        return self._pids_of(self.__kirad_binary, "kirad")
+
+    def kellyd_pids(self) -> list[int]:
+        """Returns the process ids of kellyd in the node's namespace."""
+        return self._pids_of(self.__kellyd_binary, "kellyd")
+
+    def _pids_of(self, binary: pathlib.Path | None, command: str) -> list[int]:
         p = Popen(["ip", "netns", "pids", self.id], stdout=PIPE)
         stdout, _ = p.communicate()
         if p.returncode != 0:
@@ -242,20 +313,32 @@ class KIRANode(Node):
         pids = []
         for pid in stdout.decode().split():
             try:
-                if self.__kirad_binary is not None:
+                if binary is not None:
                     exe = os.readlink(f"/proc/{pid}/exe")
-                    # the binary may have been replaced since kirad was started
-                    is_kirad = exe.removesuffix(" (deleted)") == str(
-                        self.__kirad_binary
-                    )
+                    # the binary may have been replaced since it was started
+                    matches = exe.removesuffix(" (deleted)") == str(binary)
                 else:
                     comm = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
-                    is_kirad = comm == "kirad"
+                    matches = comm == command
             except OSError:
                 continue  # already terminated
-            if is_kirad:
+            if matches:
                 pids.append(int(pid))
         return pids
+
+    def start_kellyd(self, binary: pathlib.Path, *args: str) -> Popen:
+        """Starts kellyd in the node's namespace, connected to the socket of kirad."""
+        env_vars = os.environ.copy()
+        env_vars["NO_COLOR"] = "1"
+        env_vars["RUST_LOG"] = env_vars.get("KELLY_LOG", "info")
+        self.__kellyd_binary = binary.resolve()
+        arg = " ".join(args)
+        with open(self.logfile.with_name(f"{self:02}-kellyd.log"), "w") as f:
+            return self.exec(
+                f"'{binary}' --control-socket '{self.control_socket}' {arg} && exit",
+                logfile=f,
+                env_vars=env_vars,
+            )
 
     def stop_kirad(self, timeout: float = 5.0, kill: bool = False) -> bool:
         """Stops kirad of the node, killing it if it doesn't terminate within `timeout`.

@@ -13,6 +13,7 @@ from typing import ClassVar, Self
 
 import networkx
 from kira_common.domain import (
+    ENV_KEY_IP_PREFIX,
     ENV_NODE_IP_PREFIX,
     ENV_PATH_IP_PREFIX,
     IPPrefixes,
@@ -83,6 +84,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         cluster: Cluster | None = None,
         start_interval: float | None = None,
         start_batch: int | None = None,
+        kellyd_binary: pathlib.Path | None = None,
     ) -> None:
         self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
@@ -159,7 +161,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
 
             # kirad inherits the environment, so arguments must override set variables
             if not self.ip_prefixes.is_default() or any(
-                env in os.environ for env in (ENV_NODE_IP_PREFIX, ENV_PATH_IP_PREFIX)
+                env in os.environ
+                for env in (ENV_NODE_IP_PREFIX, ENV_PATH_IP_PREFIX, ENV_KEY_IP_PREFIX)
             ):
                 args.extend(self.ip_prefixes.kirad_args())
 
@@ -177,6 +180,12 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             kira_process = node.start(kirad_binary, *args, wrapper=wrapper)
             self.processes.append(kira_process)
             self._daemons[tid] = (args, wrapper)
+
+        if kellyd_binary is not None:
+            logger.info("Starting kellyd ...")
+            for node in self.topology.nodes:
+                # kellyd waits for the control socket of kirad
+                self.processes.append(node.start_kellyd(kellyd_binary))
 
     def _setup_cluster_links(self, cluster: Cluster) -> None:
         """Sets up the links to nodes on other hosts and between them."""
@@ -232,12 +241,16 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 engine.delete_ns(ns_id)
 
     def stop_all_daemons(self, timeout: float = 10.0) -> bool:
-        """Stops kirad of all nodes, killing those still running after `timeout`.
+        """Stops kirad and kellyd of all nodes, killing those still running then.
 
         All daemons are signalled at once, so the time doesn't grow with the network.
         Returns if no kirad is running anymore.
         """
-        pids = [pid for node in self.topology.nodes for pid in node.kirad_pids()]
+        pids = [
+            pid
+            for node in self.topology.nodes
+            for pid in (*node.kellyd_pids(), *node.kirad_pids())
+        ]
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid in pids:
                 with contextlib.suppress(ProcessLookupError):
@@ -249,7 +262,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 time.sleep(0.1)
             if not pids:
                 break
-            logger.warning(f"{len(pids)} kirad did not stop on {sig.name}")
+            logger.warning(f"{len(pids)} daemons did not stop on {sig.name}")
 
         # reap the shells that started the daemons
         for p in self.processes:

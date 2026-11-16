@@ -27,6 +27,8 @@ For a working example see [DNS-DHT-Example](./examples/dns-4in6-tunnel-example/)
   routing daemon. Crucially this provides the i/o implementation of R²/KAD.
 - [KIRA Forwarding](kira-forwarding):
   Contains the traits and implementations of the fast forwarding layer of KIRA.
+- [KeLLy](kira-kelly):
+  Contains `kellyd`, the KeLLy link-layer topology discovery running next to `kirad`.
 - [Examples](examples):
   Contains minimal examples of running KIRA in an emulated network using [Containernet].
 
@@ -86,6 +88,34 @@ Running it requires:
 - interfaces with Ethernet framing
 
 The state of the eBPF program can be inspected with `bpftool net show` and `bpftool map dump name PATH_TABLE`.
+
+## Key-Based Routing
+
+Besides NodeIPs (`--node-ip-prefix`, default `fc00::/16`), which are routed *exactly* to the
+node with the NodeId, `kirad` routes *KeyIPs* (`--key-ip-prefix`, default `fcbb::/16`):
+a packet to `fcbb::/16` + a 112-bit key is delivered to the node *owning* the key, i.e., the
+node whose NodeId shares the longest prefix with the key (the lowest NodeId of those, if
+several do). A packet to the NodeIP of a non-existing node is dropped instead.
+
+Each node derives prefix routes for the KeyIPs from its routing table: a route per bucket to a
+contact in it, an exact split of the last bucket's range among the closest nodes, and `local`
+routes for the keys it owns, so that sockets bound to `::` receive them. The routes use the
+same encapsulation as the routes to the contacts.
+
+## Control Interface
+
+`kirad` serves a local control interface on a Unix domain socket (`--control-socket`,
+default `/run/kirad/kirad.sock`; `--no-control-socket` to disable it). It uses one JSON
+object per line, e.g.:
+
+```sh
+echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
+```
+
+Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
+paths), `underlay_neighbors`, `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
+notifications about changed contacts and underlay neighbors.
+See `kira_r2kad::domain::control` for the message definitions.
 
 ## Cloning the repository
 

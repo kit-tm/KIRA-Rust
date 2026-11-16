@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import shake_256
 from ipaddress import IPv6Address, IPv6Network
@@ -11,9 +12,11 @@ from typing import Any, Self
 IP_PREFIX_LENGTH: int = 16
 DEFAULT_NODE_IP_PREFIX: IPv6Network = IPv6Network("fc00::/16")
 DEFAULT_PATH_IP_PREFIX: IPv6Network = IPv6Network("fcaa::/16")
+DEFAULT_KEY_IP_PREFIX: IPv6Network = IPv6Network("fcbb::/16")
 # same environment variables as used by kirad
 ENV_NODE_IP_PREFIX: str = "NODE_IP_PREFIX"
 ENV_PATH_IP_PREFIX: str = "PATH_IP_PREFIX"
+ENV_KEY_IP_PREFIX: str = "KEY_IP_PREFIX"
 
 
 def parse_ip_prefix(value: str | IPv6Network) -> IPv6Network:
@@ -31,17 +34,23 @@ def parse_ip_prefix(value: str | IPv6Network) -> IPv6Network:
 
 @dataclass(frozen=True)
 class IPPrefixes:
-    """Prefixes of NodeIPs and PathIPs, which must match the ones used by kirad."""
+    """Prefixes of NodeIPs, PathIPs and KeyIPs, which must match the ones of kirad."""
 
     node_ip: IPv6Network = DEFAULT_NODE_IP_PREFIX
     path_ip: IPv6Network = DEFAULT_PATH_IP_PREFIX
+    key_ip: IPv6Network = DEFAULT_KEY_IP_PREFIX
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "node_ip", parse_ip_prefix(self.node_ip))
         object.__setattr__(self, "path_ip", parse_ip_prefix(self.path_ip))
+        object.__setattr__(self, "key_ip", parse_ip_prefix(self.key_ip))
         if self.node_ip == self.path_ip:
             raise ValueError(
                 f"NodeIP and PathIP prefix must differ, both are {self.node_ip}"
+            )
+        if self.key_ip in (self.node_ip, self.path_ip):
+            raise ValueError(
+                f"KeyIP prefix must differ from NodeIP and PathIP prefix: {self.key_ip}"
             )
 
     @classmethod
@@ -50,6 +59,7 @@ class IPPrefixes:
         return cls(
             os.environ.get(ENV_NODE_IP_PREFIX, DEFAULT_NODE_IP_PREFIX),
             os.environ.get(ENV_PATH_IP_PREFIX, DEFAULT_PATH_IP_PREFIX),
+            os.environ.get(ENV_KEY_IP_PREFIX, DEFAULT_KEY_IP_PREFIX),
         )
 
     def is_default(self) -> bool:
@@ -62,6 +72,8 @@ class IPPrefixes:
             str(self.node_ip),
             "--path-ip-prefix",
             str(self.path_ip),
+            "--key-ip-prefix",
+            str(self.key_ip),
         ]
 
 
@@ -104,6 +116,41 @@ class PathIP(IPv6Address):
 
     def to_path_id(self) -> PathID:
         return PathID(self.packed[2:])
+
+
+class KeyIP(IPv6Address):
+    """Address of a key: packets to it are delivered to the owner of the key."""
+
+    def __init__(self, address: object) -> None:
+        super().__init__(address)
+
+        prefix = get_ip_prefixes().key_ip
+        if self not in prefix:
+            raise ValueError(f"KeyIP not in {prefix}")
+
+    @classmethod
+    def of(cls, key: bytes) -> KeyIP:
+        prefix = get_ip_prefixes().key_ip.network_address.packed[:2]
+        return cls(prefix + key)
+
+    def to_key(self) -> bytes:
+        return self.packed[2:]
+
+
+def key_owner(key: bytes, node_ids: Iterable[bytes]) -> bytes:
+    """Returns the node owning the key in KIRA's key-based routing.
+
+    It is the node sharing the longest prefix with the key and,
+    if several do, the one with the lowest NodeID.
+    """
+    key_value = int.from_bytes(key)
+
+    def claim(node_id: bytes) -> tuple[int, int]:
+        value = int.from_bytes(node_id)
+        shared_prefix = 8 * len(key) - (key_value ^ value).bit_length()
+        return (-shared_prefix, value)
+
+    return min(node_ids, key=claim)
 
 
 KiraIP = NodeIP | PathIP

@@ -106,6 +106,21 @@ def kirad_small_k(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return built_kirad_binary(tmp_path_factory, "small-k", ["small_buckets"])
 
 
+@pytest.fixture(scope="session")
+def kellyd(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The KeLLy daemon, prebuilt via KELLYD_BIN or built with cargo."""
+    binary = os.environ.get("KELLYD_BIN")
+    if binary is not None and Path(binary).exists():
+        return Path(binary)
+    subprocess.run(
+        ["cargo", "build", "--locked", "--bin", "kellyd"], cwd=REPO_ROOT, check=True
+    )
+    target = REPO_ROOT / "target" / "debug" / "kellyd"
+    destination = tmp_path_factory.mktemp("bin") / "kellyd"
+    shutil.copy2(target, destination)
+    return destination
+
+
 @pytest.fixture(scope="session", params=_topo_files(), ids=lambda p: p.name)
 def kira_topo(request) -> Path:
     return request.param
@@ -229,6 +244,27 @@ class ConnectivityHelpers:
 
         if gate:
             assert not failed, "All nodes have to be up"
+
+    def converge(self, test, samples=60, timeout=60.0) -> bool:
+        """Waits until pings between random node pairs of the same component succeed.
+
+        Unlike `retry_sweep` it samples the pairs, so it scales to large topologies,
+        and it doesn't fail the test. Returns if a whole round of samples succeeded.
+        """
+        components = dict(test.topology.connected_components())
+        nodes = list(test.topology.nodes)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pairs = []
+            for _ in range(samples):
+                src = random.choice(nodes)
+                same = [n for n in nodes if components[n] == components[src]]
+                pairs.append((src, random.choice(same)))
+            if all(self.ping_check(src, dst) for src, dst in pairs):
+                return True
+            time.sleep(1)
+        logger.warning("network did not converge within %s s", timeout)
+        return False
 
     @staticmethod
     def converge(test, timeout=60.0, interval=0.5):

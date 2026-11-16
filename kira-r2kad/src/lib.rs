@@ -33,6 +33,7 @@
 //! Use Case related:
 //!
 //! - `derive_fwd_table_entries`: Logs of the use case [DeriveFwdTableEntries](use_cases::derive_fwd_table_entries::DeriveFwdTableEntries).
+//! - `derive_key_routing_entries`: Use case [DeriveKeyRoutingEntries](use_cases::derive_key_routing_entries::DeriveKeyRoutingEntries)
 //! - `explicit_path_management`: Use case [ExplicitPathManagement](use_cases::explicit_path_management::ExplicitPathManagement)
 //! - `failure_handling`: Use case [FailureHandling](use_cases::failure_handling::FailureHandling)
 //! - `forward_protocol_message`: Use case [ForwardProtocolMessage](use_cases::forward_protocol_message::ForwardProtocolMessage)

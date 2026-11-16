@@ -20,6 +20,11 @@ use crate::{
         ProtocolMessage,
         UnderlayNeighborSource,
         UnderlayNeighborUpdate,
+        control::{
+            ControlEvent,
+            KeyRouteView,
+            RoutingTableView,
+        },
         protocol_message::{
             FindNodeReqData,
             dht::{
@@ -31,7 +36,9 @@ use crate::{
     use_cases::inject_messages::InjectionResult,
 };
 
+pub mod control_interface;
 pub mod derive_fwd_table_entries;
+pub mod derive_key_routing_entries;
 pub mod distributed_hash_table;
 pub mod distributed_hash_table_injector;
 pub mod explicit_path_management;
@@ -109,6 +116,14 @@ pub enum ApiEvent {
     ULNTable(mpsc::UnboundedSender<String>),
     RoutingTable(mpsc::UnboundedSender<String>),
     VicinityGraph(mpsc::UnboundedSender<String>),
+    /// Structured view of the routing table for the control interface.
+    RoutingTableView(mpsc::UnboundedSender<RoutingTableView>),
+    /// Underlay neighbors with a link working in both directions.
+    UnderlayNeighbors(mpsc::UnboundedSender<Vec<NodeId>>),
+    /// The route of packets to the key in the data plane.
+    KeyRoute(NodeId, mpsc::UnboundedSender<KeyRouteView>),
+    /// Subscribes to changes of the routing state until the receiver is dropped.
+    Subscribe(mpsc::UnboundedSender<ControlEvent>),
 }
 
 impl PartialEq for ApiEvent {
@@ -131,6 +146,26 @@ impl PartialEq for ApiEvent {
             }
             ApiEvent::VicinityGraph(sender) => {
                 if let ApiEvent::VicinityGraph(other_sender) = other {
+                    return sender.same_channel(other_sender);
+                }
+            }
+            ApiEvent::RoutingTableView(sender) => {
+                if let ApiEvent::RoutingTableView(other_sender) = other {
+                    return sender.same_channel(other_sender);
+                }
+            }
+            ApiEvent::UnderlayNeighbors(sender) => {
+                if let ApiEvent::UnderlayNeighbors(other_sender) = other {
+                    return sender.same_channel(other_sender);
+                }
+            }
+            ApiEvent::KeyRoute(key, sender) => {
+                if let ApiEvent::KeyRoute(other_key, other_sender) = other {
+                    return key == other_key && sender.same_channel(other_sender);
+                }
+            }
+            ApiEvent::Subscribe(sender) => {
+                if let ApiEvent::Subscribe(other_sender) = other {
                     return sender.same_channel(other_sender);
                 }
             }

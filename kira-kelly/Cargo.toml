@@ -1,0 +1,38 @@
+[package]
+name = "kira-kelly"
+version = "0.1.0"
+description = "KeLLy: KIRA-enabled link-layer topology discovery (kellyd)"
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+[lib]
+name = "kira_kelly"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kellyd"
+path = "src/bin/kellyd.rs"
+
+[dependencies]
+kira-r2kad = { path = "../kira-r2kad", default-features = false, features = ["serde"] }
+derive_more = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_cbor = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "signal",
+] }
+axum = { version = "0.8.9", features = ["json", "query"] }
+clap = { version = "4.6.5", features = ["derive", "env"] }

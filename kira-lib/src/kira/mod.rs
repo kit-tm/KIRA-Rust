@@ -28,6 +28,7 @@ pub use kira_forwarding::AsyncForwardingTables;
 use kira_forwarding::{
     domain::r2kad::ForwardingTablesUpdate,
     tables::{
+        AsyncKeyTable,
         AsyncNodeIdTable,
         AsyncPathIdTable,
         handle_r2kad_request,
@@ -80,6 +81,13 @@ use crate::{
     underlay::UnderlayNeighborUpdatesRx,
 };
 
+/// A bound socket of the [local control interface](crate::control) and its configuration.
+#[cfg(feature = "control-socket")]
+pub type ControlSocket = (tokio::net::UnixListener, crate::control::ControlConfig);
+/// The [local control interface](crate) is not available without the `control-socket` feature.
+#[cfg(not(feature = "control-socket"))]
+pub type ControlSocket = std::convert::Infallible;
+
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
     /// Buffer size of API requests.
@@ -128,6 +136,7 @@ where
     FT: AsyncForwardingTables + 'static,
     FT: AsyncNodeIdTable<Error = FTE>,
     FT: AsyncPathIdTable<Error = FTE>,
+    FT: AsyncKeyTable<Error = FTE>,
     FTE: std::error::Error,
     C: UseCaseContext, // root-id for API -- should probably be queried explicitly by API
 {
@@ -141,10 +150,30 @@ where
     /// If you want to connect custom components for debugging use [Self::with_channels]
     pub fn with_components(
         r2kad: R2Kad<C, BUCKET_SIZE>,
+        forwarding_tables: FT,
+        underlay_updates: UnderlayNeighborUpdatesRx,
+        pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
+        pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
+    ) -> Self {
+        Self::with_components_and_control(
+            r2kad,
+            forwarding_tables,
+            underlay_updates,
+            pm_receiver,
+            pm_sender,
+            None,
+        )
+    }
+
+    /// Like [with_components](Self::with_components), but also serves the
+    /// [local control interface](crate::control) on the bound socket, if given.
+    pub fn with_components_and_control(
+        r2kad: R2Kad<C, BUCKET_SIZE>,
         mut forwarding_tables: FT,
         mut underlay_updates: UnderlayNeighborUpdatesRx,
         mut pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
         mut pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
+        control: Option<ControlSocket>,
     ) -> Self {
         // forwarding tables
         let (fwtables_tx, mut fwtables_rx) = mpsc::channel(buffer_size::FORWARDING);
@@ -180,6 +209,15 @@ where
 
         // API
         let (api_tx, api_rx) = mpsc::channel(buffer_size::API);
+        #[cfg(feature = "control-socket")]
+        if let Some((listener, config)) = control {
+            tokio::task::Builder::new()
+                .name("KIRA: Control Socket")
+                .spawn(crate::control::serve(listener, config, api_tx.clone()))
+                .unwrap();
+        }
+        #[cfg(not(feature = "control-socket"))]
+        let _: Option<ControlSocket> = control;
         #[cfg(feature = "api")]
         let api_config = api::ApiConfig::new(
             "[::]:8080".parse().unwrap(),

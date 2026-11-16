@@ -1,0 +1,72 @@
+# KeLLy: KIRA-enabled Link-Layer Topology Discovery
+
+`kellyd` discovers the link-layer topology of a KIRA network, following
+P. Seehofer, R. Bless, H. Mahrt, M. Zitterbart:
+*Scalable and Efficient Link Layer Topology Discovery for Autonomic Networks*, CNSM 2023.
+
+It runs as a separate process next to `kirad` on every node:
+
+```
+ kellyd ── UDP (KeLLy messages) ──> kellyd of other nodes
+   │
+   └── Unix socket (control interface) ──> kirad
+```
+
+- **Routing state** is read from the local `kirad` through its control socket
+  (`--control-socket`, default `/run/kirad/kirad.sock`): routing table with bucket
+  ranges, underlay neighbors, and change notifications.
+- **Own messages** (CBOR over UDP, port 19220) are exchanged with the `kellyd`s of other nodes.
+  Queries are sent to the *KeyIP* of the queried identifier (`fcbb::/16` + key), so that
+  KIRA's key-based routing in the data plane delivers them to the node owning the key.
+  All other messages go to NodeIPs.
+
+## How it works
+
+1. **ID space walk.** A queried node returns its contacts with their source routes (nodes and
+   links) and its *discovery range*: the ID ranges of its buckets that are not full (and of its
+   last bucket), of which it knows all nodes. The discovering node queries the first identifier
+   after the covered ranges until the whole ID space is covered, in up to
+   `--max-parallel-walks` walks in parallel. This guarantees that all nodes are found while
+   querying only about 1/(2k−2) of the nodes (≈ 4 % for k = 20).
+2. **Link completion.** Every `kellyd` sends its degree and the XOR sum of its neighbors'
+   NodeIds to the nodes in its discovery range, which return them in answers. Missing links of
+   nodes with one or two missing links are calculated (stages 1–3) and remaining gaps can be
+   filled by additional queries to the nodes missing most links (`requery`).
+3. **Incremental updates.** A monitoring node registers at the *relays* of the discovery
+   ranges (the two nodes with the lowest NodeIds in a range). Nodes send their current
+   neighbor list to their relay on every change, which forwards it to the monitors. Relays
+   announce their monitors to the nodes in their range, so that a node selecting a different
+   relay still reaches them.
+
+Key-based routing delivers a key to the node sharing the longest prefix with it, ties broken
+by the lower NodeId; a node owning the target of a query therefore proves that the block of
+identifiers around the target beyond the shared prefix is empty, which keeps the walk
+progressing even through empty parts of the ID space.
+
+## REST API (default `[::]:8081`)
+
+| Request                                                     | Description                                                                  |
+|:------------------------------------------------------------|:-----------------------------------------------------------------------------|
+| `POST /kelly/discover?completion=0..3&requery=N&monitor=bool` | Runs a discovery and returns the topology when done.                        |
+| `GET /kelly/topology[?format=gml]`                          | The last discovered topology (kept up to date while monitoring), JSON or GML. |
+| `GET /kelly/stats`                                          | Statistics of the node, its last discovery and monitoring.                   |
+
+The JSON topology lists the nodes, the links with their origin (`discovered`, `calculated`,
+`reported`), whether all nodes are guaranteed to be found (`all_nodes`) and statistics such as
+the number of queried nodes and sequential query rounds (`iterations`).
+
+## Example
+
+```sh
+kirad &                       # serves /run/kirad/kirad.sock
+kellyd &
+curl -X POST 'localhost:8081/kelly/discover?completion=3&requery=3&monitor=true'
+curl 'localhost:8081/kelly/topology?format=gml'
+```
+
+## Tests
+
+- `cargo test -p kira-kelly`: unit tests and an in-process simulation of networks of
+  `kellyd`s with converged KIRA routing tables (random, power-law-like and grid topologies).
+- `tests/kira-test/packages/kira-nest/tests/integration/test_kelly.py`: emulated networks
+  with `kirad` and `kellyd` on every node, comparing the discovered with the real topology.

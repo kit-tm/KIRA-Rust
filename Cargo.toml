@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "kira-kelly",
   "kira-lib",
   "kira-r2kad",
   "kira-forwarding",
@@ -7,7 +8,7 @@ members = [
   "kira-forwarding-ebpf",
   "kirad",
 ]
-default-members = ["kirad", "kira-lib"]
+default-members = ["kirad", "kira-lib", "kira-kelly"]
 resolver = "2"
 
 # Profile which optimizes the compiled binary for performance
