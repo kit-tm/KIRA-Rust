@@ -257,7 +257,9 @@ async fn main() {
     // varlink address, e.g. a second instance on the same host.
     #[cfg(feature = "varlink")]
     if args.varlink != "none"
-        && let Err(e) = kira_lib::varlink::ensure_address_unused(&args.varlink)
+        && let Err(e) = kira_lib::varlink::Address::try_from(args.varlink.as_str())
+            .map_err(Box::<dyn std::error::Error>::from)
+            .and_then(|addr| addr.ensure_unused().map_err(Into::into))
     {
         tracing::error!(error = %e, "Refusing to start");
         std::process::exit(1);
@@ -350,7 +352,6 @@ async fn main() {
         kira.serve_varlink(kira_lib::varlink::VarlinkConfig {
             address: args.varlink,
             ip_prefixes,
-            ..Default::default()
         })
         .unwrap_or_else(|e| {
             tracing::error!(error = %e, "Starting varlink service failed");

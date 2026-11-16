@@ -50,6 +50,7 @@ method GetContact(node_id: string) -> (contact: ?Contact)
 
 # Subscribe to contact notifications. Must be called with `more`.
 # If `initial` is set, a `valid` event is sent for every currently valid contact first.
+# [Supports 'more' flag]
 method MonitorContacts(initial: bool) -> (event: ContactEvent)
 
 # The given NodeID or key is malformed.
