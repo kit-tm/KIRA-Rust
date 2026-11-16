@@ -94,13 +94,18 @@ The state of the eBPF program can be inspected with `bpftool net show` and `bpft
 Besides NodeIPs (`--node-ip-prefix`, default `fc00::/16`), which are routed *exactly* to the
 node with the NodeId, `kirad` routes *KeyIPs* (`--key-ip-prefix`, default `fcbb::/16`):
 a packet to `fcbb::/16` + a 112-bit key is delivered to the node *owning* the key, i.e., the
-node whose NodeId shares the longest prefix with the key (the lowest NodeId of those, if
-several do). A packet to the NodeIP of a non-existing node is dropped instead.
+node whose NodeId is closest to the key by the XOR metric, as in KIRA's overlay routing and DHT.
+A packet to the NodeIP of a non-existing node is dropped instead.
 
-Each node derives prefix routes for the KeyIPs from its routing table: a route per bucket to a
-contact in it, an exact split of the last bucket's range among the closest nodes, and `local`
-routes for the keys it owns, so that sockets bound to `::` receive them. The routes use the
-same encapsulation as the routes to the contacts.
+Each node derives prefix routes for the KeyIPs from its routing table: a route per non-empty
+bucket to a contact in it, an exact XOR split of the last bucket's range among the closest
+nodes, and `local` routes for the keys it owns, so that sockets bound to `::` receive them.
+Keys of empty bucket ranges and empty parts of the last bucket's range are routed like the
+keys of the other half (the routes are mirrored). Nodes need about 20–60 routes on average,
+a few hundred at most; only nodes whose NodeIds share unusually long prefixes would need
+more than 4096 mirrored routes and drop some keys instead (see the documentation of
+`kira_r2kad::domain::key_routing`). The routes use the same encapsulation as the routes to
+the contacts.
 
 ## Control Interface
 

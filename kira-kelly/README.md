@@ -38,8 +38,8 @@ It runs as a separate process next to `kirad` on every node:
    announce their monitors to the nodes in their range, so that a node selecting a different
    relay still reaches them.
 
-Key-based routing delivers a key to the node sharing the longest prefix with it, ties broken
-by the lower NodeId; a node owning the target of a query therefore proves that the block of
+Key-based routing delivers a key to the node closest to it by the XOR metric; a node owning the
+target of a query therefore proves that the block of
 identifiers around the target beyond the shared prefix is empty, which keeps the walk
 progressing even through empty parts of the ID space.
 

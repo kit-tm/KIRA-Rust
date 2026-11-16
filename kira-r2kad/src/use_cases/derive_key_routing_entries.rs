@@ -264,18 +264,17 @@ mod tests {
         );
 
         // root 10..., neighbor 11...: the half 1... is split at the second bit,
-        // keys 0... are owned by the lower root
+        // the keys 0... are routed like 1... (XOR metric)
         let mut entries: Vec<_> = keys.entries().collect();
         entries.sort_by_key(|entry| entry.destination);
         let own = KeySubnet::new(root(), 2);
         let neighbors = KeySubnet::new(neighbor(), 2);
-        let lower_half = KeySubnet::new(NodeId::ZERO, 1);
-        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries.len(), 4, "{entries:?}");
         for entry in &entries {
-            let expected = if entry.destination == neighbors {
+            // the second bit decides
+            let expected = if entry.destination.prefix().bit(NodeId::BITS - 2) == Ok(1) {
                 KeyAction::Forward { next_hop: ulnid() }
             } else {
-                assert!(entry.destination == own || entry.destination == lower_half);
                 KeyAction::Local
             };
             assert_eq!(entry.action, expected, "{}", entry.destination);

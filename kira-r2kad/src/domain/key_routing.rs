@@ -6,28 +6,35 @@
 //!
 //! # Owner of a key
 //!
-//! The owner of a key is the node whose [NodeId] shares the longest prefix with the key.
-//! If several nodes share the longest prefix, the one with the lowest [NodeId] owns the key.
-//!
-//! This differs from the XOR metric of the overlay only in how ties are broken.
-//! It is used because the set of keys owned by a node can then be expressed with few
-//! prefix routes, so that the forwarding tier can use longest prefix matching: an XOR
-//! partition of the key space may need exponentially many prefixes for nodes whose
-//! [NodeId]s share long prefixes.
+//! The owner of a key is the node whose [NodeId] is closest to the key by the XOR metric,
+//! like in the overlay routing and the DHT of KIRA. It is unique.
 //!
 //! # Derived routes
 //!
 //! Every node derives a partition of the key space into [KeySubnet]s from its routing table
-//! ([derive_key_routes]). With `L` being the index of its last bucket:
+//! ([derive_key_routes]), so that the forwarding tier can use longest prefix matching.
+//! With `L` being the index of its last bucket:
 //!
-//! - For each bucket `i < L` the subnet of the bucket is routed to a contact in it,
-//!   as every contact in it shares a longer prefix with the keys of the subnet.
-//! - The keys of an empty bucket `i < L` are owned by the lowest node sharing the first `i+1`
-//!   bits with the node, so they are routed towards it.
+//! - For each non-empty bucket `i < L` the subnet of the bucket is routed to a contact in it:
+//!   every node in it is closer to the keys of the subnet than the node itself.
 //! - The subnet of the last bucket, of which the node knows all nodes, is split exactly by the
-//!   owner of the keys. Keys owned by the node itself are delivered locally.
+//!   owners of the keys. Keys owned by the node itself are delivered locally.
+//! - Where one half of a subnet contains no node, the XOR-closest node of its keys only depends
+//!   on the bits after the one distinguishing the halves: the routes of the other half are
+//!   *mirrored* into the empty half. This applies to empty buckets `i < L` and to empty parts of
+//!   the last bucket's subnet.
 //!
-//! Every hop strictly progresses towards the owner, so the packet eventually reaches it.
+//! Every hop strictly decreases the XOR distance to the key, so the packet reaches the owner.
+//!
+//! ## Limits
+//!
+//! Mirroring doubles the routes per empty level above a split of the nodes, e.g., two nodes
+//! sharing a long prefix beyond all others need routes for every combination of the bits in
+//! between. Subnets of foreign nodes are therefore routed to a single node in them
+//! (which is closer to the keys) if their split needs more than [MAX_FOREIGN_SPLIT] routes,
+//! and a node doesn't mirror more than [MAX_MIRRORED_ROUTES] routes of its own subnet:
+//! packets to the remaining keys are dropped ([KeyTarget::Unroutable]). With random
+//! [NodeId]s this is rare (probability about 2<sup>-11</sup> per node).
 
 use std::cmp::Ordering;
 
@@ -142,6 +149,15 @@ impl KeySubnet {
             length: self.length + 1,
         }
     }
+
+    /// Returns the subnet with the bit at `depth` of its prefix inverted.
+    fn mirrored(&self, depth: u8) -> Self {
+        debug_assert!(depth < self.length, "bit {depth} is not part of {self}");
+        Self {
+            prefix: NodeId::from(u128::from(self.prefix) ^ (1 << (BITS - 1 - depth))),
+            length: self.length,
+        }
+    }
 }
 
 /// Returns the subnet of [NodeId]s of the bucket `index` of the node `root`,
@@ -158,16 +174,14 @@ pub fn bucket_subnet(root: &NodeId, index: u8, last: u8) -> KeySubnet {
 }
 
 /// Compares the nodes `a` and `b` by their claim to own the `key`:
-/// the node sharing the longer prefix with the key is less, ties are broken by the lower id.
+/// the node closer to the key by the XOR metric is less.
 pub fn compare_owner_claims(key: &NodeId, a: &NodeId, b: &NodeId) -> Ordering {
-    shared_prefix_length(b, key)
-        .cmp(&shared_prefix_length(a, key))
-        .then_with(|| a.cmp(b))
+    let key = u128::from(*key);
+    (u128::from(*a) ^ key).cmp(&(u128::from(*b) ^ key))
 }
 
 /// Returns the owner of the `key` among the given nodes:
-/// the node sharing the longest prefix with the key and
-/// the one with the lowest [NodeId] if several do.
+/// the node closest to the key by the XOR metric.
 ///
 /// Returns [None] if no node is given.
 pub fn key_owner<'a>(key: &NodeId, nodes: impl IntoIterator<Item = &'a NodeId>) -> Option<NodeId> {
@@ -177,6 +191,14 @@ pub fn key_owner<'a>(key: &NodeId, nodes: impl IntoIterator<Item = &'a NodeId>) 
         .copied()
 }
 
+/// Maximum number of routes of the node's own part of the key space that are mirrored into an
+/// empty half (see [Limits](self#limits)).
+pub const MAX_MIRRORED_ROUTES: usize = 4096;
+
+/// Maximum number of routes splitting a subnet of foreign nodes exactly by the owners of its
+/// keys; otherwise it is routed to a single node in it (see [Limits](self#limits)).
+pub const MAX_FOREIGN_SPLIT: usize = 16;
+
 /// Where packets to the keys of a [KeySubnet] are sent.
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
@@ -184,10 +206,11 @@ pub enum KeyTarget {
     /// The node owns the keys and delivers the packets locally.
     #[display("local")]
     Local,
-    /// The packets are forwarded to the contact, which is closer to the owner.
+    /// The packets are forwarded to the contact, which is closer to the keys.
     #[display("via {_0}")]
     Via(NodeId),
-    /// The packets should be forwarded towards contacts which are currently unreachable.
+    /// The packets are dropped: the contacts closer to the keys are currently unreachable or
+    /// the keys exceed the [limits](self#limits).
     #[display("unroutable")]
     Unroutable,
 }
@@ -247,7 +270,16 @@ pub fn derive_key_routes(
         .expect("there are less buckets than bits of a NodeId");
     let own_subnet = KeySubnet::new(root, last);
 
-    let mut members: Vec<CloseNode> = close
+    let far_members = far
+        .iter()
+        .enumerate()
+        .filter(|(_, bucket)| bucket.present)
+        .map(|(index, bucket)| Member {
+            subnet: bucket_subnet(&root, index as u8, last),
+            via: bucket.via,
+            is_root: false,
+        });
+    let close_members = close
         .iter()
         .filter(|node| {
             debug_assert!(
@@ -257,101 +289,152 @@ pub fn derive_key_routes(
             );
             node.id != root && own_subnet.contains(&node.id)
         })
-        .copied()
-        .chain(std::iter::once(CloseNode {
-            id: root,
-            reachable: true,
+        .map(|node| Member {
+            subnet: KeySubnet::new(node.id, BITS),
+            via: node.reachable.then_some(node.id),
+            is_root: false,
+        });
+    let mut members: Vec<Member> = far_members
+        .chain(close_members)
+        .chain(std::iter::once(Member {
+            subnet: KeySubnet::new(root, BITS),
+            via: None,
+            is_root: true,
         }))
         .collect();
-    members.sort_by_key(|node| node.id);
-    members.dedup_by_key(|node| node.id);
+    members.sort_by_key(|member| member.subnet);
+    members.dedup_by_key(|member| member.subnet);
 
-    // Target of the keys of the subnet owned by the node.
-    //
-    // Keys of an unreachable owner are forwarded to the reachable node with the best claim to
-    // own them, if it is better than the root's: as every hop improves the claim, the packets
-    // reach the owner or are dropped, but never loop or are delivered to another node.
-    let target_of = |node: &CloseNode, subnet: &KeySubnet| {
-        if node.id == root {
-            KeyTarget::Local
-        } else if node.reachable {
-            KeyTarget::Via(node.id)
-        } else {
-            // only the owner of the subnet may be in it, so the claims of the others are
-            // the same for all keys of the subnet
-            let key = subnet.prefix();
-            members
-                .iter()
-                .filter(|other| other.reachable && other.id != root && !subnet.contains(&other.id))
-                .map(|other| other.id)
-                .min_by(|a, b| compare_owner_claims(key, a, b))
-                .filter(|best| compare_owner_claims(key, best, &root).is_lt())
-                .map_or(KeyTarget::Unroutable, KeyTarget::Via)
-        }
-    };
+    let derivation = Derivation { root, members };
+    let mut owners = Vec::with_capacity(far.len() + 2 * derivation.members.len());
+    let indices: Vec<usize> = (0..derivation.members.len()).collect();
+    derivation.split(KeySubnet::ALL, &indices, &mut owners);
 
-    // Target of the lowest node sharing the first `depth` bits with the root, which owns
-    // the keys of the subnet.
-    let lowest_from = |depth: u8, subnet: &KeySubnet| -> KeyTarget {
-        for depth in depth..last {
-            // the lower half of the remaining subnet is the bucket if the root's bit is set
-            if bit(u128::from(root), depth) && far[depth as usize].present {
-                return far[depth as usize]
-                    .via
-                    .map_or(KeyTarget::Unroutable, KeyTarget::Via);
-            }
-        }
-        target_of(&members[0], subnet)
-    };
-
-    let mut routes = Vec::with_capacity(far.len() + 2 * members.len());
-    for (depth, bucket) in far.iter().enumerate() {
-        let depth = depth as u8;
-        let subnet = bucket_subnet(&root, depth, last);
-        let target = if bucket.present {
-            bucket.via.map_or(KeyTarget::Unroutable, KeyTarget::Via)
-        } else {
-            lowest_from(depth + 1, &subnet)
-        };
-        routes.push((subnet, target));
-    }
-    split_by_owner(own_subnet, &members, &target_of, &mut routes);
-
-    routes
+    owners
+        .into_iter()
+        .map(|(subnet, owner)| (subnet, derivation.target(owner, &subnet)))
+        .collect()
 }
 
-/// Splits the `subnet` by the owners of its keys among the `members` (sorted, all in the subnet).
-fn split_by_owner(
+/// A part of the key space known to the root: a non-empty far bucket or a single node.
+#[derive(Debug, Clone, Copy)]
+struct Member {
+    /// The [NodeId]s of the member.
     subnet: KeySubnet,
-    members: &[CloseNode],
-    target_of: &impl Fn(&CloseNode, &KeySubnet) -> KeyTarget,
-    routes: &mut Vec<(KeySubnet, KeyTarget)>,
-) {
-    if let [single] = members {
-        routes.push((subnet, target_of(single, &subnet)));
-        return;
+    /// The reachable node packets to the member are forwarded to.
+    via: Option<NodeId>,
+    /// Whether the member is the root.
+    is_root: bool,
+}
+
+/// Who receives the packets to the keys of a subnet.
+#[derive(Debug, Clone, Copy)]
+enum Owner {
+    /// The member, which owns the keys or contains their owner.
+    Member(usize),
+    /// Any reachable node closer to the keys than the root.
+    Closer,
+    /// Nobody.
+    Unroutable,
+}
+
+struct Derivation {
+    root: NodeId,
+    /// Disjoint and sorted.
+    members: Vec<Member>,
+}
+
+impl Derivation {
+    /// Splits the `subnet` by the owners of its keys among the `group` of members, which are all
+    /// in the subnet and sorted.
+    fn split(&self, subnet: KeySubnet, group: &[usize], out: &mut Vec<(KeySubnet, Owner)>) {
+        if let [single] = group {
+            out.push((subnet, Owner::Member(*single)));
+            return;
+        }
+        // distinct members within the subnet differ in a later bit
+        let depth = subnet.length();
+        let ones = group.partition_point(|index| {
+            !bit(u128::from(*self.members[*index].subnet.prefix()), depth)
+        });
+        let (lower, upper) = group.split_at(ones);
+        if !lower.is_empty() && !upper.is_empty() {
+            self.split(subnet.child(false), lower, out);
+            self.split(subnet.child(true), upper, out);
+            return;
+        }
+
+        // one half is empty: the XOR-closest member of its keys is the one of the keys with the
+        // bit at `depth` inverted, as all members have the same bit there
+        let (occupied, one) = if lower.is_empty() {
+            (upper, true)
+        } else {
+            (lower, false)
+        };
+        let with_root = occupied.iter().any(|index| self.members[*index].is_root);
+        let mut inner = Vec::new();
+        self.split(subnet.child(one), occupied, &mut inner);
+        let limit = if with_root {
+            MAX_MIRRORED_ROUTES
+        } else {
+            MAX_FOREIGN_SPLIT
+        };
+        if let [(_, owner)] = inner[..] {
+            // both halves have the same owner
+            out.push((subnet, owner));
+        } else if inner.len() <= limit {
+            let mirrored: Vec<_> = inner
+                .iter()
+                .map(|(subnet, owner)| (subnet.mirrored(depth), *owner))
+                .collect();
+            out.extend(inner);
+            out.extend(mirrored);
+        } else if with_root {
+            out.extend(inner);
+            out.push((subnet.child(!one), Owner::Unroutable));
+        } else {
+            // every node in the subnet is closer to its keys than the root outside of it
+            out.push((subnet, Owner::Closer));
+        }
     }
-    // distinct members within the subnet differ in a later bit
-    let depth = subnet.length();
-    let ones = members.partition_point(|node| !bit(u128::from(node.id), depth));
-    let (lower, upper) = members.split_at(ones);
-    match (lower.is_empty(), upper.is_empty()) {
-        (false, false) => {
-            split_by_owner(subnet.child(false), lower, target_of, routes);
-            split_by_owner(subnet.child(true), upper, target_of, routes);
+
+    /// The target of the keys of the `subnet` received by the `owner`.
+    fn target(&self, owner: Owner, subnet: &KeySubnet) -> KeyTarget {
+        match owner {
+            Owner::Member(index) => {
+                let member = &self.members[index];
+                if member.is_root {
+                    KeyTarget::Local
+                } else {
+                    member
+                        .via
+                        .map_or_else(|| self.closer(subnet), KeyTarget::Via)
+                }
+            }
+            Owner::Closer => self.closer(subnet),
+            Owner::Unroutable => KeyTarget::Unroutable,
         }
-        // keys of an empty half are owned by the lowest node of the other half
-        (true, false) => {
-            let empty = subnet.child(false);
-            routes.push((empty, target_of(&upper[0], &empty)));
-            split_by_owner(subnet.child(true), upper, target_of, routes);
-        }
-        (false, true) => {
-            let empty = subnet.child(true);
-            routes.push((empty, target_of(&lower[0], &empty)));
-            split_by_owner(subnet.child(false), lower, target_of, routes);
-        }
-        (true, true) => unreachable!("members are not empty"),
+    }
+
+    /// The reachable node closest to the keys of the `subnet` among those closer to all of them
+    /// than the root.
+    ///
+    /// Packets of an unreachable owner are forwarded to it: as every hop decreases the distance,
+    /// the packets reach the owner or are dropped, but never loop or are delivered to another
+    /// node.
+    fn closer(&self, subnet: &KeySubnet) -> KeyTarget {
+        let prefix = u128::from(*subnet.prefix());
+        self.members
+            .iter()
+            .filter_map(|member| member.via)
+            .filter(|node| {
+                // the first bit distinguishing the node from the root decides for all keys
+                // if it is part of the prefix
+                let depth = shared_prefix_length(node, &self.root);
+                depth < subnet.length() && bit(u128::from(*node), depth) == bit(prefix, depth)
+            })
+            .min_by_key(|node| u128::from(*node) ^ prefix)
+            .map_or(KeyTarget::Unroutable, KeyTarget::Via)
     }
 }
 
@@ -419,15 +502,15 @@ mod tests {
     }
 
     #[test]
-    fn owner_shares_longest_prefix_then_lowest_id() {
+    fn owner_is_xor_closest() {
         let nodes = [id("0001"), id("0011"), id("1000"), id("1110")];
         assert_eq!(key_owner(&id("0010"), &nodes), Some(id("0011")));
         assert_eq!(key_owner(&id("0001"), &nodes), Some(id("0001")));
-        // 1100 shares 2 bits with 1110 only
         assert_eq!(key_owner(&id("1100"), &nodes), Some(id("1110")));
-        // 1010 shares 1 bit with 1000 and 1110: the lower one owns it
         assert_eq!(key_owner(&id("1010"), &nodes), Some(id("1000")));
         assert_eq!(key_owner(&id("0100"), &nodes), Some(id("0001")));
+        // 0001 and 0011 share one bit with 0110, the XOR metric decides by the third bit
+        assert_eq!(key_owner(&id("0110"), &nodes), Some(id("0011")));
         assert_eq!(key_owner(&id("0100"), &[]), None);
     }
 
@@ -439,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_bucket_is_routed_to_lowest_node_of_other_half() {
+    fn empty_buckets_mirror_the_other_half() {
         // root 1010..., buckets 0 (0...) and 1 (11...) empty, bucket 2 (100...) known
         let root = id("1010");
         let far = [
@@ -453,15 +536,62 @@ mod tests {
         }];
         let routes = derive_key_routes(root, &far, &close);
         assert_partition(&routes);
+        // 3 routes of the subnet 10..., mirrored into 11... and then into 0...
+        assert_eq!(routes.len(), 12, "{routes:?}");
 
-        // all nodes share the first bit 1, the lowest of them is in bucket 2
-        assert_eq!(lookup(&routes, &id("0111")), KeyTarget::Via(id("1001")));
-        // keys 11... are owned by the lowest node of 10..., also in bucket 2
+        // 0111 is routed like 1111 and 1011
+        assert_eq!(lookup(&routes, &id("0111")), KeyTarget::Via(id("1011")));
+        assert_eq!(lookup(&routes, &id("0110")), KeyTarget::Local);
+        assert_eq!(lookup(&routes, &id("0000")), KeyTarget::Via(id("1001")));
         assert_eq!(lookup(&routes, &id("1100")), KeyTarget::Via(id("1001")));
+        assert_eq!(lookup(&routes, &id("1110")), KeyTarget::Local);
         assert_eq!(lookup(&routes, &id("1000")), KeyTarget::Via(id("1001")));
         assert_eq!(lookup(&routes, &id("1010")), KeyTarget::Local);
         assert_eq!(lookup(&routes, &id("10101")), KeyTarget::Local);
         assert_eq!(lookup(&routes, &id("1011")), KeyTarget::Via(id("1011")));
+    }
+
+    #[test]
+    fn long_shared_prefix_exceeds_the_limit() {
+        // only root and one node, which share all bits but the last one: their keys are only
+        // distinguished by the last bit, which needs a route for every key
+        let root = NodeId::ZERO;
+        let close = [CloseNode {
+            id: NodeId::from(1u128),
+            reachable: true,
+        }];
+        let routes = derive_key_routes(root, &[], &close);
+        assert_partition(&routes);
+        assert!(
+            routes.len() <= 2 * MAX_MIRRORED_ROUTES + BITS as usize,
+            "{}",
+            routes.len()
+        );
+        assert_eq!(lookup(&routes, &NodeId::from(2u128)), KeyTarget::Local);
+        assert_eq!(
+            lookup(&routes, &NodeId::from(3u128)),
+            KeyTarget::Via(NodeId::from(1u128))
+        );
+        assert_eq!(lookup(&routes, &NodeId::MAX), KeyTarget::Unroutable);
+
+        // foreign nodes sharing a long prefix are reached via a single route to one of them,
+        // which is closer to all keys of their subnet
+        let root = id("1");
+        let close = [NodeId::ZERO, NodeId::from(1u128)].map(|id| CloseNode {
+            id,
+            reachable: true,
+        });
+        let routes = derive_key_routes(root, &[], &close);
+        assert_eq!(
+            routes,
+            vec![
+                (
+                    KeySubnet::new(NodeId::ZERO, 1),
+                    KeyTarget::Via(NodeId::ZERO)
+                ),
+                (KeySubnet::new(root, 1), KeyTarget::Local),
+            ]
+        );
     }
 
     #[test]
@@ -480,9 +610,10 @@ mod tests {
         ];
         let routes = derive_key_routes(root, &[], &close);
         assert_partition(&routes);
-        // 0100 shares more bits with the keys than the root
+        // 0100 is closer to the keys 01... than the root
         assert_eq!(lookup(&routes, &id("0111")), KeyTarget::Via(id("0100")));
-        // the root shares as many bits with keys 0001 as 0100 does
+        // also to the keys 11..., which are routed like 01...
+        assert_eq!(lookup(&routes, &id("1111")), KeyTarget::Via(id("0100")));
         assert_eq!(lookup(&routes, &id("0001")), KeyTarget::Local);
 
         // with only the root left, the keys are dropped instead of delivered locally
@@ -571,7 +702,7 @@ mod tests {
             .map(|_| {
                 let mut value = rng.random::<u128>() & ID_MASK;
                 if clustered && rng.random_bool(0.5) {
-                    // many nodes sharing long prefixes, which an XOR partition can't handle
+                    // many nodes sharing long prefixes, which exceed the limits
                     value = (value & 0xff) | 0xabcd_ef01_2345_6789_abcd_ef01_2300;
                 }
                 NodeId::from(value)
@@ -580,6 +711,37 @@ mod tests {
         nodes.sort();
         nodes.dedup();
         nodes
+    }
+
+    /// Routes the key hop by hop from the node `from`:
+    /// returns the node delivering it locally, or [None] if it is dropped.
+    fn route(
+        tables: &HashMap<NodeId, Vec<(KeySubnet, KeyTarget)>>,
+        from: NodeId,
+        key: &NodeId,
+    ) -> Option<NodeId> {
+        let mut current = from;
+        for _ in 0..=2 * BITS as usize {
+            match lookup(&tables[&current], key) {
+                KeyTarget::Local => return Some(current),
+                KeyTarget::Via(next) => {
+                    assert!(
+                        compare_owner_claims(key, &next, &current).is_lt(),
+                        "{current} forwards {key} to {next}, which is not closer"
+                    );
+                    current = next;
+                }
+                KeyTarget::Unroutable => return None,
+            }
+        }
+        panic!("routing loop for key {key}");
+    }
+
+    /// Quantiles of the number of routes per node.
+    fn route_counts(tables: &HashMap<NodeId, Vec<(KeySubnet, KeyTarget)>>) -> Vec<usize> {
+        let mut counts: Vec<usize> = tables.values().map(Vec::len).collect();
+        counts.sort();
+        counts
     }
 
     #[test]
@@ -598,16 +760,20 @@ mod tests {
                 .iter()
                 .map(|root| (*root, ideal_routes(*root, &nodes, k, &mut rng)))
                 .collect();
-            let mut max_entries = 0;
             for routes in tables.values() {
                 assert_partition(routes);
-                max_entries = max_entries.max(routes.len());
+                assert!(routes.len() <= 2 * MAX_MIRRORED_ROUTES + 2 * BITS as usize);
             }
-            assert!(
-                max_entries <= BITS as usize + 2 * (k + 1),
-                "few routes ({max_entries}) per node"
-            );
+            let counts = route_counts(&tables);
+            if !clustered {
+                let median = counts[counts.len() / 2];
+                assert!(
+                    median <= BITS as usize / 2 + 4 * k,
+                    "few routes per node (median {median}, n={n}, k={k})"
+                );
+            }
 
+            let mut dropped = 0;
             for _ in 0..500 {
                 let key = if rng.random_bool(0.2) {
                     // keys of existing nodes and their neighborhood
@@ -617,22 +783,61 @@ mod tests {
                     NodeId::from(rng.random::<u128>() & ID_MASK)
                 };
                 let owner = key_owner(&key, &nodes).unwrap();
-                let mut current = nodes[rng.random_range(0..nodes.len())];
-                let mut hops = 0;
-                loop {
-                    match lookup(&tables[&current], &key) {
-                        KeyTarget::Local => break,
-                        KeyTarget::Via(next) => current = next,
-                        KeyTarget::Unroutable => panic!("all nodes are reachable"),
+                let from = nodes[rng.random_range(0..nodes.len())];
+                match route(&tables, from, &key) {
+                    Some(at) => {
+                        assert_eq!(at, owner, "key {key} delivered to its owner (n={n}, k={k})")
                     }
-                    hops += 1;
-                    assert!(hops <= 2 * BITS as usize, "routing loop for key {key}");
+                    None => dropped += 1,
                 }
-                assert_eq!(
-                    current, owner,
-                    "key {key} delivered to its owner (n={n}, k={k})"
-                );
             }
+            if clustered {
+                // nodes sharing 104 bits exceed the limits of the routes
+                assert!(dropped < 250, "{dropped} keys dropped (n={n}, k={k})");
+            } else {
+                assert_eq!(dropped, 0, "all keys delivered (n={n}, k={k})");
+            }
+        }
+    }
+
+    /// Statistics of the routes per node in large networks.
+    ///
+    /// Run with `cargo test --release -p kira-r2kad key_route_statistics -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "takes long, prints statistics"]
+    fn key_route_statistics() {
+        let mut rng = StdRng::seed_from_u64(0x737461);
+        for (n, k) in [(1000, 3), (1000, 20), (5000, 20)] {
+            let nodes = random_nodes(&mut rng, n, false);
+            let tables: HashMap<NodeId, Vec<(KeySubnet, KeyTarget)>> = nodes
+                .iter()
+                .map(|root| (*root, ideal_routes(*root, &nodes, k, &mut rng)))
+                .collect();
+            let counts = route_counts(&tables);
+            let quantile = |q: f64| counts[((counts.len() - 1) as f64 * q) as usize];
+            let limited = tables
+                .values()
+                .filter(|routes| routes.iter().any(|(_, t)| *t == KeyTarget::Unroutable))
+                .count();
+            let mean = counts.iter().sum::<usize>() as f64 / counts.len() as f64;
+            println!(
+                "n={n} k={k}: routes per node mean {mean:.1}, median {}, p90 {}, p99 {}, max {}; \
+                 nodes exceeding the limit: {limited}",
+                quantile(0.5),
+                quantile(0.9),
+                quantile(0.99),
+                quantile(1.0),
+            );
+            let mut dropped = 0;
+            for _ in 0..20_000 {
+                let key = NodeId::from(rng.random::<u128>() & ID_MASK);
+                let from = nodes[rng.random_range(0..nodes.len())];
+                match route(&tables, from, &key) {
+                    Some(at) => assert_eq!(at, key_owner(&key, &nodes).unwrap()),
+                    None => dropped += 1,
+                }
+            }
+            println!("  random keys dropped: {dropped} of 20000");
         }
     }
 
@@ -652,23 +857,13 @@ mod tests {
             for _ in 0..500 {
                 let key = NodeId::from(rng.random::<u128>() & ID_MASK);
                 let owner = key_owner(&key, &nodes).unwrap();
-                let mut current = nodes[rng.random_range(0..nodes.len())];
-                let mut hops = 0;
-                loop {
-                    match lookup(&tables[&current], &key) {
-                        KeyTarget::Local => {
-                            assert_eq!(current, owner, "key {key} misdelivered");
-                            delivered += 1;
-                            break;
-                        }
-                        KeyTarget::Via(next) => current = next,
-                        KeyTarget::Unroutable => {
-                            dropped += 1;
-                            break;
-                        }
+                let from = nodes[rng.random_range(0..nodes.len())];
+                match route(&tables, from, &key) {
+                    Some(at) => {
+                        assert_eq!(at, owner, "key {key} misdelivered");
+                        delivered += 1;
                     }
-                    hops += 1;
-                    assert!(hops <= 2 * BITS as usize, "routing loop for key {key}");
+                    None => dropped += 1,
                 }
             }
             assert!(delivered > dropped, "most keys are still delivered");

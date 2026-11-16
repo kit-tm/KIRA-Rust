@@ -140,17 +140,10 @@ class KeyIP(IPv6Address):
 def key_owner(key: bytes, node_ids: Iterable[bytes]) -> bytes:
     """Returns the node owning the key in KIRA's key-based routing.
 
-    It is the node sharing the longest prefix with the key and,
-    if several do, the one with the lowest NodeID.
+    It is the node closest to the key by the XOR metric.
     """
     key_value = int.from_bytes(key)
-
-    def claim(node_id: bytes) -> tuple[int, int]:
-        value = int.from_bytes(node_id)
-        shared_prefix = 8 * len(key) - (key_value ^ value).bit_length()
-        return (-shared_prefix, value)
-
-    return min(node_ids, key=claim)
+    return min(node_ids, key=lambda node_id: int.from_bytes(node_id) ^ key_value)
 
 
 KiraIP = NodeIP | PathIP

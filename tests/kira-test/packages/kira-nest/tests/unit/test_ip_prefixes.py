@@ -73,6 +73,7 @@ def test_key_owner_matches_kirad():
         ("1100", "1110"),
         ("1010", "1000"),
         ("0100", "0001"),
+        ("0110", "0011"),
     ]:
         assert key_owner(_left_aligned(key), nodes) == _left_aligned(owner), key
 

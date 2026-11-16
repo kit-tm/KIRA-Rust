@@ -755,7 +755,8 @@ impl Kelly {
         for range in &answer.ranges {
             discovery.covered.insert_subnet(range);
         }
-        // no node shares a longer prefix with the target than the owner
+        // no node is closer to the target than its (XOR) owner, so no node shares a longer
+        // prefix with it
         let shared = shared_prefix_length(&target, &responder);
         if answer.owner && shared < NodeId::BITS {
             discovery
