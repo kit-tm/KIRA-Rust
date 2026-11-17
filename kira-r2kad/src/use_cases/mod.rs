@@ -18,6 +18,7 @@ use crate::{
         NodeId,
         Nonce,
         ProtocolMessage,
+        SafeStateSeqNr,
         UnderlayNeighborSource,
         UnderlayNeighborUpdate,
         control::{
@@ -118,8 +119,9 @@ pub enum ApiEvent {
     VicinityGraph(mpsc::UnboundedSender<String>),
     /// Structured view of the routing table for the control interface.
     RoutingTableView(mpsc::UnboundedSender<RoutingTableView>),
-    /// Underlay neighbors with a link working in both directions.
-    UnderlayNeighbors(mpsc::UnboundedSender<Vec<NodeId>>),
+    /// Underlay neighbors with a link working in both directions, with the state sequence
+    /// number of the underlay neighbor table.
+    UnderlayNeighbors(mpsc::UnboundedSender<(Vec<NodeId>, SafeStateSeqNr)>),
     /// The route of packets to the key in the data plane.
     KeyRoute(NodeId, mpsc::UnboundedSender<KeyRouteView>),
     /// Subscribes to changes of the routing state until the receiver is dropped.

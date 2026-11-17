@@ -122,7 +122,7 @@ echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
 ```
 
 Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
-paths), `underlay_neighbors`, `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
+paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
 notifications about changed contacts and underlay neighbors.
 See `kira_r2kad::domain::control` for the message definitions.
 

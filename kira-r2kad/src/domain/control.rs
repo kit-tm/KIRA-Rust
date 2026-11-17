@@ -225,6 +225,9 @@ pub enum ControlResponse {
         /// The underlay neighbors with a link working in both directions.
         #[serde(with = "hex_ids")]
         neighbors: Vec<NodeId>,
+        /// The state sequence number of the node, which increases with every change of its
+        /// underlay neighbors (and starts again after a restart).
+        state_seq_nr: u32,
     },
     KeyRoute(KeyRouteView),
     Subscribed,

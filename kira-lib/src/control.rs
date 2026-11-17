@@ -174,7 +174,10 @@ async fn handle_connection(
                 .map(ControlResponse::RoutingTable),
             ControlRequest::UnderlayNeighbors => ask(sender, ApiEvent::UnderlayNeighbors)
                 .await
-                .map(|neighbors| ControlResponse::UnderlayNeighbors { neighbors }),
+                .map(|(neighbors, ssn)| ControlResponse::UnderlayNeighbors {
+                    neighbors,
+                    state_seq_nr: ssn.into(),
+                }),
             ControlRequest::KeyRoute { key } => ask(sender, |tx| ApiEvent::KeyRoute(key, tx))
                 .await
                 .map(ControlResponse::KeyRoute),

@@ -17,6 +17,7 @@ use crate::{
         NodeId,
         RoutingTable,
         ULNState,
+        ULNTable,
         UnderlayNeighborId,
         control::{
             BucketView,
@@ -133,7 +134,8 @@ impl<C, const BUCKET_SIZE: usize> ControlInterface<C, BUCKET_SIZE> {
 impl<C, const BUCKET_SIZE: usize> EventHandler for ControlInterface<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
-    C::UnderlayNeighborTable: Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+    C::UnderlayNeighborTable:
+        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
 {
     type Context = C;
@@ -158,7 +160,7 @@ where
                     .map(|(id, _)| *id)
                     .collect();
                 neighbors.sort();
-                let _ = sender.send(neighbors);
+                let _ = sender.send((neighbors, *context.uln_table().state_seq_nr()));
             }
             UseCaseEvent::API(ApiEvent::Subscribe(sender)) => self.subscribers.push(sender),
             UseCaseEvent::Contact(event) if !self.subscribers.is_empty() => {
@@ -197,7 +199,8 @@ where
 impl<C, const BUCKET_SIZE: usize> UseCase for ControlInterface<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
-    C::UnderlayNeighborTable: Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+    C::UnderlayNeighborTable:
+        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
 {
     type State = ReactiveUseCaseState;
@@ -378,6 +381,8 @@ mod tests {
         use_case
             .handle_event(&ctx, UseCaseEvent::API(ApiEvent::UnderlayNeighbors(sender)))
             .unwrap();
-        assert_eq!(receiver.try_recv(), Ok(vec![id("1")]));
+        let (neighbors, ssn) = receiver.try_recv().unwrap();
+        assert_eq!(neighbors, vec![id("1")]);
+        assert_eq!(&ssn, ctx.uln_table().state_seq_nr());
     }
 }

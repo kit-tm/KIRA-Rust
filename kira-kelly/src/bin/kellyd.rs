@@ -187,7 +187,7 @@ impl ControlClient {
 
     async fn neighbors(&mut self) -> std::io::Result<Vec<NodeId>> {
         match self.request(ControlRequest::UnderlayNeighbors).await? {
-            ControlResponse::UnderlayNeighbors { neighbors } => Ok(neighbors),
+            ControlResponse::UnderlayNeighbors { neighbors, .. } => Ok(neighbors),
             other => Err(std::io::Error::other(format!(
                 "unexpected response {other:?}"
             ))),
