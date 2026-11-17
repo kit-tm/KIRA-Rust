@@ -15,8 +15,7 @@ use crate::{
         NodeId,
         RoutingTable,
         key_routing::{
-            CloseNode,
-            FarBucket,
+            Branch,
             derive_key_routes,
             shared_prefix_length,
         },
@@ -75,11 +74,9 @@ impl KeyRoutingEntries {
     where
         RT: RoutingTable<'a, BUCKET_SIZE>,
     {
-        let last = routing_table.get_bucket_index(&root);
-        let mut far = vec![FarBucket::EMPTY; last];
-        // contact of each far bucket selected by proximity neighbor selection
-        let mut selected: Vec<Option<&Contact>> = vec![None; last];
-        let mut close = Vec::new();
+        let mut branches = vec![Branch::EMPTY; NodeId::BITS as usize];
+        // contact of each branch selected by proximity neighbor selection
+        let mut selected: Vec<Option<&Contact>> = vec![None; branches.len()];
 
         for contact in routing_table.iter() {
             if contact.id() == &root {
@@ -87,23 +84,16 @@ impl KeyRoutingEntries {
             }
             let reachable = contact.is_valid() && node_entries.contains_key(contact.id());
             let depth = shared_prefix_length(&root, contact.id()) as usize;
-            if depth >= last {
-                close.push(CloseNode {
-                    id: *contact.id(),
-                    reachable,
-                });
-                continue;
-            }
-            far[depth].present = true;
+            branches[depth].present = true;
             if reachable && selected[depth].is_none_or(|best| is_nearer(contact, best).is_lt()) {
                 selected[depth] = Some(contact);
             }
         }
-        for (bucket, contact) in far.iter_mut().zip(selected) {
-            bucket.via = contact.map(|contact| *contact.id());
+        for (branch, contact) in branches.iter_mut().zip(selected) {
+            branch.via = contact.map(|contact| *contact.id());
         }
 
-        derive_key_routes(root, &far, &close)
+        derive_key_routes(root, &branches)
     }
 
     /// Derives the entries and sends the differences to the forwarding tier.

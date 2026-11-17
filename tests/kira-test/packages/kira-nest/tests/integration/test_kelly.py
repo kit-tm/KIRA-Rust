@@ -34,7 +34,8 @@ def _links(result: dict) -> set[frozenset[str]]:
 
 def _start(kirad_binary, kellyd, kira_topo, conn_helpers) -> KIRATest:
     test = KIRATest[str](kira_topo, kirad_binary=kirad_binary, kellyd_binary=kellyd)
-    conn_helpers.checkup_timeout(test, timeout=1)
+    # 100 daemons with kellyd need more than a second to start on a loaded host
+    conn_helpers.checkup_timeout(test, timeout=10)
     if not conn_helpers.converge(test):
         # KeLLy and key-based routing presume converged routing tables
         pytest.skip("KIRA's routing did not converge")

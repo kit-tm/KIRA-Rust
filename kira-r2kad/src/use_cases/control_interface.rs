@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// Use case answering the requests of the control interface, except for key routes
-/// (see [DeriveKeyRoutingEntries](super::derive_key_routing_entries::DeriveKeyRoutingEntries)),
+/// (see [KeyRoutingEntries](super::derive_key_routing_entries::KeyRoutingEntries)),
 /// and notifying subscribers about changes of the routing state.
 #[derive(Debug)]
 pub struct ControlInterface<C, const BUCKET_SIZE: usize> {

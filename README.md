@@ -97,13 +97,17 @@ a packet to `fcbb::/16` + a 112-bit key is delivered to the node *owning* the ke
 node whose NodeId is closest to the key by the XOR metric, as in KIRA's overlay routing and DHT.
 A packet to the NodeIP of a non-existing node is dropped instead.
 
-Each node derives prefix routes for the KeyIPs from its routing table: a route per non-empty
-bucket to a contact in it, an exact XOR split of the last bucket's range among the closest
-nodes, and `local` routes for the keys it owns, so that sockets bound to `::` receive them.
-Keys of empty bucket ranges and empty parts of the last bucket's range are routed like the
-keys of the other half (the routes are mirrored). Nodes need about 20–60 routes on average,
-a few hundred at most; only nodes whose NodeIds share unusually long prefixes would need
-more than 4096 mirrored routes and drop some keys instead (see the documentation of
+Each node derives prefix routes for the KeyIPs from its routing table: for each depth `d`,
+the NodeIds sharing exactly the first `d` bits with the node form a *branch* (the bucket `d`,
+or a subtree of the last bucket's range). Each non-empty branch is routed to one contact in
+it, which is closer to all keys of the branch, and the keys left after the deepest non-empty
+branch get `local` routes, so that sockets bound to `::` receive them. Compared to routes to
+the owners of the keys, packets take about one more overlay hop on average, but the number of
+routes doesn't depend on the bucket size. Keys of empty branches are
+routed like the keys of the other half (the routes are mirrored). Nodes need about 20–30
+routes on average and up to about 150 for 99 % of the nodes; only nodes whose NodeIds share
+unusually long prefixes would need more than 4096 mirrored routes and drop some keys instead
+(see the documentation of
 `kira_r2kad::domain::key_routing`). The routes use the same encapsulation as the routes to
 the contacts.
 
