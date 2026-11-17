@@ -185,9 +185,13 @@ impl ControlClient {
         }
     }
 
-    async fn neighbors(&mut self) -> std::io::Result<Vec<NodeId>> {
+    /// The underlay neighbors and the state sequence number of the node.
+    async fn neighbors(&mut self) -> std::io::Result<(Vec<NodeId>, u32)> {
         match self.request(ControlRequest::UnderlayNeighbors).await? {
-            ControlResponse::UnderlayNeighbors { neighbors, .. } => Ok(neighbors),
+            ControlResponse::UnderlayNeighbors {
+                neighbors,
+                state_seq_nr,
+            } => Ok((neighbors, state_seq_nr)),
             other => Err(std::io::Error::other(format!(
                 "unexpected response {other:?}"
             ))),
@@ -453,7 +457,7 @@ async fn main() {
         ..Default::default()
     };
     // kirad answers late while it is busy, e.g., during its startup
-    let (table, neighbors) = loop {
+    let (table, (neighbors, state_seq_nr)) = loop {
         match (control.table().await, control.neighbors().await) {
             (Ok(table), Ok(neighbors)) => break (table, neighbors),
             (Err(e), _) | (_, Err(e)) => {
@@ -462,7 +466,7 @@ async fn main() {
             }
         }
     };
-    let mut kelly = Kelly::new(config, table, neighbors, Instant::now());
+    let mut kelly = Kelly::new(config, table, neighbors, state_seq_nr, Instant::now());
 
     let (events_tx, mut events) = mpsc::unbounded_channel();
     subscribe(args.control_socket.clone(), events_tx);
@@ -545,10 +549,10 @@ async fn main() {
             () = sleep_until(refresh) => {
                 refresh_at = None;
                 match (control.table().await, control.neighbors().await) {
-                    (Ok(table), Ok(neighbors)) => {
+                    (Ok(table), Ok((neighbors, state_seq_nr))) => {
                         let now = Instant::now();
                         kelly.update_table(table, now);
-                        kelly.update_neighbors(neighbors, now);
+                        kelly.update_neighbors(neighbors, state_seq_nr, now);
                     }
                     (Err(e), _) | (_, Err(e)) => {
                         tracing::warn!(error = %e, "reading the routing state failed, reconnecting");

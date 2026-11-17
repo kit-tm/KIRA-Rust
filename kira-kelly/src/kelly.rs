@@ -58,6 +58,12 @@ pub struct Config {
     pub max_parallel_walks: usize,
     /// Interval of sending the own link parameters to the nodes in the discovery range.
     pub info_refresh: Duration,
+    /// Time to wait for the acknowledgment of the link parameters before sending them again,
+    /// doubled after every attempt.
+    pub info_retry: Duration,
+    /// How often unacknowledged link parameters are sent again before waiting for the next
+    /// refresh.
+    pub info_retries: u32,
     /// Delay to collect changes before sending link parameters and topology updates.
     pub debounce: Duration,
     /// Time to wait for the acknowledgment of a topology update by the relay.
@@ -75,6 +81,8 @@ impl Default for Config {
             query_retries: 3,
             max_parallel_walks: 64,
             info_refresh: Duration::from_secs(30),
+            info_retry: Duration::from_secs(1),
+            info_retries: 4,
             debounce: Duration::from_millis(200),
             update_ack_timeout: Duration::from_secs(1),
             monitor_lease: Duration::from_secs(60),
@@ -178,6 +186,9 @@ enum Timer {
     Query(u64),
     InfoRefresh,
     SendInfo,
+    /// Sends the link parameters to the node again unless they were acknowledged since the
+    /// attempt.
+    InfoRetry(NodeId, u32),
     SendUpdate,
     UpdateAck(u64),
     LeaseRefresh,
@@ -226,6 +237,15 @@ struct Discovery {
     stats: DiscoveryStats,
 }
 
+/// Link parameters sent to a node without acknowledgment yet.
+#[derive(Debug)]
+struct UnackedInfo {
+    /// The version last sent.
+    version: u32,
+    /// Number of the last attempt, starting at 0.
+    attempt: u32,
+}
+
 #[derive(Debug)]
 struct PendingUpdate {
     seq: u64,
@@ -248,10 +268,13 @@ pub struct Kelly {
     scheduled_update: bool,
 
     // link parameters
-    info_version: u64,
+    /// The state sequence number of the node, the version of its link parameters.
+    info_version: u32,
     infos: HashMap<NodeId, (LinkParams, Instant)>,
     /// When the own link parameters were last sent to a node in reply to its ones.
     info_replies: HashMap<NodeId, Instant>,
+    /// Nodes that haven't acknowledged the own link parameters yet.
+    unacked_infos: HashMap<NodeId, UnackedInfo>,
 
     // topology updates
     update_seq: u64,
@@ -274,7 +297,16 @@ pub struct Kelly {
 
 impl Kelly {
     /// Creates the instance of the node with the given routing table and underlay neighbors.
-    pub fn new(config: Config, table: TableInfo, neighbors: Vec<NodeId>, now: Instant) -> Self {
+    ///
+    /// `state_seq_nr` is the state sequence number of the node in KIRA, which versions its
+    /// link parameters.
+    pub fn new(
+        config: Config,
+        table: TableInfo,
+        neighbors: Vec<NodeId>,
+        state_seq_nr: u32,
+        now: Instant,
+    ) -> Self {
         let mut kelly = Self {
             config,
             now,
@@ -285,9 +317,10 @@ impl Kelly {
             timer_counter: 0,
             scheduled_info: false,
             scheduled_update: false,
-            info_version: rand::random::<u32>() as u64,
+            info_version: state_seq_nr,
             infos: HashMap::new(),
             info_replies: HashMap::new(),
+            unacked_infos: HashMap::new(),
             update_seq: (rand::random::<u32>() as u64) << 32,
             pending_update: None,
             monitors: HashMap::new(),
@@ -315,7 +348,7 @@ impl Kelly {
 
     /// The own link parameters.
     pub fn params(&self) -> LinkParams {
-        LinkParams::of(self.root(), &self.neighbors)
+        LinkParams::of(self.root(), &self.neighbors).with_version(self.info_version)
     }
 
     /// The link parameters received from other nodes.
@@ -385,12 +418,19 @@ impl Kelly {
             .collect();
         let info = self.info_message();
         for node in new {
-            self.send(Destination::Node(node), info.clone());
+            self.send_info(node, info.clone());
         }
     }
 
     /// Updates the underlay neighbors of the node.
-    pub fn update_neighbors(&mut self, mut neighbors: Vec<NodeId>, now: Instant) {
+    ///
+    /// `state_seq_nr` is the state sequence number of the node in KIRA with these neighbors.
+    pub fn update_neighbors(
+        &mut self,
+        mut neighbors: Vec<NodeId>,
+        state_seq_nr: u32,
+        now: Instant,
+    ) {
         self.now = now;
         neighbors.sort();
         neighbors.dedup();
@@ -398,7 +438,7 @@ impl Kelly {
             return;
         }
         self.neighbors = neighbors;
-        self.info_version += 1;
+        self.info_version = state_seq_nr;
         self.schedule_info();
         if !self.scheduled_update {
             self.scheduled_update = true;
@@ -411,7 +451,6 @@ impl Kelly {
         self.monitors.retain(|_, expiry| *expiry > now);
         Message::NeighborInfo {
             params: self.params(),
-            version: self.info_version,
             monitors: self
                 .monitors
                 .iter()
@@ -430,11 +469,57 @@ impl Kelly {
         }
     }
 
+    /// Sends the link parameters to the node and sends them again if they aren't
+    /// acknowledged.
+    fn send_info(&mut self, node: NodeId, info: Message) {
+        let Message::NeighborInfo { params, .. } = &info else {
+            unreachable!("only link parameters are acknowledged");
+        };
+        self.unacked_infos.insert(
+            node,
+            UnackedInfo {
+                version: params.version,
+                attempt: 0,
+            },
+        );
+        self.schedule(self.config.info_retry, Timer::InfoRetry(node, 0));
+        self.send(Destination::Node(node), info);
+    }
+
+    fn on_info_retry(&mut self, node: NodeId, attempt: u32) {
+        let Some(unacked) = self.unacked_infos.get_mut(&node) else {
+            return;
+        };
+        if unacked.attempt != attempt {
+            // sent again in the meantime
+            return;
+        }
+        if attempt >= self.config.info_retries {
+            // the next refresh tries again
+            self.unacked_infos.remove(&node);
+            return;
+        }
+        let attempt = attempt + 1;
+        let info = self.info_message();
+        let Message::NeighborInfo { params, .. } = &info else {
+            unreachable!("info_message returns link parameters");
+        };
+        let version = params.version;
+        let unacked = self.unacked_infos.get_mut(&node).expect("checked above");
+        unacked.attempt = attempt;
+        unacked.version = version;
+        self.schedule(
+            self.config.info_retry * 2u32.saturating_pow(attempt),
+            Timer::InfoRetry(node, attempt),
+        );
+        self.send(Destination::Node(node), info);
+    }
+
     fn send_info_to_range(&mut self) {
         let info = self.info_message();
         let recipients: Vec<NodeId> = self.table.known_in_range().copied().collect();
         for node in recipients {
-            self.send(Destination::Node(node), info.clone());
+            self.send_info(node, info.clone());
         }
     }
 
@@ -544,6 +629,7 @@ impl Kelly {
                 self.scheduled_info = false;
                 self.send_info_to_range();
             }
+            Timer::InfoRetry(node, attempt) => self.on_info_retry(node, attempt),
             Timer::SendUpdate => {
                 self.scheduled_update = false;
                 self.send_update();
@@ -584,10 +670,16 @@ impl Kelly {
                 let size = Envelope::new(sender, part.clone()).encode().len();
                 self.on_query_part(sender, part, size);
             }
-            Message::NeighborInfo {
-                params, monitors, ..
-            } => {
+            Message::NeighborInfo { params, monitors } => {
                 if params.node == sender {
+                    self.send(
+                        Destination::Node(sender),
+                        Message::NeighborInfoAck {
+                            version: params.version,
+                        },
+                    );
+                    // the node knows its parameters best, also with a lower version after a
+                    // restart
                     self.infos.insert(sender, (params, now));
                     // the sender reports the parameters of the nodes in its range, which
                     // needn't include the sender in the own range
@@ -599,7 +691,7 @@ impl Kelly {
                     if sender != self.root() && !replied && !self.table.in_range(&sender) {
                         self.info_replies.insert(sender, now);
                         let info = self.info_message();
-                        self.send(Destination::Node(sender), info);
+                        self.send_info(sender, info);
                     }
                 }
                 for (monitor, remaining) in monitors {
@@ -615,6 +707,15 @@ impl Kelly {
                 if new {
                     // the nodes in the range learn about the monitor
                     self.schedule_info();
+                }
+            }
+            Message::NeighborInfoAck { version } => {
+                if self
+                    .unacked_infos
+                    .get(&sender)
+                    .is_some_and(|unacked| unacked.version <= version)
+                {
+                    self.unacked_infos.remove(&sender);
                 }
             }
             Message::MonitorAck => {}
@@ -770,8 +871,14 @@ impl Kelly {
             full.extend(path);
             discovery.topology.add_path(&full, LinkOrigin::Discovered);
         }
+        // the answers may contain different versions of the parameters of a node: the newest
+        // passed on by other nodes, but the responder's own ones in any case
         for params in answer.params {
-            discovery.params.insert(params.node, params);
+            if params.node == responder {
+                discovery.params.insert(params.node, params);
+            } else {
+                params.store_newest(&mut discovery.params);
+            }
         }
         discovery.relays.extend(answer.relays);
         discovery.queried.insert(responder);

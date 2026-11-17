@@ -29,7 +29,12 @@ It runs as a separate process next to `kirad` on every node:
    `--max-parallel-walks` walks in parallel. This guarantees that all nodes are found while
    querying only about 1/(2k−2) of the nodes (≈ 4 % for k = 20).
 2. **Link completion.** Every `kellyd` sends its degree and the XOR sum of its neighbors'
-   NodeIds to the nodes in its discovery range, which return them in answers. Missing links of
+   NodeIds to the nodes in its discovery range, which return them in answers. The receivers
+   acknowledge them, unacknowledged ones are sent again after 1, 2, 4 and 8 s, and all are
+   refreshed every 30 s. The parameters carry KIRA's state sequence number of the node, which
+   increases with every change of its underlay neighbors: of the parameters passed on by other
+   nodes, the discovering node keeps the newest, while parameters received from the node
+   itself always replace the known ones (the number starts again after a restart). Missing links of
    nodes with one or two missing links are calculated (stages 1–3) and remaining gaps can be
    filled by additional queries to the nodes missing most links (`requery`).
 3. **Incremental updates.** A monitoring node registers at the *relays* of the discovery

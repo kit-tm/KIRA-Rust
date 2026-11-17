@@ -4,6 +4,8 @@
 //!   KIRA's data plane delivers it to the node owning the target.
 //! - All other messages, including the responses, are sent to the NodeIP of the receiver.
 
+use std::collections::HashMap;
+
 use kira_r2kad::domain::{
     KeySubnet,
     NodeId,
@@ -31,15 +33,41 @@ pub struct LinkParams {
     pub degree: u16,
     /// XOR of the [NodeId]s of all physical neighbors.
     pub neighbor_sum: NodeId,
+    /// The state sequence number of the node in KIRA when the parameters were taken, which
+    /// increases with every change of its underlay neighbors.
+    ///
+    /// Of the parameters passed on by other nodes, the highest version is the current one.
+    /// As the number starts again after a restart, the parameters received from the node
+    /// itself always replace the known ones.
+    pub version: u32,
 }
 
 impl LinkParams {
-    /// Calculates the parameters of the node with the given neighbors.
+    /// Calculates the parameters of the node with the given neighbors (version 0).
     pub fn of(node: NodeId, neighbors: &[NodeId]) -> Self {
         Self {
             node,
             degree: u16::try_from(neighbors.len()).unwrap_or(u16::MAX),
             neighbor_sum: xor_sum(neighbors),
+            version: 0,
+        }
+    }
+
+    /// The parameters with the given version.
+    pub fn with_version(self, version: u32) -> Self {
+        Self { version, ..self }
+    }
+
+    /// Stores the parameters in the map unless it holds a newer version of them.
+    ///
+    /// Returns if they were stored.
+    pub fn store_newest(self, known: &mut HashMap<NodeId, LinkParams>) -> bool {
+        match known.get(&self.node) {
+            Some(current) if current.version > self.version => false,
+            _ => {
+                known.insert(self.node, self);
+                true
+            }
         }
     }
 }
@@ -83,13 +111,15 @@ pub enum Message {
     /// The link parameters of the sender, sent to the nodes in its discovery range.
     NeighborInfo {
         params: LinkParams,
-        version: u64,
         /// Monitors registered at the sender with the remaining seconds of their lease.
         ///
         /// The nodes in the range forward topology updates to them as well, in case they
         /// select other relays than the monitors registered at.
         monitors: Vec<(NodeId, u32)>,
     },
+    /// Confirms the reception of the [Message::NeighborInfo] with the version of its
+    /// [LinkParams].
+    NeighborInfoAck { version: u32 },
     /// Registers the sender as monitor of the topology changes in the receiver's range.
     MonitorRegister { lease_secs: u32 },
     /// Confirms a [Message::MonitorRegister].
@@ -235,6 +265,20 @@ mod tests {
 
     fn id(value: u128) -> NodeId {
         NodeId::from(value)
+    }
+
+    #[test]
+    fn newest_link_params_win() {
+        let mut known = HashMap::new();
+        let old = LinkParams::of(id(1), &[id(2)]).with_version(1);
+        let new = LinkParams::of(id(1), &[id(2), id(3)]).with_version(2);
+        assert!(new.store_newest(&mut known));
+        assert!(!old.store_newest(&mut known), "older version is ignored");
+        assert_eq!(known[&id(1)], new);
+        assert!(new.store_newest(&mut known), "same version is stored again");
+        let other = LinkParams::of(id(4), &[id(1)]);
+        assert!(other.store_newest(&mut known));
+        assert_eq!(known.len(), 2);
     }
 
     #[test]

@@ -202,6 +202,8 @@ pub struct Network {
     queue: BinaryHeap<Reverse<Delivery>>,
     order: u64,
     pub delivered: usize,
+    /// Messages sent before this time are lost, like in a data plane that isn't ready yet.
+    lost_until: Option<Instant>,
 }
 
 impl Network {
@@ -212,7 +214,7 @@ impl Network {
             .map(|node| {
                 let table = TableInfo::new(&routing_table(&real, *node, k));
                 let neighbors = real.neighbors(node).collect();
-                (*node, Kelly::new(config.clone(), table, neighbors, now))
+                (*node, Kelly::new(config.clone(), table, neighbors, 1, now))
             })
             .collect();
         Self {
@@ -223,11 +225,17 @@ impl Network {
             queue: BinaryHeap::new(),
             order: 0,
             delivered: 0,
+            lost_until: None,
         }
     }
 
     pub fn now(&self) -> Instant {
         self.now
+    }
+
+    /// Loses all messages sent before the time.
+    pub fn lose_messages_until(&mut self, until: Instant) {
+        self.lost_until = Some(until);
     }
 
     fn collect_transmits(&mut self) {
@@ -238,7 +246,8 @@ impl Network {
                     Destination::Node(to) => to,
                     Destination::Key(key) => key_owner(&key, &all).expect("network not empty"),
                 };
-                if !self.real.contains(&to) {
+                if !self.real.contains(&to) || self.lost_until.is_some_and(|until| self.now < until)
+                {
                     continue;
                 }
                 self.order += 1;
@@ -309,7 +318,9 @@ impl Network {
             let neighbors = self.real.neighbors(&node).collect();
             let kelly = self.nodes.get_mut(&node).expect("node exists");
             kelly.update_table(table, now);
-            kelly.update_neighbors(neighbors, now);
+            // KIRA increases the state sequence number with every change of the neighbors
+            let state_seq_nr = kelly.params().version + 1;
+            kelly.update_neighbors(neighbors, state_seq_nr, now);
         }
     }
 }
@@ -320,6 +331,10 @@ mod tests {
     use crate::{
         DiscoveryOptions,
         link_completion::Stage,
+        messages::{
+            LinkParams,
+            Message,
+        },
     };
 
     fn discover(
@@ -396,6 +411,77 @@ mod tests {
                 result.stats
             );
         }
+    }
+
+    #[test]
+    fn link_parameters_of_the_node_itself_replace_known_ones() {
+        let mut rng = StdRng::seed_from_u64(10);
+        let real = random_graph(&mut rng, 20, 20);
+        let mut network = Network::new(real, 3, Config::default());
+        let nodes: Vec<NodeId> = network.real.nodes().copied().collect();
+        let (receiver, sender) = (nodes[0], nodes[1]);
+        let now = network.now();
+        let info = |neighbors: &[NodeId], version: u32| {
+            Envelope::new(
+                sender,
+                Message::NeighborInfo {
+                    params: LinkParams::of(sender, neighbors).with_version(version),
+                    monitors: vec![],
+                },
+            )
+        };
+        let node = network.nodes.get_mut(&receiver).unwrap();
+        node.handle_message(info(&nodes[2..5], 7), now);
+        // after a restart, KIRA's state sequence number of the sender starts again
+        node.handle_message(info(&nodes[2..4], 1), now);
+        let known = node
+            .known_params()
+            .find(|params| params.node == sender)
+            .unwrap();
+        assert_eq!((known.degree, known.version), (2, 1));
+        // the acknowledgments name the received versions
+        let acks: Vec<u32> = std::iter::from_fn(|| node.poll_transmit())
+            .filter_map(|transmit| match transmit.envelope.message {
+                Message::NeighborInfoAck { version } => Some(version),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, [7, 1]);
+    }
+
+    #[test]
+    fn link_parameters_lost_at_start_are_sent_again() {
+        let mut rng = StdRng::seed_from_u64(9);
+        let real = random_graph(&mut rng, 300, 300);
+        let nodes: Vec<NodeId> = real.nodes().copied().collect();
+        let requester = nodes[rng.random_range(0..nodes.len())];
+        let config = Config::default();
+        let mut network = Network::new(real, 20, config.clone());
+        // the data plane of KIRA isn't ready for the first messages after the start
+        network.lose_messages_until(network.now() + Duration::from_secs(3));
+        // the last retry is sent long before the first refresh
+        let retries: Duration = (0..config.info_retries)
+            .map(|attempt| config.info_retry * 2u32.pow(attempt))
+            .sum();
+        assert!(retries < config.info_refresh);
+        network.run(retries + Duration::from_secs(1));
+
+        let options = DiscoveryOptions {
+            stage: Stage::BruteForce,
+            requery_rounds: 0,
+            monitor: false,
+        };
+        let now = network.now();
+        network
+            .nodes
+            .get_mut(&requester)
+            .unwrap()
+            .start_discovery(options, now)
+            .unwrap();
+        network.run_discovery(requester);
+        check(&network, requester, 20, true);
+        let result = network.nodes[&requester].result().unwrap();
+        assert!(result.stats.calculated_links > 0, "links calculated");
     }
 
     #[test]
