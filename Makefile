@@ -9,6 +9,8 @@ DATA_PREFIX = kirad/conf
 
 PREFIX ?= /usr/local
 SYSTEMD_DIR = $(PREFIX)/lib/systemd/system
+# drop-in forwarding *.kira.internal lookups to kirad
+RESOLVED_DIR = /etc/systemd/resolved.conf.d
 BIN_DIR = $(PREFIX)/bin
 SHARE_DIR = $(PREFIX)/share/$(PKGNAME)
 
@@ -56,6 +58,10 @@ install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(BIN_PATH)
 	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
 	systemctl daemon-reload
 
+	$(INSTALL) -m 755 -d $(RESOLVED_DIR)
+	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-resolved.conf $(RESOLVED_DIR)/kira.conf
+	-systemctl try-reload-or-restart systemd-resolved.service
+
 
 .PHONY: uninstall
 uninstall:
@@ -64,6 +70,9 @@ uninstall:
 	rm $(SYSTEMD_DIR)/kirad.service
 	rm $(SYSTEMD_DIR)/kirad@.service
 	systemctl daemon-reload
+
+	rm -f $(RESOLVED_DIR)/kira.conf
+	-systemctl try-reload-or-restart systemd-resolved.service
 
 	rm -r $(SHARE_DIR)/
 

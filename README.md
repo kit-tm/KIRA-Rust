@@ -42,6 +42,10 @@ To generate and view the documentation for the respective packages, run:
 make doc
 ```
 
+Further documents:
+
+- [Node names (`*.kira.internal`)](docs/dns.md): resolving the names of KIRA nodes via the DHT
+
 ## Fast Forwarding
 
 Data packets are forwarded along paths identified by PathIDs (see section 3.10 of the [KIRA] draft).
@@ -193,6 +197,12 @@ systemctl enable --now kirad@$(systemd-escape 4,2).service
 
 This will exclude the interface `4` and `2` interface from being managed by the routing daemon.
 You can obtain a list of all your interfaces by running `ip link`.
+
+#### Node Names
+
+Each node registers its host name in the DHT, so applications on KIRA nodes can reach
+other nodes by name, e.g. `ssh k12.kira.internal`.
+The installation configures systemd-resolved accordingly; see [docs/dns.md](docs/dns.md).
 
 ## Message Statistics
 

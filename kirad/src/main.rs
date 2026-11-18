@@ -1,3 +1,8 @@
+#[cfg(feature = "dns")]
+use std::net::{
+    Ipv6Addr,
+    SocketAddrV6,
+};
 use std::{
     collections::HashSet,
     num::NonZeroU32,
@@ -27,8 +32,11 @@ use kira_forwarding::{
     nflog::listen_dropped_packets,
     tables::native_tables::NativeFwdTables,
 };
+#[cfg(feature = "dns")]
+use kira_lib::dns;
 use kira_lib::{
     Kira,
+    dht::DhtClient,
     io::udp::async_channel,
     underlay::observe_underlay,
 };
@@ -182,6 +190,42 @@ struct Args {
     /// Must be the same on all nodes of the network.
     #[arg(long, env = "KIRA_FORWARDING", value_enum, default_value_t)]
     forwarding: ForwardingMode,
+
+    /// Name (a single label) under which this node registers its NodeIP in the DHT.
+    ///
+    /// Defaults to the host name (up to the first dot).
+    /// Other nodes resolve it as `<name>.<zone>`, e.g. `k11.kira.internal`.
+    #[cfg(feature = "dns")]
+    #[arg(long, env = "KIRA_DNS_NAME")]
+    dns_name: Option<String>,
+
+    /// DNS zone of the names of KIRA nodes which are resolved via the DHT.
+    #[cfg(feature = "dns")]
+    #[arg(long, env = "KIRA_DNS_ZONE", default_value = dns::DEFAULT_ZONE)]
+    dns_zone: String,
+
+    /// IPv6 socket addresses the DNS resolver listens on (comma-separated).
+    #[cfg(feature = "dns")]
+    #[arg(
+        long,
+        env = "KIRA_DNS_LISTEN",
+        value_delimiter = ',',
+        default_value = dns::DEFAULT_LISTEN
+    )]
+    dns_listen: Vec<SocketAddrV6>,
+
+    /// IPv6 socket address of a DNS server that queries for names outside the zone
+    /// are relayed to, e.g. `[2001:db8::53]:53`.
+    ///
+    /// Without upstream server, these queries are refused.
+    #[cfg(feature = "dns")]
+    #[arg(long, env = "KIRA_DNS_UPSTREAM")]
+    dns_upstream: Option<SocketAddrV6>,
+
+    /// Disable the DNS resolver and the registration of the name in the DHT.
+    #[cfg(feature = "dns")]
+    #[arg(long, env = "KIRA_NO_DNS")]
+    no_dns: bool,
 }
 
 #[tokio::main]
@@ -191,6 +235,8 @@ async fn main() {
     let ip_prefixes =
         IpPrefixes::with_key_ip(args.node_ip_prefix, args.path_ip_prefix, args.key_ip_prefix)
             .unwrap_or_else(|e| Args::command().error(ErrorKind::ArgumentConflict, e).exit());
+    #[cfg(feature = "dns")]
+    let dns_names = (!args.no_dns).then(|| dns_names(&args));
 
     // Setup tracing environment
     {
@@ -313,13 +359,13 @@ async fn main() {
         "Starting node..."
     );
 
-    let excluded_interfaces = args.excluded_interfaces.map_or_else(
+    let excluded_interfaces = args.excluded_interfaces.as_ref().map_or_else(
         // DEFAULT: ignore loopback
         || HashSet::from([NonZeroU32::new(1).unwrap().into()]),
         |vec| {
             HashSet::from_iter(
-                vec.into_iter()
-                    .map(|id| NonZeroU32::new(id).expect("Valid InterfaceId > 0").into()),
+                vec.iter()
+                    .map(|&id| NonZeroU32::new(id).expect("Valid InterfaceId > 0").into()),
             )
         },
     );
@@ -449,7 +495,7 @@ async fn main() {
 
     tracing::info!(forwarding = ?args.forwarding, "Setting up fast forwarding");
     // The forwarding tables and what is needed to remove the forwarding state on shutdown
-    let (mut kira, cleanup) = match args.forwarding {
+    let (mut kira, cleanup, dht) = match args.forwarding {
         ForwardingMode::Gre => {
             let (connection_nfnetlink, handle_nfnetlink, _) =
                 new_connection(NETLINK_NETFILTER).unwrap();
@@ -497,11 +543,12 @@ async fn main() {
                 control.take(),
             )
             .with_dropped_packets(dropped_rx);
+            let dht = kira.dht_client();
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
                 .spawn(kira.start())
                 .unwrap();
-            (kira, cleanup)
+            (kira, cleanup, dht)
         }
         #[cfg(feature = "srv6")]
         ForwardingMode::Srv6 => {
@@ -563,13 +610,21 @@ async fn main() {
                 control.take(),
             )
             .with_dropped_packets(dropped_rx);
+            let dht = kira.dht_client();
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
                 .spawn(kira.start())
                 .unwrap();
-            (kira, cleanup)
+            (kira, cleanup, dht)
         }
     };
+
+    #[cfg(feature = "dns")]
+    if let Some((zone, fqdn)) = dns_names {
+        start_dns(&args, zone, fqdn, dht, ip_prefixes.node_ip(&root_id));
+    }
+    #[cfg(not(feature = "dns"))]
+    let _: Option<DhtClient> = dht;
 
     log::debug!("Waiting for stop signal");
     let mut signals: Signals = Signals::new([SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGPIPE])
@@ -650,4 +705,85 @@ enum ForwardingCleanup {
         /// Task holding the eBPF program
         attach: tokio::task::JoinHandle<()>,
     },
+}
+
+/// Returns the DNS zone and the fully qualified name of this node (if it has a usable one).
+///
+/// Exits on invalid arguments.
+#[cfg(feature = "dns")]
+fn dns_names(args: &Args) -> (String, Option<String>) {
+    let zone = dns::record::validate_name(&args.dns_zone)
+        .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit());
+
+    // an explicitly configured name must be valid, the host name may not be usable
+    let name = match &args.dns_name {
+        Some(name) => Some(
+            dns::record::validate_label(name)
+                .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit()),
+        ),
+        None => match host_name() {
+            Ok(host) => match dns::record::validate_label(&host) {
+                Ok(name) => Some(name),
+                Err(e) => {
+                    eprintln!("Host name not usable as DNS name, not registering a name: {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!("Reading the host name failed, not registering a name: {e}");
+                None
+            }
+        },
+    };
+    let fqdn = name.map(|name| format!("{name}.{zone}"));
+    (zone, fqdn)
+}
+
+/// Starts the DNS resolver and registers the name of this node in the DHT.
+#[cfg(feature = "dns")]
+fn start_dns(
+    args: &Args,
+    zone: String,
+    fqdn: Option<String>,
+    dht: Option<DhtClient>,
+    node_ip: Ipv6Addr,
+) {
+    let Some(dht) = dht else {
+        log::error!("No DHT access, DNS is disabled");
+        return;
+    };
+
+    if let Some(fqdn) = &fqdn {
+        tracing::info!(%fqdn, %node_ip, "Registering name in the DHT");
+        tokio::task::Builder::new()
+            .name("DNS registration")
+            .spawn(dns::register(dht.clone(), fqdn.clone(), node_ip))
+            .unwrap();
+    }
+
+    if args.dns_listen.is_empty() {
+        return;
+    }
+    let config = dns::DnsServerConfig {
+        zone,
+        listen: args.dns_listen.clone(),
+        upstream: args.dns_upstream,
+        local: fqdn.map(|fqdn| (fqdn, node_ip)),
+    };
+    tokio::task::Builder::new()
+        .name("DNS server")
+        .spawn(dns::DnsServer::new(config, dht).run())
+        .unwrap();
+}
+
+/// Returns the host name up to the first dot.
+#[cfg(feature = "dns")]
+fn host_name() -> std::io::Result<String> {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
+    Ok(host
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_string())
 }

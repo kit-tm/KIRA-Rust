@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -20,7 +21,7 @@ from ipaddress import (
     IPv6Network,
 )
 from itertools import chain
-from subprocess import PIPE, Popen
+from subprocess import PIPE, Popen, TimeoutExpired, run
 from typing import Any
 from urllib.parse import urlencode
 
@@ -192,6 +193,7 @@ class KIRANode(Namespace):
     ENV_LOG_PATH = "KIRAD_LOG_PATH"
     # directory for the message statistics of kirad (`<node>.json`, see kira_emu.stats)
     ENV_STATS_DIR = "KIRA_STATS_DIR"
+    DNS_ZONE = "kira.internal"
 
     def __init__(
         self,
@@ -227,6 +229,41 @@ class KIRANode(Namespace):
             stdout=logfile,
             stderr=logfile,
         )
+
+    @cached_property
+    def dns_name(self) -> str:
+        """The DNS label kirad registers for this node (derived from its name)."""
+        label = re.sub(r"[^a-z0-9-]", "-", self.name.lower()).strip("-")[:63]
+        return label or "node"
+
+    @property
+    def fqdn(self) -> str:
+        """The name other nodes resolve this node with, e.g. `k11.kira.internal`."""
+        return f"{self.dns_name}.{self.DNS_ZONE}"
+
+    def resolve(self, name: str, timeout: float = 10.0) -> list[IPv6Address]:
+        """Resolves the name in the node's namespace like any application does.
+
+        Uses `getaddrinfo(3)` (via `getent ahosts`), so the result depends on
+        the resolver configuration of the namespace (see `/etc/netns/`).
+        """
+        try:
+            res = run(
+                ["ip", "netns", "exec", self.id, "getent", "ahosts", name],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except TimeoutExpired:
+            return []
+        addrs = []
+        for line in res.stdout.splitlines():
+            with contextlib.suppress(AddressValueError, IndexError):
+                addr = IPv6Address(line.split()[0])
+                if addr not in addrs:
+                    addrs.append(addr)
+        return addrs
 
     @cached_property
     def api(self) -> KIRANodeApi:

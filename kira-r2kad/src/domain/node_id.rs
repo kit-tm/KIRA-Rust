@@ -92,6 +92,24 @@ impl NodeId {
         }
     }
 
+    /// Derives a [NodeId] from arbitrary data with SHAKE-256.
+    ///
+    /// Squeezes exactly [NodeId::SIZE] bytes, so the same data always maps to the
+    /// same [NodeId]. This uses the same hash function as the PathIDs, e.g. to
+    /// derive DHT keys from names.
+    pub fn from_shake256(data: &[u8]) -> Self {
+        use digest::{
+            ExtendableOutput,
+            Update,
+        };
+
+        let mut hasher = shake::Shake256::default();
+        hasher.update(data);
+        let mut bytes = [0u8; Self::SIZE];
+        hasher.finalize_xof_into(&mut bytes);
+        Self::from(bytes)
+    }
+
     /// Creates an all zeroed-out id with the LSB set to the given value.
     pub fn with_lsb(lsb: u8) -> Self {
         Self {
@@ -513,6 +531,14 @@ mod tests {
 
     use super::NodeId;
     use crate::domain::SharedPrefix;
+
+    #[test]
+    fn from_shake256_is_deterministic() {
+        let a = NodeId::from_shake256(b"kira-dns:k11.kira.internal");
+        assert_eq!(a, NodeId::from_shake256(b"kira-dns:k11.kira.internal"));
+        assert_ne!(a, NodeId::from_shake256(b"kira-dns:k12.kira.internal"));
+        assert!(a <= NodeId::MAX);
+    }
 
     #[test]
     fn prefix_one() {
