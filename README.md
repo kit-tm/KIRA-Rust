@@ -105,6 +105,18 @@ systemctl enable --now kirad@$(systemd-escape 4,2).service
 This will exclude the interface `4` and `2` interface from being managed by the routing daemon.
 You can obtain a list of all your interfaces by running `ip link`.
 
+#### DHT Module
+
+The DHT module `kira-dht` runs next to `kirad` and is started by systemd on the first
+connection to its varlink socket `/run/edu.kit.tm.telematics.kira.dht`:
+
+```sh
+systemctl enable --now kira-dht.socket
+```
+
+Use `systemctl enable --now kira-dht.service` to start it at boot instead.
+`kira-dht` waits for `kirad` and reconnects whenever it restarts.
+
 ## Development
 
 You should install the following additional dependencies for development:

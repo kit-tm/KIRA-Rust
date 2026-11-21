@@ -1,0 +1,12 @@
+[Unit]
+Description=KIRA DHT Varlink Socket
+Documentation=https://gitlab.kit.edu/kit/tm/telematics/kira/kira-rust
+
+[Socket]
+ListenStream=/run/edu.kit.tm.telematics.kira.dht
+FileDescriptorName=varlink
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -2,6 +2,7 @@ INSTALL ?= install
 
 BIN_NAME = kirad
 BIN_PATH = target/release/$(BIN_NAME)
+DHT_BIN_PATH = target/release/kira-dht
 
 PKGNAME=kira
 PKG_PREFIX = pkg
@@ -19,7 +20,7 @@ default: build
 build:
 	cargo build
 
-$(BIN_PATH):
+$(BIN_PATH) $(DHT_BIN_PATH):
 	cargo build --release
 
 .PHONY: build-release
@@ -42,21 +43,27 @@ $(PKG_PREFIX)/%: $(PKG_PREFIX)/%.m4 FORCE
 FORCE:
 
 .PHONY: install
-install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(BIN_PATH)
+install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(PKG_PREFIX)/kira-dht.service $(BIN_PATH) $(DHT_BIN_PATH)
 	$(INSTALL) -m 755 $(BIN_PATH) $(BIN_DIR)
+	$(INSTALL) -m 755 $(DHT_BIN_PATH) $(BIN_DIR)
 
 	$(INSTALL) -m 755 -d $(SYSTEMD_DIR)
 	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad.service $(SYSTEMD_DIR)/kirad.service
 	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
+	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-dht.service $(SYSTEMD_DIR)/kira-dht.service
+	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-dht.socket $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
 
 .PHONY: uninstall
 uninstall:
 	rm $(BIN_DIR)/kirad
+	rm $(BIN_DIR)/kira-dht
 
 	rm $(SYSTEMD_DIR)/kirad.service
 	rm $(SYSTEMD_DIR)/kirad@.service
+	rm $(SYSTEMD_DIR)/kira-dht.service
+	rm $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
 	rm -r $(SHARE_DIR)/

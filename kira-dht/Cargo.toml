@@ -1,0 +1,71 @@
+[package]
+name = "kira-dht"
+version = "0.1.0"
+description = "Distributed hash table (DHT) module of KIRA"
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+
+[lib]
+name = "kira_dht"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kira-dht"
+path = "src/main.rs"
+
+
+[dependencies]
+kira-northbound = { path = "../kira-northbound" }
+kira-r2kad = { path = "../kira-r2kad", default-features = false }
+
+base64 = "0.23.0"
+# Encoding of the RPCs between DHT modules
+binrw = { workspace = true }
+clap = { version = "4.6.5", features = ["derive", "env"] }
+derive_more = { workspace = true }
+futures = { workspace = true }
+# Token secret, RPC nonces and timer jitter
+rand = { workspace = true }
+# Taking the socket passed by systemd socket activation
+rustix = { version = "1.1.6", default-features = false, features = [
+  "std",
+  "net",
+] }
+serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+hmac = "0.13.0"
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt",
+  "signal",
+  "sync",
+  "time",
+] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+# Varlink client of kirad's northbound interface and service of the DHT interface
+zlink = { version = "0.9.0", default-features = false, features = [
+  "tokio",
+  "service",
+  "proxy",
+  "tracing",
+] }
+
+
+[dev-dependencies]
+# Paused time in tests of timeouts and periodic jobs
+tokio = { workspace = true, features = ["test-util"] }
+# The northbound varlink service, to test the client against
+kira-lib = { path = "../kira-lib", default-features = false, features = [
+  "format-binrw",
+  "varlink",
+] }
+# IDL parser for checking the interface description
+zlink = { version = "0.9.0", default-features = false, features = [
+  "tokio",
+  "idl-parse",
+] }

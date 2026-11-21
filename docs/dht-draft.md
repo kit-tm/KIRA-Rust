@@ -57,7 +57,10 @@ It is authoritative for the entry.
 
 ### Replica Node
 
-One of the *k*-closest nodes to a key. The root node is always a replica.
+A node is a replica of a key if the closest node to the key it knows
+is one if its *k* closest contacts:
+`closest(key, 1) ∈ closest(node, k)`.
+The root node is always a replica.
 
 ### Cache Node
 
@@ -189,7 +192,7 @@ returning the DHT entries kept locally on the node.
 ### APP-8 (Bindings)
 
 The DHT module MUST expose the operations to locally
-running applications at the [Varlink]-interface `dht.kira.telematics.tm.kit.edu`.
+running applications at the [Varlink]-interface `edu.kit.tm.telematics.kira.dht`.
 The DHT module MAY expose the operations to remote applications.
 
 # DHT Module
@@ -386,11 +389,11 @@ Nodes that are not root MUST NOT push entries to closer nodes on contact events.
 
 ### DHT-14 (Periodic Restore)
 
-Each of the *k* closest nodes restores every entry to
-the other *k*−1 nodes every `restore_interval` ([PARAM-5](#param-5-restore-interval))
+Each replica restores every entry to
+the *k* closest other nodes every `restore_interval` ([PARAM-5](#param-5-restore-interval))
 by sending a `Restore` with the current revision number.
-A node skips the restore if it received one with the current revision number
-for that entry within the interval.
+A node SHOULD skip the restore of an entry if it received a `Restore` with the
+locally stored revision number for that entry within the interval.
 The timer MUST include random jitter (±50 %) to avoid synchronization and traffic spikes.
 
 ### DHT-15 (Digest Restore)
