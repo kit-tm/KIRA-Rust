@@ -3,7 +3,8 @@
 //! applications such as the DHT module.
 //!
 //! The service implements the interface [`edu.kit.tm.telematics.kira`](INTERFACE)
-//! (see `edu.kit.tm.telematics.kira.varlink` for its definition) using [zlink].
+//! (see [IDL] for its definition) using [zlink]. The bindings of the interface are
+//! shared with its clients in [kira_northbound] and re-exported here.
 //!
 //! # Threading
 //!
@@ -34,6 +35,23 @@ use futures::{
     StreamExt,
     stream,
 };
+#[doc(no_inline)]
+pub use kira_northbound::{
+    Address,
+    AddressParseErr,
+    ClosestReply,
+    Contact,
+    ContactEvent,
+    ContactEventKind,
+    DEFAULT_ADDRESS,
+    GetContactReply,
+    IDL,
+    INTERFACE,
+    KiraError,
+    MonitorContactsReply,
+    NextHopReply,
+    NodeIdReply,
+};
 use kira_r2kad::{
     domain::{
         IpPrefixes,
@@ -47,27 +65,8 @@ use kira_r2kad::{
         Responder,
     },
 };
-use serde::{
-    Deserialize,
-    Serialize,
-};
 use tokio::sync::mpsc;
-use zlink::{
-    Reply,
-    introspect,
-};
-
-mod address;
-pub use address::{
-    Address,
-    AddressParseErr,
-};
-
-/// Name of the varlink interface.
-pub const INTERFACE: &str = "edu.kit.tm.telematics.kira";
-
-/// Default address the service listens on.
-pub const DEFAULT_ADDRESS: &str = "unix:/run/edu.kit.tm.telematics.kira";
+use zlink::Reply;
 
 /// Buffer size of the channel forwarding requests to R²/KAD.
 const REQUEST_BUFFER: usize = 16;
@@ -101,102 +100,13 @@ impl Default for VarlinkConfig {
     }
 }
 
-/// An overlay contact of the routing table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-pub struct Contact {
-    /// NodeID of the contact.
-    pub node_id: String,
-    /// IPv6 address of the contact reachable via the fast-forwarding tier.
-    pub address: String,
-    /// Whether the contact is currently valid (reachable).
-    pub valid: bool,
-    /// Overlay path from this node to the contact.
-    /// Starts with an underlay neighbor and ends with the contact.
-    pub path: Vec<String>,
-}
-
-/// Kind of a contact notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[serde(rename_all = "lowercase")]
-#[zlink(rename_all = "lowercase")]
-#[allow(missing_docs)]
-pub enum ContactEventKind {
-    Valid,
-    Invalid,
-    Removed,
-    Replaced,
-}
-
-/// Contact notification (KIRA-3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
-#[allow(missing_docs)]
-pub struct ContactEvent {
-    pub kind: ContactEventKind,
-    /// The affected contact. For `replaced` this is the new contact.
-    pub contact: Contact,
-    /// For `replaced` only: the contact that has been replaced by `contact`.
-    pub replaced: Option<Contact>,
-}
-
-/// Reply of `GetNodeId`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-#[allow(missing_docs)]
-pub struct NodeIdReply {
-    pub node_id: String,
-    pub address: String,
-}
-
-/// Reply of `Closest`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-#[allow(missing_docs)]
-pub struct ClosestReply {
-    pub contacts: Vec<Contact>,
-}
-
-/// Reply of `NextHop`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-#[allow(missing_docs)]
-pub struct NextHopReply {
-    pub next_hop: Option<Contact>,
-}
-
-/// Reply of `GetContact`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-#[allow(missing_docs)]
-pub struct GetContactReply {
-    pub contact: Option<Contact>,
-}
-
-/// Reply of `MonitorContacts`, one per notification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
-#[allow(missing_docs)]
-pub struct MonitorContactsReply {
-    pub event: ContactEvent,
-}
-
-/// Errors of the interface.
-#[derive(Debug, Clone, PartialEq, Eq, zlink::ReplyError, introspect::ReplyError)]
-#[zlink(interface = "edu.kit.tm.telematics.kira")]
-pub enum KiraError {
-    /// The given NodeID or key is malformed.
-    #[allow(missing_docs)]
-    InvalidNodeId { node_id: String },
-    /// An argument is out of range.
-    #[allow(missing_docs)]
-    InvalidArgument { argument: String },
-    /// The method has to be called with the `more` flag.
-    ExpectedMore,
-    /// The routing daemon is not able to answer the request.
-    Unavailable,
-}
-
 /// Spawns the varlink service on a dedicated thread.
 ///
 /// The listener is bound before this function returns, so clients can connect right
 /// away. The thread runs until the listener fails.
 ///
 /// Returns an [AddrInUse](io::ErrorKind::AddrInUse) error if a varlink service
-/// already answers on the configured address (see [ensure_address_unused]).
+/// already answers on the configured address (see [Address::ensure_unused]).
 pub fn spawn(config: VarlinkConfig, requests: NorthboundSender) -> io::Result<JoinHandle<()>> {
     Address::try_from(config.address.as_str())
         .map_err(io::Error::other)?
@@ -427,6 +337,11 @@ mod tests {
     use std::time::Duration;
 
     use futures::TryStreamExt;
+    use kira_northbound::client::{
+        self,
+        KiraClient,
+        NorthboundProxy as _,
+    };
     use zlink::varlink_service::Proxy as _;
 
     use super::{
@@ -434,24 +349,9 @@ mod tests {
         *,
     };
 
+    /// Calls the client doesn't make.
     #[zlink::proxy("edu.kit.tm.telematics.kira")]
-    trait KiraProxy {
-        async fn get_node_id(&mut self) -> zlink::Result<Result<NodeIdReply, KiraError>>;
-        async fn closest(
-            &mut self,
-            key: &str,
-            n: i64,
-        ) -> zlink::Result<Result<ClosestReply, KiraError>>;
-        async fn next_hop(&mut self, key: &str) -> zlink::Result<Result<NextHopReply, KiraError>>;
-        async fn get_contact(
-            &mut self,
-            node_id: &str,
-        ) -> zlink::Result<Result<GetContactReply, KiraError>>;
-        #[zlink(more)]
-        async fn monitor_contacts(
-            &mut self,
-            initial: bool,
-        ) -> zlink::Result<impl Stream<Item = zlink::Result<Result<MonitorContactsReply, KiraError>>>>;
+    trait TestProxy {
         /// `MonitorContacts` without the `more` flag.
         #[zlink(rename = "MonitorContacts")]
         async fn monitor_contacts_once(
@@ -483,11 +383,18 @@ mod tests {
                             .send([contact(1), contact(2)].into_iter().take(n).collect())
                             .unwrap();
                     }
-                    NorthboundRequest::NextHop { responder, .. } => {
-                        responder.send(NextHop::Local).unwrap();
+                    NorthboundRequest::NextHop { key, responder } => {
+                        let next_hop = if key == NodeId::with_lsb(1) {
+                            NextHop::Contact(contact(1))
+                        } else {
+                            NextHop::Local
+                        };
+                        responder.send(next_hop).unwrap();
                     }
                     NorthboundRequest::Contact { id, responder } => {
-                        responder.send(Some(contact(id.to_be_bytes()[13]))).unwrap();
+                        // every contact but 0xff is known
+                        let lsb = id.to_be_bytes()[13];
+                        responder.send((lsb != 0xff).then(|| contact(lsb))).unwrap();
                     }
                     NorthboundRequest::MonitorContacts {
                         initial,
@@ -520,8 +427,10 @@ mod tests {
     }
 
     fn connect(address: &str) -> zlink::Connection<zlink::tokio::unix::Stream> {
-        let stream = Address::try_from(address).unwrap().connect().unwrap();
-        zlink::Connection::new(stream.try_into().unwrap())
+        Address::try_from(address)
+            .unwrap()
+            .connect_varlink()
+            .unwrap()
     }
 
     #[test]
@@ -535,21 +444,6 @@ mod tests {
         assert!(parse_node_id("xyz").is_err());
         // longer than a NodeId
         assert!(parse_node_id("10000000000000000000000000000").is_err());
-    }
-
-    #[test]
-    fn parse_addresses() {
-        assert_eq!(
-            Address::try_from("unix:/run/kira").unwrap(),
-            Address::Path("/run/kira")
-        );
-        assert_eq!(
-            Address::try_from("unix:@kira;mode=0666").unwrap(),
-            Address::Abstract("kira")
-        );
-        for invalid in ["unix:", "unix:@", "tcp:[::1]:9999", "/run/kira"] {
-            assert!(Address::try_from(invalid).is_err(), "{invalid}");
-        }
     }
 
     /// The interface description generated from the Rust types matches the IDL file.
@@ -572,8 +466,7 @@ mod tests {
 
         // Everything but the comment of the interface itself, which zlink doesn't generate.
         let generated = description.parse().unwrap();
-        let file = include_str!("varlink/edu.kit.tm.telematics.kira.varlink");
-        let expected = zlink::idl::Interface::try_from(file).unwrap();
+        let expected = zlink::idl::Interface::try_from(IDL).unwrap();
         assert_eq!(generated.name(), expected.name());
         assert_eq!(
             generated.custom_types().collect::<Vec<_>>(),
@@ -651,6 +544,72 @@ mod tests {
             .collect()
             .await;
         assert_eq!(events, [ContactEventKind::Valid, ContactEventKind::Removed]);
+    }
+
+    /// The client of kira-northbound against the service.
+    #[tokio::test]
+    async fn client_end_to_end() {
+        let (sender, receiver) = channel();
+        fake_r2kad(
+            receiver,
+            vec![
+                OverlayContactEvent::Valid(contact(1)),
+                OverlayContactEvent::Replaced {
+                    old: contact(1),
+                    new: contact(2),
+                },
+            ],
+        );
+        let address = spawn_service("client", sender);
+        let client_contact = |lsb: u8| client::Contact {
+            id: NodeId::with_lsb(lsb),
+            address: format!("fc00::{lsb:x}").parse().unwrap(),
+            valid: true,
+            path: vec![NodeId::with_lsb(lsb)],
+        };
+
+        let mut client = KiraClient::connect(&address).unwrap();
+        assert_eq!(
+            client.node().await.unwrap(),
+            client::Node {
+                id: NodeId::with_lsb(0x10),
+                address: "fc00::10".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            client.closest(NodeId::with_lsb(7), 1).await.unwrap(),
+            [client_contact(1)]
+        );
+        assert_eq!(
+            client.next_hop(NodeId::with_lsb(7)).await.unwrap(),
+            client::NextHop::Local
+        );
+        assert_eq!(
+            client.next_hop(NodeId::with_lsb(1)).await.unwrap(),
+            client::NextHop::Contact(client_contact(1))
+        );
+        assert_eq!(
+            client.contact(NodeId::with_lsb(2)).await.unwrap(),
+            Some(client_contact(2))
+        );
+        assert_eq!(client.contact(NodeId::with_lsb(0xff)).await.unwrap(), None);
+
+        let mut monitor = KiraClient::connect(&address).unwrap();
+        let mut events = std::pin::pin!(monitor.monitor_contacts(true).await.unwrap());
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(client::ContactEvent::Valid(client_contact(1)))
+        );
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(client::ContactEvent::Replaced {
+                old: client_contact(1),
+                new: client_contact(2),
+            })
+        );
+
+        // the first client still works while the other one monitors
+        assert_eq!(client.node().await.unwrap().id, NodeId::with_lsb(0x10));
     }
 
     /// Open `MonitorContacts` streams don't block other clients.

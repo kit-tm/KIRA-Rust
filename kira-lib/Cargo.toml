@@ -26,7 +26,7 @@ format-json = ["serde_json", "serde"]
 # traces over all components
 distributed-tracing = []
 # Varlink service exposing the northbound interface (edu.kit.tm.telematics.kira)
-varlink = ["dep:zlink", "serde", "serde/derive", "tokio/net"]
+varlink = ["dep:zlink", "dep:kira-northbound", "serde", "serde/derive", "tokio/net"]
 
 
 [lib]
@@ -71,6 +71,7 @@ tracing = { workspace = true, features = ["attributes"] }
 trait-variant = { workspace = true }
 binrw = { workspace = true, optional = true }
 # Varlink service of the northbound interface
+kira-northbound = { path = "../kira-northbound", optional = true }
 zlink = { version = "0.9.0", default-features = false, features = [
   "tokio",
   "service",

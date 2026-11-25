@@ -1,0 +1,32 @@
+[package]
+name = "kira-northbound"
+version = "0.1.0"
+description = "Bindings of the northbound varlink interface of KIRA"
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+
+[lib]
+name = "kira_northbound"
+path = "src/lib.rs"
+
+
+[dependencies]
+kira-r2kad = { path = "../kira-r2kad", default-features = false }
+
+derive_more = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["net"] }
+zlink = { version = "0.9.0", default-features = false, features = [
+  "tokio",
+  "service",
+  "proxy",
+  "tracing",
+] }
+
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }

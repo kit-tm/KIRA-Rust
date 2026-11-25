@@ -66,9 +66,17 @@ impl Address<'_> {
         }
     }
 
+    /// Connects a varlink client to the address.
+    ///
+    /// Must be called within a tokio runtime.
+    pub fn connect_varlink(self) -> io::Result<zlink::Connection<zlink::tokio::unix::Stream>> {
+        let stream = zlink::tokio::unix::Stream::try_from(self.connect()?).map_err(into_io)?;
+        Ok(zlink::Connection::new(stream))
+    }
+
     /// Binds a listener to the address.
     ///
-    /// A stale socket file (nobody answering, see [ensure_address_unused]) is replaced.
+    /// A stale socket file (nobody answering, see [Address::ensure_unused]) is replaced.
     /// Must be called within a tokio runtime.
     pub fn bind(self) -> io::Result<zlink::tokio::unix::Listener> {
         match self {
@@ -84,10 +92,7 @@ impl Address<'_> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
-                zlink::tokio::unix::bind(path).map_err(|e| match e {
-                    zlink::Error::Io(e) => e,
-                    e => io::Error::other(e),
-                })
+                zlink::tokio::unix::bind(path).map_err(into_io)
             }
             Self::Abstract(name) => {
                 let listener = StdUnixListener::bind_addr(&SocketAddr::from_abstract_name(name)?)?;
@@ -112,5 +117,32 @@ impl Address<'_> {
             ));
         }
         Ok(())
+    }
+}
+
+fn into_io(e: zlink::Error) -> io::Error {
+    match e {
+        zlink::Error::Io(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_addresses() {
+        assert_eq!(
+            Address::try_from("unix:/run/kira").unwrap(),
+            Address::Path("/run/kira")
+        );
+        assert_eq!(
+            Address::try_from("unix:@kira;mode=0666").unwrap(),
+            Address::Abstract("kira")
+        );
+        for invalid in ["unix:", "unix:@", "tcp:[::1]:9999", "/run/kira"] {
+            assert!(Address::try_from(invalid).is_err(), "{invalid}");
+        }
     }
 }
