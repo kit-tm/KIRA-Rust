@@ -38,7 +38,6 @@ use signal_hook::consts::{
     SIGHUP,
     SIGINT,
     SIGKILL,
-    SIGPIPE,
     SIGQUIT,
     SIGTERM,
 };
@@ -364,8 +363,10 @@ async fn main() {
         .unwrap();
 
     log::debug!("Waiting for stop signal");
-    let mut signals: Signals = Signals::new([SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGPIPE])
-        .expect("failed to create signals");
+    // not SIGPIPE: handling it replaces Rust's default of ignoring it, so every write to a
+    // disconnected varlink client would stop kirad instead of failing with EPIPE
+    let mut signals: Signals =
+        Signals::new([SIGHUP, SIGTERM, SIGINT, SIGQUIT]).expect("failed to create signals");
 
     let signal = tokio::task::Builder::new()
         .name("Signal handler")
@@ -375,7 +376,6 @@ async fn main() {
                     SIGHUP => println!("Received SIGHUP"),
                     SIGTERM => println!("Received SIGTERM"),
                     SIGINT => println!("Received SIGQUIT"),
-                    SIGPIPE => println!("Received SIGPIPE"),
                     SIGKILL => println!("Received SIGKILL"),
                     signal => {
                         log::debug!("Received unsupported signal: {signal}");
