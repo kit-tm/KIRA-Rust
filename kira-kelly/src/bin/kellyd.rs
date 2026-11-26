@@ -31,6 +31,7 @@ use axum::{
         header,
     },
     response::{
+        Html,
         IntoResponse,
         Response,
     },
@@ -222,6 +223,15 @@ impl Addressing {
 }
 
 // ========== REST API ==========
+
+/// The GUI showing the discovered topology, served at `/`.
+///
+/// A single self-contained page (no external resources) using the endpoints below.
+const GUI: &str = include_str!("../../gui/index.html");
+
+async fn gui() -> Html<&'static str> {
+    Html(GUI)
+}
 
 #[derive(Debug, Deserialize)]
 struct DiscoverParams {
@@ -473,6 +483,7 @@ async fn main() {
 
     let (commands_tx, mut commands) = mpsc::channel(8);
     let app = Router::new()
+        .route("/", get(gui))
         .route("/kelly/discover", post(discover))
         .route("/kelly/topology", get(topology))
         .route("/kelly/stats", get(stats))

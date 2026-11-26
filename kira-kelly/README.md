@@ -55,6 +55,7 @@ progressing even through empty parts of the ID space.
 | `POST /kelly/discover?completion=0..3&requery=N&monitor=bool` | Runs a discovery and returns the topology when done.                        |
 | `GET /kelly/topology[?format=gml]`                          | The last discovered topology (kept up to date while monitoring), JSON or GML. |
 | `GET /kelly/stats`                                          | Statistics of the node, its last discovery and monitoring.                   |
+| `GET /`                                                     | The GUI (see below).                                                         |
 
 The JSON topology lists the nodes, the links with their origin (`discovered`, `calculated`,
 `reported`), whether all nodes are guaranteed to be found (`all_nodes`) and statistics such as
@@ -68,6 +69,27 @@ kellyd &
 curl -X POST 'localhost:8081/kelly/discover?completion=3&requery=3&monitor=true'
 curl 'localhost:8081/kelly/topology?format=gml'
 ```
+
+## GUI
+
+kellyd serves a GUI at `/` (a single page without external resources, in
+[`gui/index.html`](gui/index.html)): it starts a discovery with the options above and draws the
+discovered topology as a force-directed graph, the links colored by their origin, with the
+statistics of the discovery and of monitoring. With auto-refresh, it follows the changes a
+monitoring node receives.
+
+In the emulation, kellyd runs in the network namespace of its node. The debug shell of nesttest
+makes the GUI of a node reachable from the host and adds the names of the nodes and the
+comparison with the emulated topology (links missing or false, nodes not discovered):
+
+```sh
+sudo uv --project=tests/kira-test run nesttest -b target/release/kirad --kellyd target/release/kellyd topology.gml
+ntest$ kelly_gui d0        # http://127.0.0.1:8081/, again with another node to switch
+```
+
+`kelly_gui -b ::` serves it for browsers on other hosts (or use `ssh -L 8081:127.0.0.1:8081`),
+`kelly_gui --stop` ends it. nesttest has to run as root, as an unprivileged emulation has its
+own network.
 
 ## Tests
 
