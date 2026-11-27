@@ -20,6 +20,7 @@
   --node: #475467; --node-stroke: #ffffff; --root: #d92d20; --pinned: #f79009;
   --link: #98a2b3; --calculated: #2e90fa; --reported: #12b76a;
   --missing: #f04438; --false: #c11574; --highlight: #2563eb; --canvas: #fbfbfc;
+  --queried: #7a5af8; --requeried: #dd2590;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -28,6 +29,7 @@
     --node: #b4bccc; --node-stroke: #171a21; --root: #ff6b5e; --pinned: #fdb022;
     --link: #4b5363; --calculated: #53b1fd; --reported: #32d583;
     --missing: #f97066; --false: #f670c7; --highlight: #7aa7ff; --canvas: #12151b;
+    --queried: #9b8afb; --requeried: #f670c7;
   }
 }
 :root[data-theme="dark"] {
@@ -36,6 +38,7 @@
   --node: #b4bccc; --node-stroke: #171a21; --root: #ff6b5e; --pinned: #fdb022;
   --link: #4b5363; --calculated: #53b1fd; --reported: #32d583;
   --missing: #f97066; --false: #f670c7; --highlight: #7aa7ff; --canvas: #12151b;
+  --queried: #9b8afb; --requeried: #f670c7;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -116,6 +119,7 @@ td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
     <h1><span class="dot" id="status-dot"></span>KeLLy topology
       <button id="toggle-panel" title="Show or hide the panel">☰</button></h1>
     <div class="sub" id="root">connecting …</div>
+    <div class="sub mono" id="root-ip"></div>
   </header>
 
   <h2>Discovery</h2>
@@ -138,9 +142,10 @@ td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
       <option value="2000" selected>2 s</option><option value="5000">5 s</option><option value="10000">10 s</option>
     </select></div>
   <div class="row" id="compare-row" hidden><label for="compare">Compare with emulated topology</label><input type="checkbox" id="compare" checked></div>
+  <div class="row"><label for="show-queried" title="Mark the nodes whose routing tables were received">Mark queried nodes</label><input type="checkbox" id="show-queried" checked></div>
   <div class="row"><label for="labels">Labels</label>
     <select id="labels"><option value="auto" selected>when zoomed in</option><option value="all">all</option><option value="none">none</option></select></div>
-  <div class="row"><input type="search" id="search" placeholder="Find node by name or NodeId prefix (/)"></div>
+  <div class="row"><input type="search" id="search" placeholder="Find node by name, NodeId prefix or NodeIP (/)"></div>
   <div class="buttons"><button id="fit">Fit</button><button id="unpin">Unpin all</button><button id="relayout">Re-layout</button></div>
 
   <h2>Topology</h2>
@@ -149,6 +154,7 @@ td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
   <div id="selection-box" hidden>
     <h2>Selected node</h2>
     <div class="mono" id="sel-id"></div>
+    <div class="mono sub" id="sel-ip" title="NodeIP"></div>
     <table id="sel-table"></table>
     <div id="neighbors"></div>
   </div>
@@ -167,6 +173,9 @@ td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
     <div class="cmp" hidden><span class="swatch dotted" style="border-color:var(--missing)"></span>missing (emulated, not found)</div>
     <div class="cmp" hidden><span class="swatch" style="border-color:var(--false);border-top-width:3px"></span>false (found, not emulated)</div>
     <div><span class="ndot" style="background:var(--root)"></span>this node (root of the discovery)</div>
+    <div class="qry"><span class="ndot" style="background:var(--queried)"></span>queried in the ID space walk</div>
+    <div class="qry"><span class="ndot" style="background:var(--requeried)"></span>re-queried for missing links</div>
+    <div class="qry"><span class="ndot" style="background:var(--node);box-shadow:0 0 0 2px var(--requeried)"></span>re-queried, no answer</div>
     <div class="cmp" hidden><span class="ndot" style="border:2px solid var(--missing)"></span>node not discovered</div>
     <div><span class="ndot" style="background:var(--node);box-shadow:0 0 0 2px var(--pinned)"></span>pinned (double-click to release)</div>
   </div>
@@ -191,6 +200,9 @@ const ctx = canvas.getContext("2d");
 
 const state = {
   root: null,            // NodeId of the node kellyd runs on
+  nodeIpPrefix: null,    // first 16 bits of the NodeIPs as 4 hex digits
+  queried: new Set(),    // NodeIds whose routing tables were received
+  requeried: new Set(),  // NodeIds queried for their missing links
   topology: null,        // last TopologyView
   stats: null,           // last StatsView
   names: {},             // NodeId -> name (nesttest only)
@@ -209,6 +221,45 @@ const state = {
 const shortId = (id) => id.slice(0, 8);
 const label = (id) => state.names[id] || shortId(id);
 const compareOn = () => state.reference !== null && $("compare").checked;
+
+// The prefix as kellyd displays it, e.g. "fc00::/16", as 4 hex digits.
+function prefixBits(prefix) {
+  const address = String(prefix).split("/")[0];
+  const first = address.startsWith("::") ? "0" : address.split(":")[0];
+  return first.padStart(4, "0");
+}
+// The NodeIP of a node: the prefix followed by the 112 bits of the NodeId (RFC 5952 form).
+function nodeIp(id) {
+  if (!state.nodeIpPrefix || !/^[0-9a-f]{28}$/.test(id)) return null;
+  const groups = (state.nodeIpPrefix + id).match(/.{4}/g).map((g) => g.replace(/^0+(?=.)/, ""));
+  let best = -1, bestLength = 1;
+  for (let i = 0; i < 8;) {
+    let j = i;
+    while (j < 8 && groups[j] === "0") j++;
+    if (j - i > bestLength) { best = i; bestLength = j - i; }
+    i = j === i ? i + 1 : j;
+  }
+  if (best < 0) return groups.join(":");
+  return groups.slice(0, best).join(":") + "::" + groups.slice(best + bestLength).join(":");
+}
+// Parses an IPv6 address into 32 hex digits, or null.
+function ipv6Hex(text) {
+  const parts = text.split("::");
+  if (parts.length > 2) return null;
+  const split = (p) => (p ? p.split(":") : []);
+  const head = split(parts[0]), tail = parts.length === 2 ? split(parts[1]) : [];
+  const missing = 8 - head.length - tail.length;
+  if (missing < 0 || (parts.length === 1 && missing !== 0)) return null;
+  const groups = [...head, ...Array(missing).fill("0"), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map((g) => g.padStart(4, "0")).join("");
+}
+// "walk", "requeried", "silent" (re-queried without answer) or null
+function queryRole(id) {
+  if (state.requeried.has(id)) return state.queried.has(id) ? "requeried" : "silent";
+  return state.queried.has(id) ? "walk" : null;
+}
+const QUERY_ROLE = { walk: "ID space walk", requeried: "re-queried for missing links", silent: "re-queried, no answer" };
 
 // ---------- REST ----------
 async function request(path, options = {}) {
@@ -240,6 +291,7 @@ async function refresh() {
     if (stats.ok && stats.json) {
       state.stats = stats.json;
       state.root = stats.json.root;
+      if (stats.json.node_ip_prefix) state.nodeIpPrefix = prefixBits(stats.json.node_ip_prefix);
     } else {
       setStatus("error", `kellyd unavailable (HTTP ${stats.status})`);
     }
@@ -249,9 +301,11 @@ async function refresh() {
       document.querySelectorAll(".legend .cmp").forEach((e) => (e.hidden = false));
     }
     if (topology.ok && topology.json) {
-      state.topology = topology.json;
+      setTopology(topology.json);
     } else if (topology.status === 404) {
       state.topology = null;
+      state.queried = new Set();
+      state.requeried = new Set();
     }
     rebuild();
     renderPanel();
@@ -278,7 +332,7 @@ async function discover() {
   try {
     const result = await request("/kelly/discover?" + params, { method: "POST" });
     if (result.ok && result.json) {
-      state.topology = result.json;
+      setTopology(result.json);
       const s = result.json.stats;
       message(`Discovered ${result.json.nodes.length} nodes and ${result.json.links.length} links in `
         + `${((performance.now() - started) / 1000).toFixed(1)} s, querying ${s.queried_nodes} nodes.`);
@@ -304,6 +358,14 @@ function message(text, error = false) {
 function setStatus(kind, text) {
   $("status-dot").className = "dot " + kind;
   if (text) $("root").textContent = text;
+  $("root-ip").textContent = state.root ? nodeIp(state.root) || "" : "";
+}
+
+function setTopology(topology) {
+  state.topology = topology;
+  state.queried = new Set(topology.queried || []);
+  state.requeried = new Set(topology.requeried || []);
+  if (topology.node_ip_prefix) state.nodeIpPrefix = prefixBits(topology.node_ip_prefix);
 }
 
 // ---------- graph model ----------
@@ -468,7 +530,7 @@ let colors = {};
 function readColors() {
   const style = getComputedStyle(document.documentElement);
   for (const name of ["node", "node-stroke", "root", "pinned", "link", "calculated", "reported",
-    "missing", "false", "highlight", "text", "muted", "canvas", "panel"]) {
+    "missing", "false", "highlight", "text", "muted", "canvas", "panel", "queried", "requeried"]) {
     colors[name] = style.getPropertyValue("--" + name).trim();
   }
 }
@@ -549,7 +611,9 @@ function draw() {
 
   // nodes
   const strokeWidth = 1.2 / k;
+  const markQueried = $("show-queried").checked;
   for (const n of state.nodes.values()) {
+    const role = markQueried ? queryRole(n.id) : null;
     const r = radius(n);
     const faded = dim && n.id !== focus && !neighbors.has(n.id);
     ctx.globalAlpha = faded ? 0.3 : 1;
@@ -562,10 +626,19 @@ function draw() {
       ctx.lineWidth = 2 / k;
       ctx.stroke();
     } else {
-      ctx.fillStyle = n.id === state.root ? colors.root : (n.id === focus || neighbors.has(n.id) ? colors.highlight : colors.node);
+      ctx.fillStyle = n.id === state.root ? colors.root
+        : n.id === focus || neighbors.has(n.id) ? colors.highlight
+        : role === "walk" ? colors.queried : role === "requeried" ? colors.requeried : colors.node;
       ctx.fill();
       ctx.strokeStyle = colors["node-stroke"];
       ctx.lineWidth = strokeWidth;
+      ctx.stroke();
+    }
+    if (role === "silent") {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 1.5 / k, 0, 2 * Math.PI);
+      ctx.strokeStyle = colors.requeried;
+      ctx.lineWidth = 2 / k;
       ctx.stroke();
     }
     if (n.fx !== null) {
@@ -679,6 +752,7 @@ function renderPanel() {
   if (topology) {
     const s = topology.stats;
     const n = Math.max(topology.nodes.length, 1);
+    const silent = [...state.requeried].filter((id) => !state.queried.has(id)).length;
     $("dstats").innerHTML = row("Queried nodes", `${fmt(s.queried_nodes)} (${(100 * s.queried_nodes / n).toFixed(1)} %)`)
       + row("Queries sent", fmt(s.queries_sent))
       + row("Answer bytes", fmt(s.answer_bytes))
@@ -686,6 +760,7 @@ function renderPanel() {
       + row("ID space walks", fmt(s.walks))
       + row("Calculated links", fmt(s.calculated_links))
       + row("Re-queries", `${fmt(s.requeries)} in ${fmt(s.requery_rounds ?? 0)} rounds`)
+      + (silent ? row("· without answer", fmt(silent), "bad") : "")
       + row("Duration", `${(s.duration_ms / 1000).toFixed(2)} s`);
   }
   if (stats) {
@@ -705,9 +780,14 @@ function renderSelection() {
   const node = state.nodes.get(id);
   const adjacent = state.adjacency.get(id) || [];
   $("sel-id").textContent = id;
+  $("sel-ip").textContent = nodeIp(id) || "";
   let html = "";
   if (state.names[id]) html += row("Name", escape(state.names[id]));
   html += row("Degree", fmt(node.degree));
+  if (state.topology && !node.missing) {
+    const role = queryRole(id);
+    html += row("Queried", role ? QUERY_ROLE[role] : "no", role === "silent" ? "bad" : "");
+  }
   if (id === state.root) html += row("Role", "root of the discovery");
   if (node.missing) html += row("Status", "not discovered", "bad");
   $("sel-table").innerHTML = html;
@@ -790,6 +870,8 @@ function showTooltip(n, sx, sy) {
   for (const a of state.adjacency.get(n.id) || []) kinds[a.kind] = (kinds[a.kind] || 0) + 1;
   tip.innerHTML = `<b>${escape(label(n.id))}</b>${n.id === state.root ? " · root" : ""}${n.missing ? ' · <span class="bad">not discovered</span>' : ""}`
     + `<div class="mono">${n.id}</div>`
+    + (nodeIp(n.id) ? `<div class="mono">${nodeIp(n.id)}</div>` : "")
+    + (queryRole(n.id) ? `<div class="sub">queried: ${QUERY_ROLE[queryRole(n.id)]}</div>` : "")
     + `<div class="sub">${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(", ") || "no links"}</div>`;
   tip.style.display = "block";
   const rect = canvas.getBoundingClientRect();
@@ -806,7 +888,9 @@ $("search").addEventListener("keydown", (e) => {
   const q = e.target.value.trim().toLowerCase();
   if (!q) return;
   const ids = [...state.nodes.keys()];
-  const hit = ids.find((id) => (state.names[id] || "").toLowerCase() === q)
+  const hex = q.includes(":") ? ipv6Hex(q) : null;
+  const hit = (hex && state.nodeIpPrefix && hex.startsWith(state.nodeIpPrefix) && ids.find((id) => id === hex.slice(4)))
+    || ids.find((id) => (state.names[id] || "").toLowerCase() === q)
     || ids.find((id) => id.startsWith(q))
     || ids.find((id) => (state.names[id] || "").toLowerCase().startsWith(q));
   if (hit) { select(hit, true); message(""); } else { message(`No node matches “${e.target.value}”.`, true); }
@@ -826,6 +910,9 @@ $("relayout").addEventListener("click", () => {
   state.fitted = false; reheat(1);
 });
 $("compare").addEventListener("change", () => { rebuild(); renderPanel(); });
+$("show-queried").addEventListener("change", () => {
+  document.querySelectorAll(".legend .qry").forEach((e) => (e.hidden = !$("show-queried").checked));
+});
 $("toggle-panel").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
 
 let timer = null;

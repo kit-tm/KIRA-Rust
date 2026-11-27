@@ -63,8 +63,10 @@ progressing even through empty parts of the ID space.
 | `GET /`                                                     | The GUI (see below).                                                         |
 
 The JSON topology lists the nodes, the links with their origin (`discovered`, `calculated`,
-`reported`), whether all nodes are guaranteed to be found (`all_nodes`) and statistics such as
-the number of queried nodes and sequential query rounds (`iterations`).
+`reported`), whether all nodes are guaranteed to be found (`all_nodes`), the nodes whose
+routing tables were received (`queried`) and those re-queried for missing links (`requeried`,
+answered or not), the prefix of the NodeIPs (`node_ip_prefix`) and statistics such as the
+number of queried nodes and sequential query rounds (`iterations`).
 
 ## Example
 
@@ -80,7 +82,9 @@ curl 'localhost:8081/kelly/topology?format=gml'
 kellyd serves a GUI at `/` (a single page without external resources, in
 [`gui/index.html`](gui/index.html)): it starts a discovery with the options above and draws the
 discovered topology as a force-directed graph, the links colored by their origin, with the
-statistics of the discovery and of monitoring. With auto-refresh, it follows the changes a
+statistics of the discovery and of monitoring. It marks the queried nodes (in the ID space
+walk, re-queried, re-queried without answer) and shows the NodeIP of a node, which can also be
+searched for. With auto-refresh, it follows the changes a
 monitoring node receives.
 
 In the emulation, kellyd runs in the network namespace of its node. The debug shell of nesttest

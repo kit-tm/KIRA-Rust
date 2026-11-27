@@ -169,6 +169,10 @@ pub struct DiscoveryResult {
     /// Number of nodes neither queried nor of known link parameters, whose links therefore
     /// can't be checked.
     pub unverified_nodes: usize,
+    /// Nodes whose routing tables were received, in the ID space walk or re-queried.
+    pub queried: BTreeSet<NodeId>,
+    /// Nodes queried for their missing links, whether they answered or not.
+    pub requeried: BTreeSet<NodeId>,
     pub stats: DiscoveryStats,
 }
 
@@ -1179,6 +1183,8 @@ impl Kelly {
             uncovered,
             incomplete_nodes,
             unverified_nodes,
+            queried: discovery.queried,
+            requeried: discovery.requeried,
             stats,
         });
         self.last_updates.clear();

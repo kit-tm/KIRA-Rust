@@ -274,6 +274,13 @@ struct TopologyView {
     incomplete_nodes: usize,
     /// Nodes of unknown link parameters that weren't queried: their links can't be checked.
     unverified_nodes: usize,
+    /// Prefix of the NodeIPs, e.g. `fc00::/16`: a node's NodeIP is the prefix followed by its
+    /// NodeId.
+    node_ip_prefix: String,
+    /// Nodes whose routing tables were received, in the ID space walk or re-queried.
+    queried: Vec<String>,
+    /// Nodes queried for their missing links, whether they answered or not.
+    requeried: Vec<String>,
     nodes: Vec<String>,
     links: Vec<LinkView>,
     stats: DiscoveryStats,
@@ -281,7 +288,12 @@ struct TopologyView {
 }
 
 impl TopologyView {
-    fn new(root: NodeId, result: &DiscoveryResult, monitoring: MonitorStats) -> Self {
+    fn new(
+        root: NodeId,
+        node_ip_prefix: Ipv6Prefix16,
+        result: &DiscoveryResult,
+        monitoring: MonitorStats,
+    ) -> Self {
         Self {
             root: root.to_string(),
             all_nodes: result.all_nodes(),
@@ -292,6 +304,9 @@ impl TopologyView {
                 .collect(),
             incomplete_nodes: result.incomplete_nodes,
             unverified_nodes: result.unverified_nodes,
+            node_ip_prefix: node_ip_prefix.to_string(),
+            queried: result.queried.iter().map(NodeId::to_string).collect(),
+            requeried: result.requeried.iter().map(NodeId::to_string).collect(),
             nodes: result.topology.nodes().map(NodeId::to_string).collect(),
             links: result
                 .topology
@@ -311,6 +326,8 @@ impl TopologyView {
 #[derive(Debug, Serialize)]
 struct StatsView {
     root: String,
+    /// Prefix of the NodeIPs, e.g. `fc00::/16`.
+    node_ip_prefix: String,
     discovering: bool,
     discovery: Option<DiscoveryStats>,
     monitoring: MonitorStats,
@@ -510,7 +527,14 @@ async fn main() {
             for reply in waiting.drain(..) {
                 let view = kelly
                     .result()
-                    .map(|result| TopologyView::new(root, result, kelly.monitor_stats().clone()))
+                    .map(|result| {
+                        TopologyView::new(
+                            root,
+                            node_ip_prefix,
+                            result,
+                            kelly.monitor_stats().clone(),
+                        )
+                    })
                     .ok_or_else(|| "discovery failed".to_string());
                 let _ = reply.send(view);
             }
@@ -544,7 +568,7 @@ async fn main() {
                 Command::Topology(reply) => {
                     let _ = reply.send(kelly.result().map(|result| {
                         (
-                            TopologyView::new(root, result, kelly.monitor_stats().clone()),
+                            TopologyView::new(root, node_ip_prefix, result, kelly.monitor_stats().clone()),
                             result.topology.to_gml(),
                         )
                     }));
@@ -552,6 +576,7 @@ async fn main() {
                 Command::Stats(reply) => {
                     let _ = reply.send(StatsView {
                         root: root.to_string(),
+                        node_ip_prefix: node_ip_prefix.to_string(),
                         discovering: kelly.discovering(),
                         discovery: kelly.result().map(|result| result.stats.clone()),
                         monitoring: kelly.monitor_stats().clone(),
