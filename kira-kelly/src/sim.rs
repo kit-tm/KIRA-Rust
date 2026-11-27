@@ -8,6 +8,7 @@ use std::{
     cmp::Reverse,
     collections::{
         BTreeMap,
+        BTreeSet,
         BinaryHeap,
         HashMap,
         VecDeque,
@@ -204,6 +205,8 @@ pub struct Network {
     pub delivered: usize,
     /// Messages sent before this time are lost, like in a data plane that isn't ready yet.
     lost_until: Option<Instant>,
+    /// Nodes whose messages are lost, e.g., as their kellyd hangs.
+    silent: BTreeSet<NodeId>,
 }
 
 impl Network {
@@ -226,6 +229,7 @@ impl Network {
             order: 0,
             delivered: 0,
             lost_until: None,
+            silent: BTreeSet::new(),
         }
     }
 
@@ -238,10 +242,18 @@ impl Network {
         self.lost_until = Some(until);
     }
 
+    /// Loses all messages the node sends from now on.
+    pub fn silence(&mut self, node: NodeId) {
+        self.silent.insert(node);
+    }
+
     fn collect_transmits(&mut self) {
         let all: Vec<NodeId> = self.nodes.keys().copied().collect();
-        for node in self.nodes.values_mut() {
+        for (from, node) in &mut self.nodes {
             while let Some(transmit) = node.poll_transmit() {
+                if self.silent.contains(from) {
+                    continue;
+                }
                 let to = match transmit.destination {
                     Destination::Node(to) => to,
                     Destination::Key(key) => key_owner(&key, &all).expect("network not empty"),
@@ -397,8 +409,10 @@ mod tests {
         for (n, k, seed) in [(50, 3, 1), (300, 3, 2), (300, 20, 3), (1000, 20, 4)] {
             let mut rng = StdRng::seed_from_u64(seed);
             let real = random_graph(&mut rng, n, n);
+            // the walk alone, without queries for missing links
             let options = DiscoveryOptions {
                 stage: Stage::None,
+                requery_rounds: 0,
                 ..Default::default()
             };
             let (network, requester) = discover(real, k, options, seed);
@@ -498,6 +512,67 @@ mod tests {
             let (network, requester) = discover(real, k, options, seed);
             check(&network, requester, k, true);
         }
+    }
+
+    #[test]
+    fn default_discovery_queries_nodes_until_all_links_are_found() {
+        for (real, k, seed) in [
+            (
+                random_graph(&mut StdRng::seed_from_u64(11), 300, 600),
+                20,
+                11,
+            ),
+            (
+                random_graph(&mut StdRng::seed_from_u64(12), 300, 600),
+                3,
+                12,
+            ),
+            (grid(&mut StdRng::seed_from_u64(13), 15, 15), 3, 13),
+        ] {
+            let (network, requester) = discover(real, k, DiscoveryOptions::default(), seed);
+            let result = network.nodes[&requester].result().unwrap();
+            println!("k={k}: {:?}", result.stats);
+            assert_eq!(result.incomplete_nodes, 0, "{:?}", result.stats);
+            assert_eq!(result.unverified_nodes, 0, "{:?}", result.stats);
+            check(&network, requester, k, true);
+        }
+    }
+
+    #[test]
+    fn requeries_end_if_nodes_with_missing_links_dont_answer() {
+        let mut rng = StdRng::seed_from_u64(14);
+        let real = random_graph(&mut rng, 200, 400);
+        let nodes: Vec<NodeId> = real.nodes().copied().collect();
+        let requester = nodes[rng.random_range(0..nodes.len())];
+        let mut network = Network::new(real, 3, Config::default());
+        network.run(Duration::from_secs(1));
+        // the link parameters of the silent nodes are known, but they don't answer queries
+        let silent: Vec<NodeId> = nodes
+            .iter()
+            .filter(|node| **node != requester)
+            .take(5)
+            .copied()
+            .collect();
+        for node in &silent {
+            network.silence(*node);
+        }
+        let now = network.now();
+        let options = DiscoveryOptions {
+            stage: Stage::BruteForce,
+            ..Default::default()
+        };
+        network
+            .nodes
+            .get_mut(&requester)
+            .unwrap()
+            .start_discovery(options, now)
+            .unwrap();
+        network.run_discovery(requester);
+        let result = network.nodes[&requester].result().unwrap();
+        println!("{:?}", result.stats);
+        // every node is asked once at most
+        assert!(result.stats.requeries <= nodes.len(), "{:?}", result.stats);
+        assert!(result.stats.requery_rounds > 0, "{:?}", result.stats);
     }
 
     #[test]

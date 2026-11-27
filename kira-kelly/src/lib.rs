@@ -36,4 +36,5 @@ pub use kelly::{
     DiscoveryResult,
     Kelly,
     Transmit,
+    UNTIL_COMPLETE,
 };

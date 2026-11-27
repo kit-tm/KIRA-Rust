@@ -156,14 +156,19 @@ class KIRANodeApi:
             return None
 
     def kelly_discover(
-        self, completion: int = 2, requery: int = 0, monitor: bool = False
+        self, completion: int = 2, requery: int | None = None, monitor: bool = False
     ) -> dict | None:
-        """Runs a KeLLy topology discovery and returns the discovered topology."""
+        """Runs a KeLLy topology discovery and returns the discovered topology.
+
+        `requery` limits the rounds of queries to nodes with missing links, which are
+        queried until none is left by default.
+        """
         params = {
             "completion": str(completion),
-            "requery": str(requery),
             "monitor": str(monitor).lower(),
         }
+        if requery is not None:
+            params["requery"] = str(requery)
         return self.kelly("discover", params, post=True)
 
     def kelly_topology(self) -> dict | None:

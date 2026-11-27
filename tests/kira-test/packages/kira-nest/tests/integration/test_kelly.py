@@ -51,7 +51,7 @@ def test_kelly_discovers_topology(kirad_binary, kellyd, kira_topo, conn_helpers)
 
     # the routing tables may still change while the network converges
     for attempt in range(3):
-        result = node.api.kelly_discover(completion=3, requery=3)
+        result = node.api.kelly_discover(completion=3)
         assert result is not None, "discovery failed"
         if set(result["nodes"]) == ids and _links(result) == links:
             break
@@ -77,7 +77,7 @@ def test_kelly_monitors_link_changes(kellyd, kirad_small_k, kira_topo, conn_help
     test = _start(kirad_small_k, kellyd, kira_topo, conn_helpers)
     nodes = list(test.topology.nodes)
     monitor = random.choice(nodes)
-    result = monitor.api.kelly_discover(completion=3, requery=3, monitor=True)
+    result = monitor.api.kelly_discover(completion=3, monitor=True)
     assert result is not None, "discovery failed"
     assert result["monitoring"]["relays"] > 0
 

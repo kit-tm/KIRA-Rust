@@ -112,17 +112,24 @@ pub struct Transmit {
 pub struct DiscoveryOptions {
     /// How much effort is spent to calculate missing links.
     pub stage: Stage,
-    /// Rounds of additional queries to nodes with missing links.
+    /// Maximum number of rounds of additional queries to the nodes whose links are still
+    /// missing after the link completion, [UNTIL_COMPLETE] by default.
     pub requery_rounds: u32,
     /// Whether to keep the topology up to date with topology updates afterwards.
     pub monitor: bool,
 }
 
+/// Re-query the nodes with missing links until no node is left to query.
+pub const UNTIL_COMPLETE: u32 = u32::MAX;
+
+/// Part of the nodes with missing links queried per re-query round (1/4).
+const REQUERY_SHARE: usize = 4;
+
 impl Default for DiscoveryOptions {
     fn default() -> Self {
         Self {
             stage: Stage::TwoHop,
-            requery_rounds: 0,
+            requery_rounds: UNTIL_COMPLETE,
             monitor: false,
         }
     }
@@ -145,6 +152,8 @@ pub struct DiscoveryStats {
     pub calculated_links: usize,
     /// Queries sent to nodes with missing links.
     pub requeries: usize,
+    /// Rounds of queries to nodes with missing links.
+    pub requery_rounds: u32,
     /// Duration of the discovery in milliseconds.
     pub duration_ms: u128,
 }
@@ -157,6 +166,9 @@ pub struct DiscoveryResult {
     pub uncovered: Vec<KeySubnet>,
     /// Number of nodes with links still missing according to their link parameters.
     pub incomplete_nodes: usize,
+    /// Number of nodes neither queried nor of known link parameters, whose links therefore
+    /// can't be checked.
+    pub unverified_nodes: usize,
     pub stats: DiscoveryStats,
 }
 
@@ -233,6 +245,8 @@ struct Discovery {
     topology: Topology,
     params: HashMap<NodeId, LinkParams>,
     queried: BTreeSet<NodeId>,
+    /// Nodes queried for their missing links, whether they answered or not.
+    requeried: BTreeSet<NodeId>,
     relays: BTreeSet<NodeId>,
     stats: DiscoveryStats,
 }
@@ -812,6 +826,7 @@ impl Kelly {
             topology: Topology::new(),
             params: HashMap::new(),
             queried: BTreeSet::new(),
+            requeried: BTreeSet::new(),
             relays: BTreeSet::new(),
         };
 
@@ -1080,13 +1095,15 @@ impl Kelly {
                 Phase::Requery(round) => round,
             };
             if round < discovery.options.requery_rounds {
-                discovery.phase = Phase::Requery(round + 1);
-                // query the nodes missing most links themselves
-                // and those of unknown degree, whose links can't be checked
+                // query the nodes missing most links themselves and those of unknown
+                // degree, whose links can't be checked; a node is asked once, so the
+                // rounds end even if nodes don't answer
                 let mut incomplete: Vec<(usize, NodeId)> = discovery
                     .topology
                     .nodes()
-                    .filter(|node| !discovery.queried.contains(node))
+                    .filter(|node| {
+                        !discovery.queried.contains(node) && !discovery.requeried.contains(node)
+                    })
                     .filter_map(|node| {
                         match link_completion::missing_links(
                             &discovery.topology,
@@ -1100,10 +1117,21 @@ impl Kelly {
                     })
                     .collect();
                 incomplete.sort_by(|a, b| b.cmp(a));
-                let tranche = discovery.topology.node_count().div_ceil(400).max(1);
+                // each answer may let the link completion find the links of other nodes,
+                // so only a part of the candidates is queried per round
+                let tranche = incomplete
+                    .len()
+                    .div_ceil(REQUERY_SHARE)
+                    .max(discovery.topology.node_count().div_ceil(400))
+                    .max(1);
                 incomplete.truncate(tranche);
                 if !incomplete.is_empty() {
+                    discovery.phase = Phase::Requery(round + 1);
+                    discovery.stats.requery_rounds = round + 1;
                     discovery.stats.requeries += incomplete.len();
+                    discovery
+                        .requeried
+                        .extend(incomplete.iter().map(|(_, node)| *node));
                     for (_, node) in incomplete {
                         self.new_query(node, None);
                     }
@@ -1131,6 +1159,13 @@ impl Kelly {
             .collect();
         let incomplete_nodes =
             link_completion::incomplete_nodes(&discovery.topology, &discovery.params).len();
+        let unverified_nodes = discovery
+            .topology
+            .nodes()
+            .filter(|node| {
+                !discovery.queried.contains(node) && !discovery.params.contains_key(node)
+            })
+            .count();
         tracing::info!(
             nodes = discovery.topology.node_count(),
             links = discovery.topology.link_count(),
@@ -1143,6 +1178,7 @@ impl Kelly {
             topology: discovery.topology,
             uncovered,
             incomplete_nodes,
+            unverified_nodes,
             stats,
         });
         self.last_updates.clear();

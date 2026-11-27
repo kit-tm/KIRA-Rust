@@ -35,8 +35,13 @@ It runs as a separate process next to `kirad` on every node:
    increases with every change of its underlay neighbors: of the parameters passed on by other
    nodes, the discovering node keeps the newest, while parameters received from the node
    itself always replace the known ones (the number starts again after a restart). Missing links of
-   nodes with one or two missing links are calculated (stages 1–3) and remaining gaps can be
-   filled by additional queries to the nodes missing most links (`requery`).
+   nodes with one or two missing links are calculated (stages 1–3). The remaining gaps are
+   filled by querying the nodes still missing links, and those of unknown degree, themselves:
+   in rounds of a quarter of them (the ones missing most links first), as every answer may
+   let the link completion find the links of other nodes, until no node is left to query.
+   `requery=N` limits the rounds, `requery=0` turns this off. A node is asked at most once,
+   so nodes that don't answer leave their links missing (`incomplete_nodes`, or
+   `unverified_nodes` if their degree is unknown).
 3. **Incremental updates.** A monitoring node registers at the *relays* of the discovery
    ranges (the two nodes with the lowest NodeIds in a range). Nodes send their current
    neighbor list to their relay on every change, which forwards it to the monitors. Relays
@@ -52,7 +57,7 @@ progressing even through empty parts of the ID space.
 
 | Request                                                     | Description                                                                  |
 |:------------------------------------------------------------|:-----------------------------------------------------------------------------|
-| `POST /kelly/discover?completion=0..3&requery=N&monitor=bool` | Runs a discovery and returns the topology when done.                        |
+| `POST /kelly/discover?completion=0..3[&requery=N]&monitor=bool` | Runs a discovery and returns the topology when done.                      |
 | `GET /kelly/topology[?format=gml]`                          | The last discovered topology (kept up to date while monitoring), JSON or GML. |
 | `GET /kelly/stats`                                          | Statistics of the node, its last discovery and monitoring.                   |
 | `GET /`                                                     | The GUI (see below).                                                         |
@@ -66,7 +71,7 @@ the number of queried nodes and sequential query rounds (`iterations`).
 ```sh
 kirad &                       # serves /run/kirad/kirad.sock
 kellyd &
-curl -X POST 'localhost:8081/kelly/discover?completion=3&requery=3&monitor=true'
+curl -X POST 'localhost:8081/kelly/discover?completion=3&monitor=true'
 curl 'localhost:8081/kelly/topology?format=gml'
 ```
 

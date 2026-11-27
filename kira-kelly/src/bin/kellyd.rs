@@ -46,6 +46,7 @@ use kira_kelly::{
     Destination,
     DiscoveryOptions,
     Kelly,
+    UNTIL_COMPLETE,
     graph::LinkOrigin,
     kelly::{
         DiscoveryResult,
@@ -238,9 +239,10 @@ struct DiscoverParams {
     /// Stage of the link calculation: 0 (none) to 3 (brute force).
     #[serde(default = "default_completion")]
     completion: u8,
-    /// Rounds of additional queries to nodes with missing links.
+    /// Maximum number of rounds of queries to nodes with missing links: until no node is
+    /// left to query if absent, none with 0.
     #[serde(default)]
-    requery: u32,
+    requery: Option<u32>,
     /// Keep the topology up to date afterwards.
     #[serde(default)]
     monitor: bool,
@@ -270,6 +272,8 @@ struct TopologyView {
     all_nodes: bool,
     uncovered: Vec<SubnetView>,
     incomplete_nodes: usize,
+    /// Nodes of unknown link parameters that weren't queried: their links can't be checked.
+    unverified_nodes: usize,
     nodes: Vec<String>,
     links: Vec<LinkView>,
     stats: DiscoveryStats,
@@ -287,6 +291,7 @@ impl TopologyView {
                 .map(|s| SubnetView::from(*s))
                 .collect(),
             incomplete_nodes: result.incomplete_nodes,
+            unverified_nodes: result.unverified_nodes,
             nodes: result.topology.nodes().map(NodeId::to_string).collect(),
             links: result
                 .topology
@@ -331,7 +336,7 @@ type ApiState = Arc<mpsc::Sender<Command>>;
 async fn discover(State(state): State<ApiState>, Query(params): Query<DiscoverParams>) -> Response {
     let options = DiscoveryOptions {
         stage: Stage::from_number(params.completion),
-        requery_rounds: params.requery,
+        requery_rounds: params.requery.unwrap_or(UNTIL_COMPLETE),
         monitor: params.monitor,
     };
     let (tx, rx) = oneshot::channel();

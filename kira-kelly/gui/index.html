@@ -126,7 +126,7 @@ td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
       <option value="2" selected>2 · stages 1–2</option>
       <option value="3">3 · brute force</option>
     </select></div>
-  <div class="row"><label for="requery">Re-query rounds</label><input type="number" id="requery" min="0" max="20" value="0"></div>
+  <div class="row"><label for="requery" title="Rounds of queries to the nodes whose links are still missing after the link completion. Empty: until no such node is left, 0: none.">Re-query rounds</label><input type="number" id="requery" min="0" placeholder="all"></div>
   <div class="row"><label for="monitor">Monitor afterwards</label><input type="checkbox" id="monitor"></div>
   <button class="primary" id="discover">Discover topology</button>
   <div class="msg" id="message"></div>
@@ -265,9 +265,11 @@ async function refresh() {
 async function discover() {
   const params = new URLSearchParams({
     completion: $("completion").value,
-    requery: String(Math.max(0, parseInt($("requery").value || "0", 10))),
     monitor: String($("monitor").checked),
   });
+  // without a limit, kellyd queries the nodes with missing links until none is left
+  const rounds = parseInt($("requery").value, 10);
+  if (Number.isFinite(rounds)) params.set("requery", String(Math.max(0, rounds)));
   state.discovering = true;
   $("discover").disabled = true;
   message("Discovering … (the answer comes when the discovery is complete)");
@@ -659,6 +661,9 @@ function renderPanel() {
     if (counts.reported) html += row("· reported", fmt(counts.reported));
     html += row("All nodes guaranteed", topology.all_nodes ? "yes" : `no (${topology.uncovered.length} ranges uncovered)`, topology.all_nodes ? "ok" : "bad");
     html += row("Nodes with missing links", fmt(topology.incomplete_nodes), topology.incomplete_nodes ? "bad" : "");
+    if (topology.unverified_nodes) {
+      html += row("Nodes of unknown degree", fmt(topology.unverified_nodes), "bad");
+    }
   } else {
     html += row("Nodes", "–");
   }
@@ -680,7 +685,7 @@ function renderPanel() {
       + row("Iterations", fmt(s.iterations))
       + row("ID space walks", fmt(s.walks))
       + row("Calculated links", fmt(s.calculated_links))
-      + row("Re-queries", fmt(s.requeries))
+      + row("Re-queries", `${fmt(s.requeries)} in ${fmt(s.requery_rounds ?? 0)} rounds`)
       + row("Duration", `${(s.duration_ms / 1000).toFixed(2)} s`);
   }
   if (stats) {
