@@ -13,8 +13,8 @@ resolution-markers = [
 [manifest]
 members = [
     "kira-common",
+    "kira-emu",
     "kira-gml",
-    "kira-nest",
     "kira-test",
 ]
 
@@ -263,26 +263,9 @@ dev = [
 ]
 
 [[package]]
-name = "kira-gml"
+name = "kira-emu"
 version = "0.0.1"
-source = { editable = "packages/kira-gml" }
-dependencies = [
-    { name = "kira-common" },
-    { name = "matplotlib" },
-    { name = "networkx" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "kira-common", editable = "packages/kira-common" },
-    { name = "matplotlib", specifier = "==3.11.1" },
-    { name = "networkx", specifier = "==3.6.1" },
-]
-
-[[package]]
-name = "kira-nest"
-version = "0.0.1"
-source = { editable = "packages/kira-nest" }
+source = { editable = "packages/kira-emu" }
 dependencies = [
     { name = "kira-common" },
     { name = "matplotlib" },
@@ -317,12 +300,29 @@ dev = [
 ]
 
 [[package]]
+name = "kira-gml"
+version = "0.0.1"
+source = { editable = "packages/kira-gml" }
+dependencies = [
+    { name = "kira-common" },
+    { name = "matplotlib" },
+    { name = "networkx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "kira-common", editable = "packages/kira-common" },
+    { name = "matplotlib", specifier = "==3.11.1" },
+    { name = "networkx", specifier = "==3.6.1" },
+]
+
+[[package]]
 name = "kira-test"
 version = "0.0.1"
 source = { virtual = "." }
 dependencies = [
+    { name = "kira-emu" },
     { name = "kira-gml" },
-    { name = "kira-nest" },
 ]
 
 [package.dev-dependencies]
@@ -334,8 +334,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "kira-emu", editable = "packages/kira-emu" },
     { name = "kira-gml", editable = "packages/kira-gml" },
-    { name = "kira-nest", editable = "packages/kira-nest" },
 ]
 
 [package.metadata.requires-dev]

@@ -113,7 +113,7 @@ the contacts.
 Key-based routing is enabled by default. `--no-key-routing` (`KIRA_NO_KEY_ROUTING=true`)
 installs no key routes: the node then drops packets to KeyIPs, also those passing through,
 so it has to be set on all nodes or none. KeLLy (`kellyd`) needs it on all nodes and exits on
-a node without it; nesttest ignores `--no-key-routing` together with `--kellyd`.
+a node without it; kiratest ignores `--no-key-routing` together with `--kellyd`.
 
 ## Control Interface
 
@@ -211,7 +211,7 @@ kirad --benchmark-path stats.json --stats-interval 10   # or BENCH_PATH=… STAT
 In the emulation of [`kira-test`](tests/kira-test), set `KIRA_STATS_DIR` to get a file per node and sum them up afterwards:
 ```sh
 KIRA_STATS_DIR=stats STATS_INTERVAL=5 KIRA_TOPOS="tests/topos/minimal.gml" uv --project=tests/kira-test run pytest
-uv --project=tests/kira-test run python -m kira_nest.stats stats [--json]
+uv --project=tests/kira-test run python -m kira_emu.stats stats [--json]
 ```
 
 ## Development
@@ -245,15 +245,15 @@ cargo test --workspace
 ```
 
 Additionally, you can test the `kirad` in network emulation scenarios
-interactively using the _nesttest_ [REPL] or run automatic tests on the provided topology:
+interactively using the _kiratest_ [REPL] or run automatic tests on the provided topology:
 ```sh
-uv --project=./tests/kira-test run nesttest tests/topos/minimal.gml
+uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 KIRA_TOPOS="tests/topos/minimal.gml" uv --project=tests/kira-test run pytest
 ```
 Since the size of the emulated topologies is rather small, you should
 probably build `kirad` with the `small_buckets` feature
 to store less contacts per bucket of the routing table.
-Pytest is doing this automatically but for _nesttest_ you have to build
+Pytest is doing this automatically but for _kiratest_ you have to build
 a binary manually:
 ```sh
 cargo build --features=small_buckets

@@ -2,7 +2,7 @@
 
 This is a Python project managed by [uv] for testing the behavior of the
 `kirad` Rust daemon in emulated topologies: every node is a network [namespace][namespaces]
-running `kirad`, every link a veth pair (see `kira_nest/netns.py`).
+running `kirad`, every link a veth pair (see `kira_emu/netns.py`).
 
 # Dependencies
 
@@ -25,29 +25,29 @@ a second after a link came up.
 
 # Usage
 
-You can test topologies interactively using a shell called _nesttest_.
+You can test topologies interactively using a shell called _kiratest_.
 To start the shell run the following command
 ```sh
-uv --project=./tests/kira-test run nesttest tests/topos/minimal.gml
+uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 ```
 
 It is recommended to automatically create the directory `/var/run/netns` on boot.
 Otherwise, you have to manually create the directory once before running
-the nesttest in unshare(2) isolation.
+the kiratest in unshare(2) isolation.
 This can be achieved using tmpfiles.d(5):
 ```sh
 printf "d /run/netns 0755 root root -\n" | sudo install -m 0644 /dev/stdin /etc/tmpfiles.d/netns.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/netns.conf
 ```
 
-**Note:** Currently, unshare(2) isolation of nesttest isn't supported if you want to collect OpenTelemetry data
+**Note:** Currently, unshare(2) isolation of kiratest isn't supported if you want to collect OpenTelemetry data
 (`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] to create the namespaces.
 
 Instructions on how to use the shell can be acquired by typing `help` inside the shell.
 
 ## `kirad` integration tests
 
-The integration tests for `kirad` are located at `kira-test/packages/kira-nest/tests`.
+The integration tests for `kirad` are located at `kira-test/packages/kira-emu/tests`.
 They are using the [pytest] framework.
 
 The required `kirad` binaries are automatically compiled by pytest.
@@ -88,11 +88,11 @@ uv --project=tests/kira-test run generate_random_gml watts -c 3 --seed 42 \
 ```
 
 Note that `generate_random_gml` by itself doesn't generate _any_ node configs.
-If you use the generated topology in _nesttest_, new NodeIds will be
+If you use the generated topology in _kiratest_, new NodeIds will be
 generated on every startup, unless you specify a seed for reproducibility:
 ```sh
 uv --project=tests/kira-test run generate_random_gml erdos \
-    | uv --project=tests/kira-test run nesttest --seed 1234
+    | uv --project=tests/kira-test run kiratest --seed 1234
 ```
 
 To bake in static NodeIds you can use the `alter_gml_config` utility like this:
@@ -130,11 +130,11 @@ sudo sysctl -w net.ipv6.neigh.default.gc_thresh1=8192 \
     net.ipv6.neigh.default.gc_thresh3=131072
 ```
 The setting lasts until the next reboot. To keep it, add the same values to a file in
-`/etc/sysctl.d/`, e.g. `/etc/sysctl.d/90-kira-nest.conf`.
+`/etc/sysctl.d/`, e.g. `/etc/sysctl.d/90-kira-emu.conf`.
 
 ## Topologies spanning several hosts
 
-_nesttest_ can emulate one topology on several hosts together, e.g. to go beyond
+_kiratest_ can emulate one topology on several hosts together, e.g. to go beyond
 the nodes a single host can run. Every host loads the same GML file and the same
 cluster file, emulates only the nodes assigned to it and connects them to the nodes
 on other hosts over VXLAN tunnels. The hosts derive the assignment of the nodes and
@@ -156,10 +156,10 @@ address = "192.0.2.2"
 nodes = ["k7", "k8"]  # optional: nodes pinned to this host (labels or names)
 ```
 
-Start _nesttest_ on every host at about the same time, as root, with the same
+Start _kiratest_ on every host at about the same time, as root, with the same
 files, `kirad` version and environment (e.g. `KIRA_FORWARDING`):
 ```sh
-sudo uv --project=./tests/kira-test run nesttest big.gml --cluster cluster.toml --host alpha
+sudo uv --project=./tests/kira-test run kiratest big.gml --cluster cluster.toml --host alpha
 ```
 `--host` defaults to the hostname. The NodeIDs must be the same on all hosts: either
 the GML file contains them (see `alter_gml_config`) or all hosts pass the same `--seed`.

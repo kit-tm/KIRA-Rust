@@ -89,22 +89,22 @@ walk, re-queried, re-queried without answer) and shows the NodeIP of a node, whi
 searched for. With auto-refresh, it follows the changes a
 monitoring node receives.
 
-In the emulation, kellyd runs in the network namespace of its node. The debug shell of nesttest
+In the emulation, kellyd runs in the network namespace of its node. The debug shell of kiratest
 makes the GUI of a node reachable from the host and adds the names of the nodes and the
 comparison with the emulated topology (links missing or false, nodes not discovered):
 
 ```sh
-sudo uv --project=tests/kira-test run nesttest -b target/release/kirad --kellyd target/release/kellyd topology.gml
+sudo uv --project=tests/kira-test run kiratest -b target/release/kirad --kellyd target/release/kellyd topology.gml
 ntest$ kelly_gui d0        # http://127.0.0.1:8081/, again with another node to switch
 ```
 
 `kelly_gui -b ::` serves it for browsers on other hosts (or use `ssh -L 8081:127.0.0.1:8081`),
-`kelly_gui --stop` ends it. nesttest has to run as root, as an unprivileged emulation has its
+`kelly_gui --stop` ends it. kiratest has to run as root, as an unprivileged emulation has its
 own network.
 
 ## Tests
 
 - `cargo test -p kira-kelly`: unit tests and an in-process simulation of networks of
   `kellyd`s with converged KIRA routing tables (random, power-law-like and grid topologies).
-- `tests/kira-test/packages/kira-nest/tests/integration/test_kelly.py`: emulated networks
+- `tests/kira-test/packages/kira-emu/tests/integration/test_kelly.py`: emulated networks
   with `kirad` and `kellyd` on every node, comparing the discovered with the real topology.

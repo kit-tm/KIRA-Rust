@@ -1,0 +1,319 @@
+import logging
+import os
+import random
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from kira_common.paths import REPO_ROOT
+from kira_emu.emulation.node import KIRANode
+from kira_emu.emulation.test import KIRATest
+
+logger = logging.getLogger(__name__)
+
+# Sweeps check all node pairs of small topologies and random samples of larger ones, so
+# that the tests of all topologies take reasonable time.
+# Pings: all pairs of topologies up to about 20 nodes.
+PING_SWEEP_MAX_PAIRS = 500
+# Traceroutes query the forwarding state of every hop, so they are sampled earlier.
+TRACEROUTE_SWEEP_MAX_PAIRS = 200
+
+TOPOS_DIR = REPO_ROOT / "tests" / "topos"
+assert TOPOS_DIR.exists(), "kira-test topos not found"
+
+TOPOS = os.environ.get("KIRA_TOPOS")
+
+
+def built_kirad_binary(
+    tmp_path_factory: pytest.TempPathFactory, id: str, features: list[str] | None = None
+) -> Path:
+    """
+    Ensure we have the daemon with the given features built.
+    Prefer prebuilt artifact via KIRAD_BIN_<id_suffix>; otherwise build with cargo.
+    """
+
+    id_suffix = f"_{id}" if id else ""  # append _ to suffix if set
+    daemon_bin = os.environ.get(f"KIRAD_BIN{id_suffix.upper()}")
+    if daemon_bin is not None:
+        daemon_bin = Path(daemon_bin)
+        if daemon_bin.exists():
+            return daemon_bin
+        else:
+            logger.warning(
+                f"KIRA_BIN='{daemon_bin}' doesn't exist. Fallback: Building binary."
+            )
+
+    # Fallback: build the Rust daemon
+    target_kirad = REPO_ROOT / "target" / "debug" / "kirad"
+    tmp_bin_dir = tmp_path_factory.mktemp("bin")
+
+    # copy preexisting debug binary to restore it later on
+    if target_kirad.exists():
+        orig_kirad_dest = tmp_bin_dir / "kirad.orig"
+        shutil.copy2(target_kirad, orig_kirad_dest)
+        # don't remove binary to avoid builds
+    else:
+        orig_kirad_dest = None
+
+    # build Rust daemon used in testing
+    # even if it exists to avoid outdated binary
+    feature_args = ["--features", ",".join(features)] if features else []
+    env = os.environ.copy()
+    subprocess.run(
+        ["cargo", "build", "--locked", "--bin", "kirad"] + feature_args,
+        cwd=REPO_ROOT,
+        check=True,  # propagate failure
+        # preexec_fn=_drop_caps,
+        env=env,
+    )
+    assert target_kirad.exists(), "kirad not build"
+
+    # copy file to temporary destination to avoid overwrites by successive cargo builds
+    kirad_dest = tmp_bin_dir / f"kirad{id_suffix}"
+    shutil.copy2(target_kirad, kirad_dest)
+
+    # Restore preexisting debug binary
+    if orig_kirad_dest is not None:
+        shutil.copy2(orig_kirad_dest, target_kirad)
+
+    return kirad_dest
+
+
+def _topo_files():
+    if TOPOS is not None:
+        return [Path(file_str).resolve() for file_str in TOPOS.split(os.pathsep)]
+
+    # Fallback: use topo files in "topos" directory
+
+    return sorted(TOPOS_DIR.resolve().glob("*.gml"))
+
+
+@pytest.fixture(scope="session")
+def topos_dir():
+    return TOPOS_DIR
+
+
+@pytest.fixture(scope="session")
+def kirad(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return built_kirad_binary(tmp_path_factory, "")
+
+
+@pytest.fixture(scope="session")
+def kirad_small_k(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return built_kirad_binary(tmp_path_factory, "small-k", ["small_buckets"])
+
+
+@pytest.fixture(scope="session")
+def kellyd(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The KeLLy daemon, prebuilt via KELLYD_BIN or built with cargo."""
+    binary = os.environ.get("KELLYD_BIN")
+    if binary is not None and Path(binary).exists():
+        return Path(binary)
+    subprocess.run(
+        ["cargo", "build", "--locked", "--bin", "kellyd"], cwd=REPO_ROOT, check=True
+    )
+    target = REPO_ROOT / "target" / "debug" / "kellyd"
+    destination = tmp_path_factory.mktemp("bin") / "kellyd"
+    shutil.copy2(target, destination)
+    return destination
+
+
+@pytest.fixture(scope="session", params=_topo_files(), ids=lambda p: p.name)
+def kira_topo(request) -> Path:
+    return request.param
+
+
+@pytest.fixture(autouse=True)
+def kira_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv(KIRANode.ENV_LOG_PATH, str(tmp_path / "log"))
+
+
+@pytest.fixture(autouse=True)
+def stop_daemons():
+    """Stops the daemons of the networks a test created when the test ends.
+
+    Otherwise they would keep running during the following tests and load the host.
+    """
+    yield
+    KIRATest.close_all()
+
+
+class ConnectivityHelpers:
+    PING_SWEEP_MAX_PAIRS = PING_SWEEP_MAX_PAIRS
+    TRACEROUTE_SWEEP_MAX_PAIRS = TRACEROUTE_SWEEP_MAX_PAIRS
+
+    def __init__(self, subtests):
+        self.subtests = subtests
+
+    def retry_sweep(  # noqa: PLR0912, PLR0917
+        self,
+        test,
+        check_func,
+        test_msg="check",
+        fail_msg=None,
+        max_attempts=3,
+        verbose_traceroute_on_fail=True,
+        cool_down=1.0,
+        respect_connected_components=True,
+        gate=True,
+        max_pairs=PING_SWEEP_MAX_PAIRS,
+    ):
+        """
+        Sweeps through all node pairs, retrying failing checks across multiple passes.
+
+        Topologies with more than `max_pairs` pairs of different nodes get a random
+        sample of that many pairs (reproducible with the seed of pytest-randomly), so
+        only small topologies are swept fully. `max_pairs=None` always sweeps all pairs.
+        """
+        if fail_msg is None:
+            fail_msg = test_msg.capitalize()
+
+        topology = test.topology
+        node_list = list(topology.nodes)
+        # Only apply check function to two nodes in the same connected component
+        if respect_connected_components:
+            conn = dict(topology.connected_components())
+            pairs = [
+                (src, dst)
+                for src in node_list
+                for dst in node_list
+                if conn[src] == conn[dst]
+            ]
+        else:
+            pairs = [(src, dst) for src in node_list for dst in node_list]
+        # a node reaches itself anyway
+        pairs = [(src, dst) for src, dst in pairs if src != dst]
+        if max_pairs is not None and len(pairs) > max_pairs:
+            logger.info(f"{test_msg}: checking {max_pairs} of {len(pairs)} node pairs")
+            pairs = random.sample(pairs, max_pairs)
+        pending = list(pairs)
+
+        for attempt in range(max_attempts):
+            logger.debug(
+                f"\n--- {test_msg.upper()} "
+                f"Sweep Attempt {attempt + 1}/{max_attempts} ---"
+            )
+            next_pending = []
+            for src, dst in pending:
+                if check_func(src, dst):
+                    logger.debug(
+                        f"  [SUCCESS] {src} -> {dst} passed on attempt {attempt + 1}",
+                    )
+                    continue
+                logger.debug(f"  [FAILED]  {src} -> {dst} failed, will retry")
+                next_pending.append((src, dst))
+
+            pending = next_pending
+            if not pending:
+                logger.debug(
+                    f"  [INFO] All checks passed early on attempt {attempt + 1}!",
+                )
+                break
+            if attempt < max_attempts - 1:
+                time.sleep(cool_down)
+
+        logger.debug(f"\n--- Finalizing {test_msg} Subtest Reports ---")
+        for src, dst in pairs:
+            with self.subtests.test(msg=test_msg, src=str(src), dst=str(dst)):
+                success = (src, dst) not in pending
+                if verbose_traceroute_on_fail and not success:
+                    test.traceroute(src, dst, verbose=True)
+                assert success, (
+                    f"{fail_msg} {src} -> {dst} failed after {max_attempts} attempts"
+                )
+
+        if gate:
+            assert not pending, "Gated retry sweep should not fail on subtests"
+
+        return pending
+
+    def checkup_timeout(self, test, timeout=1, gate=True):
+        failed = False
+        up_timeout = time.time() + timeout
+        for n in test.topology.nodes:
+            with self.subtests.test(msg="checkup", n=str(n)):
+                while not n.is_up():
+                    if time.time() > up_timeout:
+                        failed = True
+                        break
+                    time.sleep(0.05)
+                assert n.is_up(), f"Node {n} failed to come up within {timeout} second"
+
+        if gate:
+            assert not failed, "All nodes have to be up"
+
+    def converge(self, test, samples=60, timeout=60.0) -> bool:
+        """Waits until pings between random node pairs of the same component succeed.
+
+        Unlike `retry_sweep` it samples the pairs, so it scales to large topologies,
+        and it doesn't fail the test. Returns if a whole round of samples succeeded.
+        """
+        components = dict(test.topology.connected_components())
+        nodes = list(test.topology.nodes)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pairs = []
+            for _ in range(samples):
+                src = random.choice(nodes)
+                same = [n for n in nodes if components[n] == components[src]]
+                pairs.append((src, random.choice(same)))
+            if all(self.ping_check(src, dst) for src, dst in pairs):
+                return True
+            time.sleep(1)
+        logger.warning("network did not converge within %s s", timeout)
+        return False
+
+    @staticmethod
+    def converge(test, timeout=60.0, interval=0.5):
+        """Waits until every node knows its vicinity of the topology, at most `timeout`
+        seconds.
+
+        A node knows its vicinity when its vicinity graph contains all nodes and edges
+        of its vicinity in the topology (like the `check` command of kiratest). The
+        nodes need a moment after starting to discover their underlay neighbors and
+        vicinity.
+        Doesn't fail the test: the checks that follow fail if the routing doesn't
+        converge. Returns whether it converged.
+        """
+        topology = test.topology
+
+        def knows_vicinity(node):
+            topo_node = topology.topology_nodes[topology.tid(node)]
+            # a node whose API doesn't answer knows nothing
+            return (
+                next(topo_node.unknown_vicinity(node), None) is None
+                and next(topo_node.unknown_vicinity_edges(node), None) is None
+            )
+
+        deadline = time.monotonic() + timeout
+        pending = list(topology.nodes)
+        while True:
+            pending = [node for node in pending if not knows_vicinity(node)]
+            if not pending:
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    f"{len(pending)} nodes don't know their vicinity after {timeout}s:"
+                    f" {', '.join(map(str, pending))}"
+                )
+                return False
+            time.sleep(interval)
+
+    @staticmethod
+    def ping_check(src, dst):
+        if src == dst:
+            return True
+        return src.ping(dst.node_id.to_node_ip(), packets=1, verbose=0, timeout=1)
+
+    @staticmethod
+    def traceroute_check(test, src, dst):
+        if src == dst:
+            return True
+        return test.traceroute(src, dst, verbose=False)
+
+
+@pytest.fixture
+def conn_helpers(subtests):
+    return ConnectivityHelpers(subtests)

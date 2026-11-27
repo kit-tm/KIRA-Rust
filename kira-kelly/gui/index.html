@@ -8,7 +8,7 @@
   GUI of kellyd, served at / by its REST API. Self-contained (no external resources), as
   test beds often have no internet access. It uses the endpoints of kellyd
     POST /kelly/discover, GET /kelly/topology, GET /kelly/stats
-  and, if served through the proxy of nesttest (debug shell command kelly_gui), also
+  and, if served through the proxy of kiratest (debug shell command kelly_gui), also
     GET /nest/names     {"<NodeId>": "<name>"}
     GET /nest/topology  {"nodes": [...], "links": [["<NodeId>", "<NodeId>"], ...]}
   to show the names of the nodes and to compare with the emulated topology.
@@ -205,8 +205,8 @@ const state = {
   requeried: new Set(),  // NodeIds queried for their missing links
   topology: null,        // last TopologyView
   stats: null,           // last StatsView
-  names: {},             // NodeId -> name (nesttest only)
-  reference: null,       // emulated topology (nesttest only)
+  names: {},             // NodeId -> name (kiratest only)
+  reference: null,       // emulated topology (kiratest only)
   nodes: new Map(),      // NodeId -> {id, x, y, vx, vy, fx, fy, degree, missing}
   links: [],             // {a, b, source, target, kind}: kind = origin | "missing" | "false"
   adjacency: new Map(),  // NodeId -> [{other, kind}]

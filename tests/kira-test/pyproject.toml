@@ -8,7 +8,7 @@ authors = [
   { name = "Jakob Müllner ", email = "uifnz@student.kit.edu" },
 ]
 requires-python = ">=3.12"
-dependencies = ["kira-nest", "kira-gml"]
+dependencies = ["kira-emu", "kira-gml"]
 
 [dependency-groups]
 dev = ["pytest>=9.1.0", "pytest-randomly>=4.1.0", "ruff>=0.16.2"]
@@ -17,7 +17,7 @@ dev = ["pytest>=9.1.0", "pytest-randomly>=4.1.0", "ruff>=0.16.2"]
 members = ["packages/*"]
 
 [tool.uv.sources]
-kira-nest = { workspace = true }
+kira-emu = { workspace = true }
 kira-common = { workspace = true }
 kira-gml = { workspace = true }
 

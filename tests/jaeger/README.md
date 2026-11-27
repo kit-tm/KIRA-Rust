@@ -9,8 +9,8 @@ TopologyId in the displayed Jeager traces.
 
 ## Running
 
-If you want to use [`nesttest.py`](../nesttest.py) you can invoke the helper
-script in a similar fashion as you'd invoke [`nesttest.py`](../nesttest.py):
+If you want to use [`kiratest.py`](../kiratest.py) you can invoke the helper
+script in a similar fashion as you'd invoke [`kiratest.py`](../kiratest.py):
 
 ```sh
 tests/jaeger/jaeger-tracing.sh tests/topos/minimal.gml
@@ -39,7 +39,7 @@ the provided add-on menus.
 
 You should now be greeted with a blue cog on the bottom right corner where
 you can input your custom substitution mapping. This can be obtained
-if you're using [`nesttest.py`](../nesttest.py) by simply copying the command
+if you're using [`kiratest.py`](../kiratest.py) by simply copying the command
 output of
 
 ```sh
