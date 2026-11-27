@@ -16,6 +16,7 @@ use derive_more::{
     Error,
 };
 use kira_r2kad::domain::{
+    InterfaceId,
     ProtocolMessageKind,
     UnderlayNeighborId,
 };
@@ -75,6 +76,20 @@ impl UdpSender {
     /// Returns the [SocketAddr] the sender is using.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    /// Joins the [ALL_KIRA_NODES] multicast group on the interface, when it came up.
+    ///
+    /// The membership lasts while the interface exists, also while it is down, so joining
+    /// again after it came up again succeeds as well.
+    pub fn join_all_kira_nodes(&self, interface_id: InterfaceId) -> io::Result<()> {
+        match self
+            .socket
+            .join_multicast_v6(&ALL_KIRA_NODES, interface_id.into())
+        {
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => Ok(()),
+            result => result,
+        }
     }
 
     async fn broadcast_message(

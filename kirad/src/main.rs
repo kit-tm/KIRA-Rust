@@ -43,6 +43,7 @@ use kira_r2kad::{
         Ipv6Prefix16,
         NodeId,
         PathSegmentation,
+        UnderlayNeighborUpdate,
     },
 };
 use kirad_lib::{
@@ -342,33 +343,6 @@ async fn main() {
         .spawn(connection_rtnetlink)
         .unwrap();
 
-    // duplicate mpsc underlay updates channel for fwd_tables and R²/KAD
-    let (tx1, underlay_updates1) = futures::channel::mpsc::unbounded();
-    let (tx2, underlay_updates2) = futures::channel::mpsc::unbounded();
-    // With SRv6 forwarding, R²/KAD gets the updates from the forwarding tables after they
-    // prepared the interfaces (see Srv6FwdTables::new).
-    let fork_to_r2kad = match args.forwarding {
-        ForwardingMode::Gre => Some(tx2.clone()),
-        #[cfg(feature = "srv6")]
-        ForwardingMode::Srv6 => None,
-    };
-    tokio::task::Builder::new()
-        .name("fork underlay updates")
-        .spawn(async move {
-            while let Some(update) = underlay_updates.next().await {
-                if fork_to_r2kad
-                    .as_ref()
-                    .is_some_and(|tx2| tx2.unbounded_send(update.clone()).is_err())
-                    || tx1.unbounded_send(update).is_err()
-                {
-                    break;
-                }
-            }
-
-            log::debug!("fork underlay updates finished");
-        })
-        .unwrap();
-
     // create message sender and receiver
     let (pm_sender, pm_receiver) = async_channel(
         args.socket_port,
@@ -381,6 +355,40 @@ async fn main() {
     .expect("socket creation failed");
     let addr = pm_sender.local_addr().expect("failed to get bind addr");
     tracing::info!(socket_address = %addr, "Bound to socket");
+
+    // duplicate mpsc underlay updates channel for fwd_tables and R²/KAD
+    let (tx1, underlay_updates1) = futures::channel::mpsc::unbounded();
+    let (tx2, underlay_updates2) = futures::channel::mpsc::unbounded();
+    // With SRv6 forwarding, R²/KAD gets the updates from the forwarding tables after they
+    // prepared the interfaces (see Srv6FwdTables::new).
+    let fork_to_r2kad = match args.forwarding {
+        ForwardingMode::Gre => Some(tx2.clone()),
+        #[cfg(feature = "srv6")]
+        ForwardingMode::Srv6 => None,
+    };
+    // joins the multicast group on every interface that comes up
+    let multicast_sender = pm_sender.clone();
+    tokio::task::Builder::new()
+        .name("fork underlay updates")
+        .spawn(async move {
+            while let Some(update) = underlay_updates.next().await {
+                if let UnderlayNeighborUpdate::InterfaceUp(id) = update
+                    && let Err(err) = multicast_sender.join_all_kira_nodes(id)
+                {
+                    tracing::error!(%err, interface = %id, "Joining ALL-KIRA-NODES failed");
+                }
+                if fork_to_r2kad
+                    .as_ref()
+                    .is_some_and(|tx2| tx2.unbounded_send(update.clone()).is_err())
+                    || tx1.unbounded_send(update).is_err()
+                {
+                    break;
+                }
+            }
+
+            log::debug!("fork underlay updates finished");
+        })
+        .unwrap();
 
     let stats = pm_sender.stats();
     let stats_format = format!("{:?}", args.format).to_lowercase();
