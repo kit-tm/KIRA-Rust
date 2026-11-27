@@ -115,6 +115,13 @@ struct Args {
     /// and must be the same on all nodes of the network.
     #[clap(long, value_parser, env = "KEY_IP_PREFIX", default_value_t = DEFAULT_KEY_IP_PREFIX)]
     key_ip_prefix: Ipv6Prefix16,
+    /// Don't route packets to KeyIPs (key-based routing).
+    ///
+    /// Packets to KeyIPs are forwarded hop by hop, so nodes without key-based routing drop
+    /// them, also those of other nodes. The KeLLy topology discovery (`kellyd`) needs it on
+    /// all nodes and refuses to run on a node without it.
+    #[clap(long, env = "KIRA_NO_KEY_ROUTING")]
+    no_key_routing: bool,
     /// Path of the Unix domain socket of the local control interface.
     ///
     /// Local applications like the KeLLy topology discovery (`kellyd`) read the routing
@@ -301,6 +308,7 @@ async fn main() {
         node_ip_prefix = %ip_prefixes.node_ip_prefix(),
         path_ip_prefix = %ip_prefixes.path_ip_prefix(),
         key_ip_prefix = %ip_prefixes.key_ip_prefix(),
+        key_routing = !args.no_key_routing,
         "Starting node..."
     );
 
@@ -411,6 +419,7 @@ async fn main() {
                     bucket_size: BUCKET_SIZE,
                     node_ip_prefix: ip_prefixes.node_ip_prefix().to_string(),
                     key_ip_prefix: ip_prefixes.key_ip_prefix().to_string(),
+                    key_routing: !args.no_key_routing,
                 },
             )),
             Err(e) => {
@@ -425,6 +434,7 @@ async fn main() {
     let r2kad = R2Kad::<SyncContext<_, _, _, _, _>, BUCKET_SIZE>::builder()
         .root_id(root_id)
         .path_segmentation(path_segmentation)
+        .key_routing(!args.no_key_routing)
         .current_time(std::time::Instant::now())
         .build();
 

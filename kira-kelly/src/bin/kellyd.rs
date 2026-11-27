@@ -460,14 +460,25 @@ async fn main() {
                 node_id,
                 node_ip_prefix,
                 key_ip_prefix,
+                key_routing,
                 ..
-            }) => (
-                node_id,
-                node_ip_prefix
-                    .parse::<Ipv6Prefix16>()
-                    .expect("valid prefix"),
-                key_ip_prefix.parse::<Ipv6Prefix16>().expect("valid prefix"),
-            ),
+            }) => {
+                if !key_routing {
+                    // the queries to KeyIPs are dropped by nodes without key routes
+                    tracing::error!(
+                        "kirad runs without key-based routing (--no-key-routing), \
+                         which KeLLy needs on all nodes"
+                    );
+                    std::process::exit(1);
+                }
+                (
+                    node_id,
+                    node_ip_prefix
+                        .parse::<Ipv6Prefix16>()
+                        .expect("valid prefix"),
+                    key_ip_prefix.parse::<Ipv6Prefix16>().expect("valid prefix"),
+                )
+            }
             other => panic!("unexpected node info {other:?}"),
         };
     let addressing = Addressing {

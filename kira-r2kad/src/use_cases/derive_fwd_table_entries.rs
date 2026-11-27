@@ -68,12 +68,27 @@ pub(crate) fn segment_path_ids(
 }
 
 /// Configuration for [DeriveFwdTableEntries] use case.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DeriveFwdTableEntriesConfig {
     /// Hashing algorithm to use.
     pub hasher: Hasher,
     /// How paths to contacts are split into path segments.
     pub segmentation: PathSegmentation,
+    /// Whether the KeyTable entries for key-based routing are derived (default).
+    ///
+    /// Without them, packets to KeyIPs aren't routed by this node, neither its own nor
+    /// those passing through.
+    pub key_routing: bool,
+}
+
+impl Default for DeriveFwdTableEntriesConfig {
+    fn default() -> Self {
+        Self {
+            hasher: Hasher::default(),
+            segmentation: PathSegmentation::default(),
+            key_routing: true,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -396,6 +411,9 @@ where
 
     /// Updates the KeyTable entries after a change of contacts or NodeId entries.
     fn update_key_routes(&mut self, context: &C) {
+        if !self.config.key_routing {
+            return;
+        }
         self.key_routing.update::<_, _, BUCKET_SIZE>(
             *context.root_id(),
             &*context.routing_table(),
@@ -906,6 +924,71 @@ mod tests {
         },
         runtime::testing::TestingUseCaseRuntime,
     };
+
+    /// Number of KeyTable updates when a neighbor and a contact behind it are added.
+    fn key_table_updates(key_routing: bool) -> usize {
+        use crate::domain::{
+            ConnectionId,
+            InterfaceId,
+        };
+
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        let ulnid = UnderlayNeighborId {
+            interface_id: InterfaceId::try_from(1).unwrap(),
+            connection_id: ConnectionId::from(0),
+        };
+        let root_id = NodeId::with_lsb(1);
+        let neighbor_id = NodeId::with_lsb(2);
+        let neighbor = Contact::new(
+            Path::from(neighbor_id),
+            SafeStateSeqNr::try_from(1).unwrap(),
+        );
+        let contact = Contact::new(
+            Path::from([neighbor_id, NodeId::with_lsb(3)]),
+            SafeStateSeqNr::try_from(4).unwrap(),
+        );
+        let mut routing_table = SingleBucketRT::<20>::new(root_id);
+        assert!(routing_table.insert(neighbor.clone()).is_ok());
+        let mut uln_table = Box::new(HashMap::new());
+        uln_table.insert(neighbor_id, (ulnid, ULNState::Bidirectional));
+        let sync_context = SyncContext::new(ContextConfig {
+            root_id,
+            routing_table,
+            uln_table,
+            insertion_strategy: (),
+            runtime: TestingUseCaseRuntime::default(),
+            vicinity_graph: (),
+        });
+
+        let mut use_case = DeriveFwdTableEntries::new(DeriveFwdTableEntriesConfig {
+            hasher: Hasher::Shake256,
+            key_routing,
+            ..Default::default()
+        });
+        assert!(use_case.start(&sync_context).is_ok(), "starting failed");
+        for contact in [neighbor, contact] {
+            let event = UseCaseEvent::Contact(Box::new(ContactEvent::New(contact)));
+            assert!(use_case.handle_event(&sync_context, event).is_ok());
+        }
+        sync_context
+            .runtime()
+            .output()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::UpdateForwardingTables(ForwardingTablesUpdate::KeyTableUpdate(_))
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn key_routes_are_only_derived_with_key_routing() {
+        assert!(key_table_updates(true) > 0);
+        assert_eq!(key_table_updates(false), 0);
+    }
 
     mod vicinity {
         //! Tests that DeriveFwdEntries will not change any paths inside the vicinity

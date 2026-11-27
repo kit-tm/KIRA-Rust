@@ -63,7 +63,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct R2KadPipelineConfig {
     //pub benchmark_path: Option<BufWriter<File>>,
     /// How paths to contacts are split into path segments by the forwarding tier.
@@ -71,6 +71,17 @@ pub struct R2KadPipelineConfig {
     /// Has to match the capabilities of the forwarding tables in use
     /// and has to be the same on all nodes of the network.
     pub path_segmentation: PathSegmentation,
+    /// Whether key-based routing is installed in the forwarding tier (default).
+    pub key_routing: bool,
+}
+
+impl Default for R2KadPipelineConfig {
+    fn default() -> Self {
+        Self {
+            path_segmentation: PathSegmentation::default(),
+            key_routing: true,
+        }
+    }
 }
 
 // NOTE: in the future this can be refactored into a trait
@@ -99,6 +110,7 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
         let segmentation = config.path_segmentation;
         let derive_forwarding_tables = DeriveFwdTableEntries::new(DeriveFwdTableEntriesConfig {
             segmentation,
+            key_routing: config.key_routing,
             ..Default::default()
         });
         let distributed_hash_table: DistributedHashTable<_, ComplexHashTable, BUCKET_SIZE> =

@@ -111,6 +111,11 @@ unusually long prefixes would need more than 4096 mirrored routes and drop some 
 `kira_r2kad::domain::key_routing`). The routes use the same encapsulation as the routes to
 the contacts.
 
+Key-based routing is enabled by default. `--no-key-routing` (`KIRA_NO_KEY_ROUTING=true`)
+installs no key routes: the node then drops packets to KeyIPs, also those passing through,
+so it has to be set on all nodes or none. KeLLy (`kellyd`) needs it on all nodes and exits on
+a node without it; nesttest ignores `--no-key-routing` together with `--kellyd`.
+
 ## Control Interface
 
 `kirad` serves a local control interface on a Unix domain socket (`--control-socket`,

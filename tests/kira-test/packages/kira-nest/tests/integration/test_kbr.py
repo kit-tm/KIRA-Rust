@@ -1,13 +1,16 @@
 """Key-based routing in the data plane: packets to KeyIPs reach the owner of the key."""
 
+import json
 import logging
 import random
 import time
 from collections import defaultdict
+from ipaddress import IPv6Network
 from pathlib import Path
+from subprocess import PIPE
 
 import pytest
-from kira_common.domain import KeyIP, NodeID, key_owner
+from kira_common.domain import KeyIP, NodeID, get_ip_prefixes, key_owner
 from kira_nest.nest.node import KIRANode
 from kira_nest.nest.test import KIRATest
 
@@ -174,3 +177,43 @@ def test_kbr_delivers_to_key_owner(  # noqa: PLR0914
             )
     finally:
         receivers.stop()
+
+
+def _key_routes(node: KIRANode) -> list[dict]:
+    """The routes of the node into the KeyIP prefix, in all tables (local ones too)."""
+    process = node.exec("ip -6 -j route show table all", logfile=PIPE)
+    stdout, _ = process.communicate()
+    assert process.returncode == 0, f"listing the routes of {node} failed"
+    key_ip = get_ip_prefixes().key_ip
+    routes = []
+    for route in json.loads(stdout):
+        dst = route.get("dst", "")
+        if dst in ("default", "") or "multicast" in route.get("type", ""):
+            continue
+        if IPv6Network(dst, strict=False).subnet_of(key_ip):
+            routes.append(route)
+    return routes
+
+
+def test_no_key_routing_installs_no_key_routes(kirad, kira_topo, conn_helpers):
+    test = KIRATest[str](kira_topo, kirad_binary=kirad, key_routing=False)
+    conn_helpers.checkup_timeout(test, timeout=1)
+    if not conn_helpers.converge(test):
+        pytest.skip("KIRA's routing did not converge")
+    for node in test.topology.nodes:
+        assert _key_routes(node) == [], f"{node} has key routes"
+        # NodeIPs are still routed
+        assert node.exec("ip -6 -j route show", logfile=PIPE).communicate()[0]
+
+
+def test_kellyd_enables_key_routing(kirad, kellyd, kira_topo, conn_helpers):
+    test = KIRATest[str](
+        kira_topo, kirad_binary=kirad, kellyd_binary=kellyd, key_routing=False
+    )
+    assert test.key_routing
+    conn_helpers.checkup_timeout(test, timeout=1)
+    if not conn_helpers.converge(test):
+        pytest.skip("KIRA's routing did not converge")
+    # every node owns some keys at least: its own NodeID
+    for node in test.topology.nodes:
+        assert _key_routes(node), f"{node} has no key routes"

@@ -22,6 +22,11 @@ use crate::domain::{
 };
 
 /// Serializes [NodeId]s as hexadecimal strings.
+/// Serde default of flags that are enabled unless given.
+const fn enabled() -> bool {
+    true
+}
+
 pub mod hex_id {
     use serde::{
         Deserialize,
@@ -219,6 +224,9 @@ pub enum ControlResponse {
         node_ip_prefix: String,
         /// The /16 prefix of KeyIPs, e.g., `fcbb::/16`.
         key_ip_prefix: String,
+        /// Whether the node routes packets to KeyIPs (key-based routing).
+        #[serde(default = "enabled")]
+        key_routing: bool,
     },
     RoutingTable(RoutingTableView),
     UnderlayNeighbors {
@@ -296,6 +304,17 @@ mod tests {
             serde_json::from_str::<ControlResponse>(&json).unwrap(),
             route
         );
+    }
+
+    #[test]
+    fn node_info_without_key_routing_flag_has_key_routing() {
+        let json = r#"{"response":"node_info","node_id":"0123456789abcdef0123456789ab","bucket_size":20,"node_ip_prefix":"fc00::/16","key_ip_prefix":"fcbb::/16"}"#;
+        let Ok(ControlResponse::NodeInfo { key_routing, .. }) =
+            serde_json::from_str::<ControlResponse>(json)
+        else {
+            panic!("not a node info: {json}");
+        };
+        assert!(key_routing);
     }
 
     #[test]

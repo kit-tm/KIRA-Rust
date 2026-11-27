@@ -14,6 +14,7 @@ from typing import ClassVar, Self
 import networkx
 from kira_common.domain import (
     ENV_KEY_IP_PREFIX,
+    ENV_NO_KEY_ROUTING,
     ENV_NODE_IP_PREFIX,
     ENV_PATH_IP_PREFIX,
     IPPrefixes,
@@ -21,6 +22,7 @@ from kira_common.domain import (
     NodeIP,
     Path,
     PathIP,
+    env_flag,
     get_ip_prefixes,
     set_ip_prefixes,
 )
@@ -85,6 +87,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         start_interval: float | None = None,
         start_batch: int | None = None,
         kellyd_binary: pathlib.Path | None = None,
+        key_routing: bool | None = None,
     ) -> None:
         self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
@@ -145,6 +148,17 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             self.topology.links[x, y] = KIRALink(if_x, if_y)
         if cluster is not None:
             self._setup_cluster_links(cluster)
+
+        # key-based routing: as in the environment of kirad (KIRA_NO_KEY_ROUTING) unless
+        # given, always with kellyd, whose queries to KeyIPs pass all nodes
+        if key_routing is None:
+            key_routing = not env_flag(ENV_NO_KEY_ROUTING)
+        if kellyd_binary is not None and not key_routing:
+            logger.warning("kellyd needs key-based routing: enabling it on all nodes")
+            key_routing = True
+        self.key_routing = key_routing
+        for node in self.topology.nodes:
+            node.key_routing = key_routing
 
         logger.info("Starting daemons ...")
         if start_batch is not None and start_batch < 1:

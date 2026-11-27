@@ -26,6 +26,7 @@ from urllib.parse import urlencode
 
 import networkx as nx
 from kira_common.domain import (
+    ENV_NO_KEY_ROUTING,
     VICINITY_RADIUS,
     KiraIP,
     NodeID,
@@ -198,6 +199,8 @@ class KIRANode(Node):
         # binary of the last started kirad, which identifies its processes
         self.__kirad_binary: pathlib.Path | None = None
         self.__kellyd_binary: pathlib.Path | None = None
+        # whether kirad routes packets to KeyIPs (key-based routing)
+        self.key_routing = True
         self.__node_id: NodeID | None = None
         self.__path_table_id: int | None = None
 
@@ -257,6 +260,8 @@ class KIRANode(Node):
             env_vars["BENCH_PATH"] = str(stats_path / f"{self:02}.json")
         # an environment variable, which older daemons without control interface ignore
         env_vars["KIRAD_CONTROL_SOCKET"] = str(self.control_socket)
+        # also overrides a variable set for nesttest
+        env_vars[ENV_NO_KEY_ROUTING] = "false" if self.key_routing else "true"
 
         arg: str = " ".join(args)
         self.__kirad_binary = binary.resolve()

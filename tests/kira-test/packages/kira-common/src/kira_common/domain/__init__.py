@@ -17,6 +17,14 @@ DEFAULT_KEY_IP_PREFIX: IPv6Network = IPv6Network("fcbb::/16")
 ENV_NODE_IP_PREFIX: str = "NODE_IP_PREFIX"
 ENV_PATH_IP_PREFIX: str = "PATH_IP_PREFIX"
 ENV_KEY_IP_PREFIX: str = "KEY_IP_PREFIX"
+# kirad without key-based routing, if set to a true value
+ENV_NO_KEY_ROUTING: str = "KIRA_NO_KEY_ROUTING"
+
+
+def env_flag(name: str) -> bool:
+    """Returns if the environment variable is set to a true value, as kirad reads it."""
+    value = os.environ.get(name, "").strip().lower()
+    return value not in ("", "0", "false", "f", "no", "n", "off")
 
 
 def parse_ip_prefix(value: str | IPv6Network) -> IPv6Network:

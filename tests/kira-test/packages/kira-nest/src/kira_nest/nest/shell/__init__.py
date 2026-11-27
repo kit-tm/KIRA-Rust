@@ -72,6 +72,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--no-key-routing",
+        action="store_true",
+        help=(
+            "start kirad without key-based routing (routes to KeyIPs);"
+            " ignored with --kellyd, which needs it on all nodes"
+        ),
+    )
+    parser.add_argument(
         "-l",
         "--log-processing",
         action="store_true",
@@ -239,6 +247,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         start_interval=args.start_interval,
         start_batch=args.start_batch,
         kellyd_binary=args.kellyd,
+        key_routing=not args.no_key_routing,
     )
     shell = DebugShell(
         test, unshared=unshared, post_process_log_files=args.log_processing

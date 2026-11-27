@@ -18,7 +18,9 @@ It runs as a separate process next to `kirad` on every node:
 - **Own messages** (CBOR over UDP, port 19220) are exchanged with the `kellyd`s of other nodes.
   Queries are sent to the *KeyIP* of the queried identifier (`fcbb::/16` + key), so that
   KIRA's key-based routing in the data plane delivers them to the node owning the key.
-  All other messages go to NodeIPs.
+  All other messages go to NodeIPs. Key-based routing therefore has to be enabled on all
+  nodes (the default, i.e., no `kirad --no-key-routing`); kellyd exits if its `kirad` runs
+  without it.
 
 ## How it works
 

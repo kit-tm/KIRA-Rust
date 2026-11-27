@@ -58,6 +58,8 @@ pub struct ControlConfig {
     pub node_ip_prefix: String,
     /// The /16 prefix of KeyIPs.
     pub key_ip_prefix: String,
+    /// Whether the node routes packets to KeyIPs (key-based routing).
+    pub key_routing: bool,
 }
 
 /// Binds the socket of the control interface.
@@ -168,6 +170,7 @@ async fn handle_connection(
                 bucket_size: config.bucket_size,
                 node_ip_prefix: config.node_ip_prefix.clone(),
                 key_ip_prefix: config.key_ip_prefix.clone(),
+                key_routing: config.key_routing,
             }),
             ControlRequest::RoutingTable => ask(sender, ApiEvent::RoutingTableView)
                 .await
