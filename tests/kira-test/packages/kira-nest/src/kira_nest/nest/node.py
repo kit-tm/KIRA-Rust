@@ -46,8 +46,10 @@ from kira_common.domain.forwarding import (
     PathIDSwapEntry,
 )
 from kira_common.node_config import NodeConfig
-from nest.topology import Address, Node
 from networkx import Graph
+
+from kira_nest import netns
+from kira_nest.netns import Namespace
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +186,9 @@ class KIRANodeApi:
         return NodeID.fromhex(res.get("node-id"))
 
 
-class KIRANode(Node):
+class KIRANode(Namespace):
+    """An emulated node: kirad in a network namespace of its own."""
+
     ENV_LOG_PATH = "KIRAD_LOG_PATH"
     # directory for the message statistics of kirad (`<node>.json`, see kira_nest.stats)
     ENV_STATS_DIR = "KIRA_STATS_DIR"
@@ -192,9 +196,11 @@ class KIRANode(Node):
     def __init__(
         self,
         config: NodeConfig,
+        ns_id: str,
     ) -> None:
-        super().__init__(config.name)
+        super().__init__(ns_id)
 
+        self.name = config.name
         self.config: NodeConfig = config
         # binary of the last started kirad, which identifies its processes
         self.__kirad_binary: pathlib.Path | None = None
@@ -208,14 +214,14 @@ class KIRANode(Node):
         self, cmd: str, env_vars: dict | None = None, logfile: Any = None
     ) -> Popen:
         """
-        Execute a command in the node's namespace.
+        Execute a shell command in the node's namespace.
         """
         if env_vars is None:
             env_vars = os.environ.copy()
         if logfile is None:
             logger.debug("No logfile provided, using stdout")
-        return Popen(
-            f"ip netns exec {self.id} {cmd}",
+        return self.popen(
+            cmd,
             shell=True,
             env=env_vars,
             stdout=logfile,
@@ -272,8 +278,9 @@ class KIRANode(Node):
                 f.write(f"\n===== kirad of {self} restarted =====\n\n")
                 f.flush()
             wrapper = f"{wrapper} -- " if wrapper else ""
+            # the shell is replaced by kirad (or the wrapper)
             return self.exec(
-                f"{wrapper}'{binary}' --root-id '{self.config.node_id}' {arg} && exit",
+                f"exec {wrapper}'{binary}' --root-id '{self.config.node_id}' {arg}",
                 logfile=f,
                 env_vars=env_vars,
             )
@@ -309,19 +316,26 @@ class KIRANode(Node):
         These are the processes running the binary kirad was last started from (the
         binary may have any name), otherwise those whose command is `kirad`.
         """
-        return self._pids_of(self.__kirad_binary, "kirad")
+        return self.select_kirad(netns.pids([self])[self.id])
 
     def kellyd_pids(self) -> list[int]:
         """Returns the process ids of kellyd in the node's namespace."""
-        return self._pids_of(self.__kellyd_binary, "kellyd")
+        return self.select_kellyd(netns.pids([self])[self.id])
 
-    def _pids_of(self, binary: pathlib.Path | None, command: str) -> list[int]:
-        p = Popen(["ip", "netns", "pids", self.id], stdout=PIPE)
-        stdout, _ = p.communicate()
-        if p.returncode != 0:
-            return []
-        pids = []
-        for pid in stdout.decode().split():
+    def select_kirad(self, pids: list[int]) -> list[int]:
+        """Returns the processes of kirad among the processes in the namespace."""
+        return self._select(pids, self.__kirad_binary, "kirad")
+
+    def select_kellyd(self, pids: list[int]) -> list[int]:
+        """Returns the processes of kellyd among the processes in the namespace."""
+        return self._select(pids, self.__kellyd_binary, "kellyd")
+
+    @staticmethod
+    def _select(
+        pids: list[int], binary: pathlib.Path | None, command: str
+    ) -> list[int]:
+        selected = []
+        for pid in pids:
             try:
                 if binary is not None:
                     exe = os.readlink(f"/proc/{pid}/exe")
@@ -333,8 +347,8 @@ class KIRANode(Node):
             except OSError:
                 continue  # already terminated
             if matches:
-                pids.append(int(pid))
-        return pids
+                selected.append(pid)
+        return selected
 
     def start_kellyd(self, binary: pathlib.Path, *args: str) -> Popen:
         """Starts kellyd in the node's namespace, connected to the socket of kirad."""
@@ -384,14 +398,14 @@ class KIRANode(Node):
 
     def ping(
         self,
-        destination_address: Address,
+        destination_address: IPv6Address | str,
         preload: int = 1,
         packets: int = 5,
         verbose: int = 2,
         timeout: int = 1,
     ) -> bool:
         # overwrite ping to support timeout
-        dst_addr = destination_address.get_addr(with_subnet=False)
+        dst_addr = str(destination_address)
         if verbose not in [0, 1, 2]:
             raise ValueError(
                 f"Verbose parameter value is {verbose}. It should be 0, 1 or 2."
@@ -399,10 +413,7 @@ class KIRANode(Node):
 
         if verbose == 2:  # noqa: PLR2004
             print()
-            print(
-                f"=== PING from {self.name} to "
-                f"{destination_address.get_addr(with_subnet=False)} ==="
-            )
+            print(f"=== PING from {self.name} to {dst_addr} ===")
             print()
 
         p = self.exec(

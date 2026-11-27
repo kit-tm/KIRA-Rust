@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import os
 import re
+import signal
 import socket
 import sys
 import time
@@ -12,7 +15,6 @@ from collections import Counter
 from collections.abc import Iterable
 from functools import cached_property
 from pathlib import Path
-from subprocess import PIPE, Popen
 from typing import Any
 
 import networkx as nx
@@ -24,10 +26,10 @@ from kira_common.domain.forwarding import (
     PathIDFwdEntry,
     PathIDSwapEntry,
 )
-from nest.topology.address import Address
 from PIL import Image
 from term_image.image import AutoImage
 
+from kira_nest import netns
 from kira_nest.nest.imager import KIRAImager
 from kira_nest.nest.kelly_gui import KellyGuiProxy, component_topology, netns_path
 from kira_nest.nest.link import ForeignLink, KIRALink, VxlanLink
@@ -181,8 +183,7 @@ class DebugShell[T](Cmd):
 
                 if not self.quiet:
                     print(f"Pinging {x:>3} --> {y:>3} ...", end="\r")
-                ip_y = Address(str(y_cfg.ipv6))
-                ping_failed = not x.ping(ip_y, packets=1, verbose=verbose)
+                ping_failed = not x.ping(y_cfg.ipv6, packets=1, verbose=verbose)
 
                 if verbose == 0:
                     if ping_failed:
@@ -1374,17 +1375,11 @@ class DebugShell[T](Cmd):
         # Kill all processes in the network namespaces
         # to make sure everything is cleaned up
 
+        in_netns = netns.pids(self.test.topology.nodes)
         for node in self.test.topology.nodes:
-            netns_name = node.id
-            p = Popen(["ip", "netns", "pids", netns_name], stdout=PIPE)
-            stdout, _ = p.communicate()
-            if p.returncode == 0 and stdout:
-                pids = stdout.decode().strip().split()
-                if pids:
-                    kill_cmd = f"kill {' '.join(pids)}"
-                    _ = Popen(
-                        f"ip netns exec {netns_name} {kill_cmd}", shell=True
-                    ).communicate()
+            for pid in in_netns[node.id]:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGTERM)
 
             if self.post_process_log_files:
                 self.process_log_file(node.logfile)

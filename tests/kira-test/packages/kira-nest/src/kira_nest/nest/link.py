@@ -1,35 +1,26 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from nest import engine
-
 from kira_nest.nest.node import KIRANode
-
-if TYPE_CHECKING:
-    from nest.topology import Interface
+from kira_nest.netns import Veth
 
 
 class KIRALink:
+    """A link between two nodes emulated on this host, as a veth pair."""
+
     _is_up: bool
-    _interface_x: Interface
-    _interface_y: Interface
 
-    def __init__(self, interface_x: Interface, interface_y: Interface) -> None:
-        self._interface_x = interface_x
-        self._interface_y = interface_y
-
-        # just to be sure
-        self.up()
+    def __init__(self, node_x: KIRANode, node_y: KIRANode, veth: Veth) -> None:
+        self._nodes = (node_x, node_y)
+        self._veth = veth
+        # brought up together with all other interfaces of the nodes
+        self._is_up = True
 
     def down(self) -> None:
-        self._interface_x.set_mode("DOWN")
-        self._interface_y.set_mode("DOWN")
+        self._veth.set_up(False)
         self._is_up = False
 
     def up(self) -> None:
-        self._interface_x.set_mode("UP")
-        self._interface_y.set_mode("UP")
+        self._veth.set_up(True)
         self._is_up = True
 
     def is_up(self) -> bool:
@@ -43,13 +34,12 @@ class KIRALink:
         return True
 
     def id(self, of: KIRANode) -> str | None:
-        if self._interface_x in of.interfaces:
-            assert self._interface_y.node_id not in of.interfaces
-            return self._interface_x.id
-        elif self._interface_y.node_id in of.interfaces:
-            return self._interface_y.id
-        else:
-            return None
+        """Name of the link's interface in the node, None if it doesn't end there."""
+        if of == self._nodes[0]:
+            return self._veth.if_x
+        if of == self._nodes[1]:
+            return self._veth.if_y
+        return None
 
 
 class VxlanLink(KIRALink):
@@ -67,11 +57,11 @@ class VxlanLink(KIRALink):
         self._is_up = True
 
     def down(self) -> None:
-        engine.set_interface_mode(self._node.id, self._ifname, "down")
+        self._node.ip("link", "set", "dev", self._ifname, "down")
         self._is_up = False
 
     def up(self) -> None:
-        engine.set_interface_mode(self._node.id, self._ifname, "up")
+        self._node.ip("link", "set", "dev", self._ifname, "up")
         self._is_up = True
 
     def is_local(self) -> bool:

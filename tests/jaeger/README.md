@@ -16,8 +16,8 @@ script in a similar fashion as you'd invoke [`nesttest.py`](../nesttest.py):
 tests/jaeger/jaeger-tracing.sh tests/topos/minimal.gml
 ```
 
-This will build the Docker and [NeST](https://nest.nitk.ac.in/) topologies
-using Docker Compose and NeSt respectively.
+This will build the Docker and network namespace topologies
+using Docker Compose and `kira-test` respectively.
 
 ### Building kirad
 

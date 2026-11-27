@@ -3,7 +3,6 @@ import time
 
 import networkx as nx
 from kira_nest.nest.test import KIRATest
-from nest.topology import Address
 
 CONVERGENCE_GRACE_SECS = 5
 # we retry pings 5 times because dynamic scenario may
@@ -39,7 +38,6 @@ def test_dynamic_isolated_node_failure(
         isolated_tid = test.topology.tid(isolated_node)
         assert isolated_tid is not None
         ip_nip = isolated_node.node_id.to_node_ip()
-        ip_nip = Address(str(ip_nip))
 
         ### Isolate node ###
 

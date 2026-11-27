@@ -10,7 +10,6 @@ import pytest
 from kira_common.paths import REPO_ROOT
 from kira_nest.nest.node import KIRANode
 from kira_nest.nest.test import KIRATest
-from nest.topology import Address
 
 logger = logging.getLogger(__name__)
 
@@ -306,8 +305,7 @@ class ConnectivityHelpers:
     def ping_check(src, dst):
         if src == dst:
             return True
-        ip_dst = Address(str(dst.node_id.to_node_ip()))
-        return src.ping(ip_dst, packets=1, verbose=0, timeout=1)
+        return src.ping(dst.node_id.to_node_ip(), packets=1, verbose=0, timeout=1)
 
     @staticmethod
     def traceroute_check(test, src, dst):

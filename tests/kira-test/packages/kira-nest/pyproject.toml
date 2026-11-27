@@ -1,7 +1,7 @@
 [project]
 name = "kira-nest"
 version = "0.0.1"
-description = "Testing infrastructure of kirad with NeST"
+description = "Testing infrastructure of kirad in emulated topologies of network namespaces"
 readme = "README.md"
 authors = [
   { name = "Julius Rüberg", email = "julius.rueberg@student.kit.edu" },
@@ -10,7 +10,6 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
   "kira-common",
-  "nest @ git+https://gitlab.com/nitk-nest/nest.git", # 005be374, ba9e1890
   "networkx==3.6.1",
   "scipy==1.18.0",
   "term-image==0.7.2",

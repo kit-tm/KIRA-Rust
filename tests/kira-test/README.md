@@ -1,7 +1,8 @@
 # Introduction
 
 This is a Python project managed by [uv] for testing the behavior of the
-`kirad` Rust daemon in emulated topologies using the [NeST] framework.
+`kirad` Rust daemon in emulated topologies: every node is a network [namespace][namespaces]
+running `kirad`, every link a veth pair (see `kira_nest/netns.py`).
 
 # Dependencies
 
@@ -13,8 +14,14 @@ This _only_ includes dependencies not managed by [uv].
 - _Userspace_ utilities of [nftables]: Check the current state of the forwarding tier
 - `bpftool`: Check the current state of the forwarding tier with SRv6 forwarding
 - Linux based operating system with root privileges:
-  [NeST] is utilizing network [namespaces] for emulating the different topology nodes.
+  the emulation uses network [namespaces] for the different topology nodes.
   This is a Linux exclusive feature and requires `CAP_SYS_ADMIN`.
+
+The emulation configures only what `kirad` can't do itself, as on a real host: the
+namespaces, the links (up), and IP forwarding. The interfaces get their IPv6
+link-local addresses from the kernel, `kirad` assigns its NodeIP to them, and
+duplicate address detection (DAD) runs as by default, so addresses are usable about
+a second after a link came up.
 
 # Usage
 
@@ -34,7 +41,7 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/netns.conf
 ```
 
 **Note:** Currently, unshare(2) isolation of nesttest isn't supported if you want to collect OpenTelemetry data
-(`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] as required by [NeST].
+(`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] to create the namespaces.
 
 Instructions on how to use the shell can be acquired by typing `help` inside the shell.
 
@@ -197,7 +204,6 @@ uv --project=./tests/kira-test run nvim .
 [iproute]: https://wiki.linuxfoundation.org/networking/iproute2
 [nftables]: https://wiki.nftables.org/wiki-nftables/index.php/Main_Page#Installing_nftables
 [namespaces]: https://en.wikipedia.org/wiki/Linux_namespaces
-[NeST]: https://nest.nitk.ac.in/docs/master/index.html
 [pytest]: https://docs.pytest.org/en/stable/index.html
 [`./tests/topos`]: ../topos
 [GML format]: https://networkx.org/documentation/stable/reference/readwrite/gml.html

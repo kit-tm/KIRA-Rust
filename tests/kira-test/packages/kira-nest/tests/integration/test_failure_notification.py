@@ -147,6 +147,8 @@ def test_failure_notification(kirad_small_k, kira_topo, conn_helpers, monkeypatc
 
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
     conn_helpers.checkup_timeout(test, timeout=1)
+    # addresses are tentative until DAD finished, like in the other tests
+    conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
 
     chosen = _choose_failure(test)

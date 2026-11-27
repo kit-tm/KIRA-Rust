@@ -26,28 +26,34 @@ from kira_common.domain import (
     get_ip_prefixes,
     set_ip_prefixes,
 )
-from nest import engine
-from nest.topology import Node, Switch, connect
-from nest.topology.id_generator import IdGen
-from nest.topology.interface.interface import create_veth_pair
-from nest.topology_map import TopologyMap
 from networkx import Graph
 
+from kira_nest import netns
 from kira_nest.domain.topology import KIRATopology
 from kira_nest.nest.cluster import Cluster
 from kira_nest.nest.link import ForeignLink, KIRALink, VxlanLink
 from kira_nest.nest.node import KIRANode
+from kira_nest.netns import Namespace, Veth, valid_ifname
 
 logger = logging.getLogger(__name__)
+
+# the nodes forward packets for each other
+FORWARDING_SYSCTLS = {
+    "net.ipv6.conf.all.forwarding": 1,
+    "net.ipv4.ip_forward": 1,
+}
+
+# bridge in the namespace of the OTel switch
+OTEL_BRIDGE = "otelbr"
 
 
 class KIRATest[T]:  # T = topology id type, usually int or str
     """
-    Nest Test
-    ===========
+    KIRA Test
+    =========
 
-    This is a test for the Nest framework.
-    It creates a topology and runs a connectivity test between nodes.
+    Emulates a topology with a network namespace per node and veth pairs as links,
+    and runs kirad in every node.
 
     The KIRATest has access to the theoretical topology and therefore
     can test the theoretical view with the one experienced by a KIRANode.
@@ -121,33 +127,60 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         next(self._otel_ips)  # skip IP for host
 
         logger.info("Setting up the topology ...")
-        _restart_nest_ids()
-
-        # Create the Nest topology according to the configuration
+        # namespaces of concurrent tests and of aborted runs must not collide
+        self._ns_prefix = f"kira-{uuid.uuid4().hex[:8]}"
+        local_tids = [
+            tid
+            for tid, _ in self.topology.configs()
+            if cluster is None or cluster.is_local(tid)
+        ]
+        # numbers of the nodes, for interface names when the tids don't fit
+        index = {tid: i for i, tid in enumerate(local_tids)}
+        nodes = []
         for tid, cfg in self.topology.configs():
-            if cluster is not None and not cluster.is_local(tid):
+            if tid not in index:
                 continue
-            node = KIRANode(cfg)
-            node.enable_ip_forwarding(True, True)
+            node = KIRANode(cfg, f"{self._ns_prefix}-{index[tid]}")
             self.topology.nodes[tid] = node
+            nodes.append(node)
+        # deleted on close() from here on, also if the setup fails
+        self._namespaces: list[Namespace] = list(nodes)
+        netns.create(nodes)
+        for node in nodes:
+            node.set_sysctls(FORWARDING_SYSCTLS)
 
         logger.info("Setting up interfaces ...")
+        interfaces: dict[Namespace, list[str]] = {node: [] for node in nodes}
+        veths = []
         for x, y in self.topology.edges():
-            if cluster is not None and not (
-                cluster.is_local(x) and cluster.is_local(y)
-            ):
+            if x not in index or y not in index:
                 continue  # see _setup_cluster_links
             nx = self.topology.nodes[x]
             ny = self.topology.nodes[y]
+            if_x, if_y = f"n{x}n{y}", f"n{y}n{x}"
+            if not (valid_ifname(if_x) and valid_ifname(if_y)):
+                # unique in the node: one link to each neighbor
+                if_x, if_y = f"i{index[y]}", f"i{index[x]}"
+            veth = Veth(nx, if_x, ny, if_y)
+            veths.append(veth)
+            interfaces[nx].append(if_x)
+            interfaces[ny].append(if_y)
+            self.topology.links[x, y] = KIRALink(nx, ny, veth)
+        netns.connect(veths)
 
-            if_x, if_y = connect(nx, ny, f"n{x}n{y}", f"n{y}n{x}")
-            if_x.set_address(nx.config.ipv6.compressed)
-            if_y.set_address(ny.config.ipv6.compressed)
-
-            # safe interfaces for later
-            self.topology.links[x, y] = KIRALink(if_x, if_y)
+        # kirad gets its link-local addresses with the links and assigns its NodeIP
+        # itself; DAD is left at the kernel default
+        netns.bring_up(interfaces)
         if cluster is not None:
             self._setup_cluster_links(cluster)
+        # all links ready as on a booted host; kirad before 2026-11-27 panicked when
+        # it started before IPv6 was configured on any link (multicast join)
+        not_ready = netns.wait_ipv6_ready(interfaces)
+        if not_ready:
+            logger.warning(
+                f"IPv6 not configured on {len(not_ready)} interfaces:"
+                f" {', '.join(not_ready[:10])}"
+            )
 
         # key-based routing: as in the environment of kirad (KIRA_NO_KEY_ROUTING) unless
         # given, always with kellyd, whose queries to KeyIPs pass all nodes
@@ -208,7 +241,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         logger.info(f"Setting up {len(cross_links)} VXLAN links to other hosts ...")
         for link in cross_links:
             node = self.topology.nodes[link.local_tid]
-            ifname = cluster.create_vxlan(link, node.id, node.config.ipv6.compressed)
+            ifname = cluster.create_vxlan(link, node)
             self.topology.links[link.local_tid, link.remote_tid] = VxlanLink(
                 node, ifname, link.remote_host.name
             )
@@ -230,10 +263,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """Stops the daemons of all nodes (see `stop_all_daemons`) and deletes the
         namespaces of the test.
 
-        Nest deletes namespaces only at interpreter exit. Namespaces of finished tests
-        would pile up during a test session, together with their interfaces, routes
-        and eBPF programs, and slow down the host until nodes don't come up in time.
-        Can be called more than once.
+        Namespaces of finished tests would pile up during a test session, together
+        with their interfaces, routes and eBPF programs, and slow down the host until
+        nodes don't come up in time. Can be called more than once.
         """
         stopped = self.stop_all_daemons(timeout)
         self._delete_namespaces()
@@ -243,16 +275,13 @@ class KIRATest[T]:  # T = topology id type, usually int or str
 
     def _delete_namespaces(self) -> None:
         """Deletes the namespaces of the nodes and of the OTel switch, if created."""
-        namespaces = [node.id for node in self.topology.nodes]
+        namespaces = list(getattr(self, "_namespaces", []))
         if "_otel_node" in self.__dict__:
-            namespaces.append(self._otel_node.id)
-        with TopologyMap.lock:
-            nodes = TopologyMap.get_nodes()
-            for ns_id in namespaces:
-                if nodes.pop(ns_id, None) is None:
-                    continue  # already deleted
-                TopologyMap.devices.pop(ns_id, None)
-                engine.delete_ns(ns_id)
+            namespaces.append(self._otel_node)
+        netns.delete(namespaces)
+        if "_otel_node" in self.__dict__:
+            # the host end of the OTel veth went with its peer in the switch
+            del self.__dict__["_otel_node"]
 
     def stop_all_daemons(self, timeout: float = 10.0) -> bool:
         """Stops kirad and kellyd of all nodes, killing those still running then.
@@ -260,10 +289,15 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         All daemons are signalled at once, so the time doesn't grow with the network.
         Returns if no kirad is running anymore.
         """
+        # one scan of the processes for all nodes
+        in_netns = netns.pids(self.topology.nodes)
         pids = [
             pid
             for node in self.topology.nodes
-            for pid in (*node.kellyd_pids(), *node.kirad_pids())
+            for pid in (
+                *node.select_kellyd(in_netns[node.id]),
+                *node.select_kirad(in_netns[node.id]),
+            )
         ]
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid in pids:
@@ -322,51 +356,33 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 "OpenTelemetry must be enabled before kirad is started"
             )
 
-        otel_ip = next(self._otel_ips)
+        otel_ip = next(self._otel_ips, None)
         assert otel_ip is not None, (
             f"Run out of IPs in {self._otel_ip} to assign to OTel interfaces"
         )
 
-        if_otel, _ = connect(node, self._otel_node, f"{node}notel", f"oteln{node}")
+        # name in the node and in the switch, unique in both
+        idx = self._namespaces.index(node)
+        if_node, if_switch = f"otel{idx}", f"oteln{idx}"
+        netns.connect([Veth(node, if_node, self._otel_node, if_switch)])
+        self._otel_node.ip("link", "set", "dev", if_switch, "master", OTEL_BRIDGE)
+        self._otel_node.ip("link", "set", "dev", if_switch, "up")
 
-        # disable automatic IPv6 address
-        # don't gain KIRA connectivity via switch
-        Popen(
-            [
-                "ip",
-                "netns",
-                "exec",
-                if_otel.node_id,
-                "ip",
-                "link",
-                "set",
-                "dev",
-                if_otel.id,
-                "addrgenmode",
-                "none",
-            ]
+        # no automatic IPv6 address: don't gain KIRA connectivity via the switch
+        node.ip("link", "set", "dev", if_node, "addrgenmode", "none")
+        node.ip("link", "set", "dev", if_node, "up")
+        node.ip(
+            "address",
+            "add",
+            f"{otel_ip.exploded}/{self._otel_ip.prefixlen}",
+            "dev",
+            if_node,
         )
-        if_otel.set_mode("DOWN")
-        if_otel.set_mode("UP")
-
-        if_otel.set_address(f"{otel_ip.exploded}/{self._otel_ip.prefixlen}")
-        Popen(
-            [
-                "ip",
-                "netns",
-                "exec",
-                if_otel.node_id,
-                "ip",
-                "route",
-                "add",
-                "default",
-                "dev",
-                if_otel.id,
-            ]
-        )
+        node.ip("route", "add", "default", "dev", if_node)
 
     @cached_property
-    def _otel_node(self) -> Node:
+    def _otel_node(self) -> Namespace:
+        """Namespace with a bridge connecting the nodes to the host's OTel collector."""
         logger.info("Initializing Otel Node ...")
 
         if all(
@@ -381,25 +397,27 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 " OpenTelemetry probably won't work."
             )
 
-        otel_node = Switch("OpenTelemetry Collector")
-        assert otel_node is not None
-        host, otel = create_veth_pair("otel", "otels")
+        switch = Namespace(f"{self._ns_prefix}-otel")
+        netns.create([switch])
+        switch.ip("link", "add", OTEL_BRIDGE, "type", "bridge")
+        switch.ip("link", "set", "dev", OTEL_BRIDGE, "up")
+        switch.ip("link", "set", "dev", "lo", "up")
 
-        # move otel interface to otel_node
-        otel_node._add_interface(otel)
-        otel.set_mode("UP")
-
-        # but leave host interface in default ns for connection
-        # since it's not connected to a node we need to invoke `ip` ourselves
-        host_ip = (
-            f"{next(iter(self._otel_ip.hosts())).exploded}/{self._otel_ip.prefixlen}"
+        # the host end stays in the namespace of this process for the connection
+        host_if = f"otel-{self._ns_prefix.removeprefix('kira-')}"[
+            : netns.MAX_IFNAME_LEN
+        ]
+        netns.ip_batch(
+            [
+                f"link add {host_if} type veth peer name otels netns {switch.id}",
+                f"address add {next(iter(self._otel_ip.hosts())).exploded}"
+                f"/{self._otel_ip.prefixlen} dev {host_if}",
+                f"link set dev {host_if} up",
+            ]
         )
-        host = host.id
-
-        Popen(["ip", "address", "add", "dev", host, host_ip])
-        Popen(["ip", "link", "set", "dev", host, "up"])
-
-        return otel_node
+        switch.ip("link", "set", "dev", "otels", "master", OTEL_BRIDGE)
+        switch.ip("link", "set", "dev", "otels", "up")
+        return switch
 
     def _display_node(self, node: KIRANode | T | None) -> str:
         match node:
@@ -536,20 +554,6 @@ def _is_running(pid: int) -> bool:
     return stat.rpartition(")")[2].split()[0] != "Z"
 
 
-def _restart_nest_ids() -> None:
-    """Lets Nest number the namespaces and interfaces of a new test from the start.
-
-    Nest names them `<10 hex digits>-<counter>` with one counter for the whole process.
-    From counter 10000 on, the names exceed the 15 characters Linux allows for
-    interface names, and Nest fails silently to create the interfaces. A fresh prefix
-    keeps the names unique, also next to the namespaces of tests still running.
-    """
-    with IdGen.lock:
-        IdGen.topology_id = uuid.uuid4().hex[:10]
-        IdGen.counter = 0
-
-
-# Nest registered the deletion of the namespaces when it was imported (above). Exit
-# handlers run in reverse order, so this one runs first, while `ip netns pids` still
-# finds the daemons.
+# exit handlers run in reverse order, so this one runs early, while the daemons can
+# still be found in the namespaces
 atexit.register(KIRATest.close_all)

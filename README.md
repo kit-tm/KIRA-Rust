@@ -208,7 +208,7 @@ kirad --benchmark-path stats.json --stats-interval 10   # or BENCH_PATH=… STAT
   counters every N seconds, one JSON object per line, for rates over time. It survives a SIGKILL,
   which prevents writing `stats.json`.
 
-In the NeST emulation, set `KIRA_STATS_DIR` to get a file per node and sum them up afterwards:
+In the emulation of [`kira-test`](tests/kira-test), set `KIRA_STATS_DIR` to get a file per node and sum them up afterwards:
 ```sh
 KIRA_STATS_DIR=stats STATS_INTERVAL=5 KIRA_TOPOS="tests/topos/minimal.gml" uv --project=tests/kira-test run pytest
 uv --project=tests/kira-test run python -m kira_nest.stats stats [--json]
@@ -232,7 +232,7 @@ You should install the following additional dependencies for development:
 - [`bpftool`](https://github.com/libbpf/bpftool): the counterpart for the SRv6 forwarding,
   used by [`kira-test`] if `KIRA_FORWARDING=srv6` is set.
 
-If you want to contribute to the Python-based emulation powered by [NeST]
+If you want to contribute to the Python-based emulation with network namespaces
 at [`kira-test`](tests/kira-test), you should additionally install the used
 project manager [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
@@ -271,7 +271,6 @@ More information on the Python-based emulation can be found at [`kira-test`](tes
 [cargo-cross]: https://github.com/cross-rs/cross
 [Docker]: https://www.docker.com/
 [Podman]: https://podman.io/
-[NeST]: https://gitlab.com/nitk-nest/nest
 [REPL]: https://en.wikipedia.org/wiki/Read%E2%80%93eval%E2%80%93print_loop
 
 [^prod_executable_path]: The executable can be found at `target/release/kirad`

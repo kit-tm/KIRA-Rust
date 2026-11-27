@@ -65,7 +65,7 @@ class KIRANodeView[T: str | int]:
 
     def __setitem__(self, key: T, value: KIRANode) -> None:
         self._inner.topology.nodes[key][self._NODE_ID] = value
-        self._inner._name_tid_mapping[value._name] = key
+        self._inner._name_tid_mapping[value.name] = key
 
     def __delitem__(self, key: T) -> None:
         name = self[T].name

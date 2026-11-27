@@ -45,9 +45,12 @@ from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import networkx as nx
+
+if TYPE_CHECKING:
+    from kira_nest.netns import Namespace
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +169,8 @@ class Cluster:
             links.append(CrossLink(local_tid, remote_tid, remote_host, vni))
         return links
 
-    def create_vxlan(self, link: CrossLink, netns: str, address: str) -> str:
-        """Creates the VXLAN interface of the link in the namespace `netns`.
+    def create_vxlan(self, link: CrossLink, netns: Namespace) -> str:
+        """Creates the VXLAN interface of the link in the namespace `netns`, up.
 
         The interface is created in the namespace of this process, so its UDP socket
         stays there and reaches the other host over the underlay, and then moved into
@@ -191,11 +194,11 @@ class Cluster:
         if self.device:
             cmd += ["dev", self.device]
         _run(cmd)
-        _run(["ip", "link", "set", ifname, "netns", netns])
+        _run(["ip", "link", "set", ifname, "netns", netns.id])
+        # kirad assigns its NodeIP itself when the interface comes up
         if self.mtu is not None:
-            _run(["ip", "-n", netns, "link", "set", ifname, "mtu", str(self.mtu)])
-        _run(["ip", "-n", netns, "address", "add", address, "dev", ifname])
-        _run(["ip", "-n", netns, "link", "set", ifname, "up"])
+            netns.ip("link", "set", ifname, "mtu", str(self.mtu))
+        netns.ip("link", "set", ifname, "up")
         return ifname
 
     def describe(self) -> str:
