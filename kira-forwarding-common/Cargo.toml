@@ -1,6 +1,6 @@
 [package]
 name = "kira-forwarding-common"
-version = "0.1.0"
+version.workspace = true
 description = "Types shared by the KIRA eBPF forwarding program and its user space"
 license.workspace = true
 authors.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "kirad"
-version = "0.1.0"
+version.workspace = true
 description = "A KIRA routing daemon"
 license.workspace = true
 authors.workspace = true
