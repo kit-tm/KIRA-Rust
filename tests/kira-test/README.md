@@ -25,7 +25,7 @@ a second after a link came up.
 
 # Usage
 
-You can test topologies interactively using a shell called _kiratest_.
+You can test topologies interactively using a shell called _kiratest_ (formerly _nesttest_, when it was built on NeST).
 To start the shell run the following command
 ```sh
 uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
@@ -33,14 +33,14 @@ uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 
 It is recommended to automatically create the directory `/var/run/netns` on boot.
 Otherwise, you have to manually create the directory once before running
-the kiratest in unshare(2) isolation.
+_kiratest_ in unshare(2) isolation.
 This can be achieved using tmpfiles.d(5):
 ```sh
 printf "d /run/netns 0755 root root -\n" | sudo install -m 0644 /dev/stdin /etc/tmpfiles.d/netns.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/netns.conf
 ```
 
-**Note:** Currently, unshare(2) isolation of kiratest isn't supported if you want to collect OpenTelemetry data
+**Note:** Currently, unshare(2) isolation of _kiratest_ isn't supported if you want to collect OpenTelemetry data
 (`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] to create the namespaces.
 
 Instructions on how to use the shell can be acquired by typing `help` inside the shell.
