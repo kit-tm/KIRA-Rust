@@ -99,7 +99,9 @@ use netlink_packet_route::{
         RouteLwTunnelEncap,
         RouteMessage,
         RouteProtocol,
+        RouteScope,
         RouteSeg6IpTunnel,
+        RouteType,
         Seg6Header,
         Seg6Mode,
     },
@@ -121,6 +123,7 @@ use crate::{
     domain::{
         InterfaceId,
         IpPrefixes,
+        KeySubnet,
         NodeId,
         NodeIdSubnet,
         PathId,
@@ -438,6 +441,178 @@ impl RouteNetlink {
         Ok(())
     }
 
+    /// Sends the route request and returns the first error in the responses.
+    async fn request_route(&self, msg: NetlinkMessage<RouteNetlinkMessage>) -> Result<()> {
+        let mut response = self.handle_rtnetlink.request(msg, SocketAddr::new(0, 0))?;
+        while let Some(response) = response.next().await {
+            if let NetlinkPayload::Error(err) = response.payload {
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a route message for the KeyIPs of the `subnet` in the main routing table.
+    fn key_route_message(&self, subnet: &KeySubnet, kind: RouteType) -> RouteMessage {
+        let (key_ip, prefix_length) = self.ip_prefixes.key_ip_subnet(subnet);
+        let mut rt_msg = RouteMessage::default();
+        rt_msg.header = RouteHeader {
+            address_family: AddressFamily::Inet6,
+            destination_prefix_length: prefix_length,
+            protocol: RouteProtocol::Static,
+            table: RouteHeader::RT_TABLE_MAIN,
+            kind,
+            scope: if kind == RouteType::Local {
+                RouteScope::Host
+            } else {
+                RouteScope::Universe
+            },
+            ..rt_msg.header
+        };
+        rt_msg
+            .attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet6(key_ip)));
+        rt_msg
+    }
+
+    /// Delivers packets to the KeyIPs of the `subnet` locally.
+    ///
+    /// This is used to realize a [KeyEntry] with [KeyAction::Local]: a `local` route in the
+    /// main routing table makes the kernel accept the packets for sockets bound to the
+    /// unspecified address, although the addresses are not assigned to an interface.
+    /// An existing route of the subnet is replaced.
+    ///
+    /// [KeyEntry]: crate::domain::KeyEntry
+    /// [KeyAction::Local]: crate::domain::KeyAction::Local
+    #[tracing::instrument(
+        level = "trace",
+        target = "native_fwd_table::netlink",
+        skip_all,
+        fields(%subnet)
+    )]
+    pub async fn replace_key_local_route(&self, subnet: &KeySubnet) -> Result<()> {
+        let mut nl_hdr = NetlinkHeader::default();
+        nl_hdr.flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+
+        let mut rt_msg = self.key_route_message(subnet, RouteType::Local);
+        rt_msg
+            .attributes
+            .push(RouteAttribute::Oif(LOOPBACK_INTERFACE_INDEX));
+
+        let msg = NetlinkMessage::new(nl_hdr, RouteNetlinkMessage::NewRoute(rt_msg).into());
+        self.request_route(msg).await?;
+
+        log::debug!(target: "native_fwd_table::netlink", "key route replaced: local {subnet}");
+        Ok(())
+    }
+
+    /// Forwards packets to the KeyIPs of the `subnet` to the underlay neighbor unchanged.
+    ///
+    /// This is used to realize a [KeyEntry] with [KeyAction::Forward].
+    /// An existing route of the subnet is replaced.
+    ///
+    /// In contrast to a [neighbor route](Self::replace_neighbor_route), the link-local address
+    /// of the neighbor is used as gateway: a KeyIP isn't assigned to any interface, so the
+    /// neighbor wouldn't answer the neighbor solicitation for it.
+    ///
+    /// [KeyEntry]: crate::domain::KeyEntry
+    /// [KeyAction::Forward]: crate::domain::KeyAction::Forward
+    #[tracing::instrument(
+        level = "trace",
+        target = "native_fwd_table::netlink",
+        skip_all,
+        fields(%subnet, ?next_hop)
+    )]
+    pub async fn replace_key_neighbor_route(
+        &self,
+        subnet: &KeySubnet,
+        next_hop: &UnderlayNeighborInformation,
+    ) -> Result<()> {
+        let mut nl_hdr = NetlinkHeader::default();
+        nl_hdr.flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+
+        let mut rt_msg = self.key_route_message(subnet, RouteType::Unicast);
+        rt_msg.attributes.extend([
+            RouteAttribute::Gateway(RouteAddress::Inet6(next_hop.ll_ipv6)),
+            RouteAttribute::Oif(next_hop.interface_id.into()),
+        ]);
+
+        let msg = NetlinkMessage::new(nl_hdr, RouteNetlinkMessage::NewRoute(rt_msg).into());
+        self.request_route(msg).await?;
+
+        log::debug!(target: "native_fwd_table::netlink", "key route replaced: {subnet} via {}%{}", next_hop.ll_ipv6, next_hop.interface_id);
+        Ok(())
+    }
+
+    /// Encapsulates packets to the KeyIPs of the `subnet` with SRv6,
+    /// see [replace_seg6_route](Self::replace_seg6_route).
+    ///
+    /// This is used to realize a [KeyEntry] with [KeyAction::Encapsulate] with SRv6.
+    /// An existing route of the subnet is replaced.
+    ///
+    /// [KeyEntry]: crate::domain::KeyEntry
+    /// [KeyAction::Encapsulate]: crate::domain::KeyAction::Encapsulate
+    #[tracing::instrument(
+        level = "trace",
+        target = "native_fwd_table::netlink",
+        skip_all,
+        fields(%subnet, ?segments, interface=%interface_id)
+    )]
+    pub async fn replace_key_seg6_route(
+        &self,
+        subnet: &KeySubnet,
+        segments: &[&PathId],
+        interface_id: InterfaceId,
+    ) -> Result<()> {
+        let mut nl_hdr = NetlinkHeader::default();
+        nl_hdr.flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+
+        let mut seg6 = Seg6Header::default();
+        seg6.mode = Seg6Mode::Other(SEG6_IPTUN_MODE_ENCAP_RED);
+        seg6.segments = segments
+            .iter()
+            .map(|path_id| self.ip_prefixes.path_ip(path_id))
+            .collect();
+
+        let mut rt_msg = self.key_route_message(subnet, RouteType::Unicast);
+        rt_msg.attributes.extend([
+            RouteAttribute::Oif(interface_id.into()),
+            RouteAttribute::EncapType(RouteLwEnCapType::Seg6),
+            RouteAttribute::Encap(vec![RouteLwTunnelEncap::Seg6(RouteSeg6IpTunnel::Seg6(
+                seg6,
+            ))]),
+        ]);
+
+        let msg = NetlinkMessage::new(nl_hdr, RouteNetlinkMessage::NewRoute(rt_msg).into());
+        self.request_route(msg).await?;
+
+        log::debug!(target: "native_fwd_table::netlink", "key seg6 route replaced: {subnet} segs {segments:?}");
+        Ok(())
+    }
+
+    /// Deletes the route of the KeyIPs of the `subnet`, whatever kind of route it is.
+    ///
+    /// A missing route is ignored.
+    #[tracing::instrument(
+        level = "trace",
+        target = "native_fwd_table::netlink",
+        skip_all,
+        fields(%subnet)
+    )]
+    pub async fn delete_key_route(&self, subnet: &KeySubnet) -> Result<()> {
+        let mut nl_hdr = NetlinkHeader::default();
+        nl_hdr.flags = NLM_F_REQUEST | NLM_F_ACK;
+
+        // the type is left unspecified to match routes of any type
+        let rt_msg = self.key_route_message(subnet, RouteType::Unspec);
+
+        let msg = NetlinkMessage::new(nl_hdr, RouteNetlinkMessage::DelRoute(rt_msg).into());
+        request_ignoring(&self.handle_rtnetlink, msg, &[ESRCH]).await?;
+
+        log::debug!(target: "native_fwd_table::netlink", "key route deleted: {subnet}");
+        Ok(())
+    }
+
     /// Attaches the corresponding IPv6 address of `node_id` to the interface with name `interface`.
     ///
     /// The `node_id` usually is the root-id of KIRA instance running on the node.
@@ -489,6 +664,9 @@ pub const KIRA_INTERFACE_NAME: &str = "kira";
 
 const KIRA_TABLE: &str = "kira";
 const KIRA_FORWARDMAP: &str = "forwardmap";
+
+/// Interface index of the loopback interface, which is the same in every network namespace.
+const LOOPBACK_INTERFACE_INDEX: u32 = 1;
 
 /// Reduced SRv6 encapsulation mode (`SEG6_IPTUN_MODE_ENCAP_RED`, Linux >= 6.0).
 const SEG6_IPTUN_MODE_ENCAP_RED: u32 = 3;
@@ -613,6 +791,33 @@ impl ForwardingNetlink {
 
         log::debug!(target: "native_fwd_table::netlink", "encap route replaced: {:?} encap {:?} ", node_id, path_id);
 
+        Ok(())
+    }
+
+    /// Encapsulates packets to the KeyIPs of the `subnet` using the encapsulation device `kira`
+    /// with the PathIP of `path_id` as outer destination.
+    ///
+    /// This is used to realize a [KeyEntry] with [KeyAction::Encapsulate] with GRE.
+    /// An existing route of the subnet is replaced.
+    ///
+    /// [KeyEntry]: crate::domain::KeyEntry
+    /// [KeyAction::Encapsulate]: crate::domain::KeyAction::Encapsulate
+    #[tracing::instrument(
+        level = "trace",
+        target = "native_fwd_table::netlink",
+        skip_all,
+        fields(%subnet, out_path_id=%path_id)
+    )]
+    pub async fn replace_key_encap_route(
+        &self,
+        subnet: &KeySubnet,
+        path_id: &PathId,
+    ) -> Result<()> {
+        let (key_ip, prefix_length) = self.ip_prefixes.key_ip_subnet(subnet);
+        self.change_encap_route(key_ip, prefix_length, path_id, true)
+            .await?;
+
+        log::debug!(target: "native_fwd_table::netlink", "key encap route replaced: {subnet} encap {path_id:?}");
         Ok(())
     }
 
@@ -971,7 +1176,7 @@ where
 }
 
 /// Removes the forwarding state of KIRA: the encapsulation interface (and the routes via it),
-/// the nftables table and the routes kirad added into the NodeIP and PathIP prefixes.
+/// the nftables table and the routes kirad added into the NodeIP, PathIP and KeyIP prefixes.
 ///
 /// It is used on shutdown and on startup, in case a previous instance (e.g., after a crash)
 /// left its state behind. Missing parts are ignored.
@@ -1037,7 +1242,7 @@ pub async fn remove_forwarding_state(
     Ok(())
 }
 
-/// Removes the routes kirad added into the NodeIP and PathIP prefixes.
+/// Removes the routes kirad added into the NodeIP, PathIP and KeyIP prefixes.
 ///
 /// These are all static routes of the main routing table into these prefixes, no matter
 /// which kind of encapsulation they use.
@@ -1056,6 +1261,7 @@ pub async fn remove_routes(
         let prefixes = [
             ip_prefixes.node_ip_prefix().bits(),
             ip_prefixes.path_ip_prefix().bits(),
+            ip_prefixes.key_ip_prefix().bits(),
         ];
         let mut routes = Vec::new();
         while let Some(response) = response.next().await {

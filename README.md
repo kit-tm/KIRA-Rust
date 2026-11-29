@@ -26,6 +26,8 @@ For a working example see [DNS-DHT-Example](./examples/dns-4in6-tunnel-example/)
   routing daemon. Crucially this provides the i/o implementation of R²/KAD.
 - [KIRA Forwarding](kira-forwarding):
   Contains the traits and implementations of the fast forwarding layer of KIRA.
+- [KeLLy](kira-kelly):
+  Contains `kellyd`, the KeLLy link-layer topology discovery running next to `kirad`.
 - [Examples](examples):
   Contains minimal examples of running KIRA in an emulated network using [Containernet].
 
@@ -85,6 +87,48 @@ Running it requires:
 - interfaces with Ethernet framing
 
 The state of the eBPF program can be inspected with `bpftool net show` and `bpftool map dump name PATH_TABLE`.
+
+## Key-Based Routing
+
+Besides NodeIPs (`--node-ip-prefix`, default `fc00::/16`), which are routed *exactly* to the
+node with the NodeId, `kirad` routes *KeyIPs* (`--key-ip-prefix`, default `fcbb::/16`):
+a packet to `fcbb::/16` + a 112-bit key is delivered to the node *owning* the key, i.e., the
+node whose NodeId is closest to the key by the XOR metric, as in KIRA's overlay routing and DHT.
+A packet to the NodeIP of a non-existing node is dropped instead.
+
+Each node derives prefix routes for the KeyIPs from its routing table: for each depth `d`,
+the NodeIds sharing exactly the first `d` bits with the node form a *branch* (the bucket `d`,
+or a subtree of the last bucket's range). Each non-empty branch is routed to one contact in
+it, which is closer to all keys of the branch, and the keys left after the deepest non-empty
+branch get `local` routes, so that sockets bound to `::` receive them. Compared to routes to
+the owners of the keys, packets take about one more overlay hop on average, but the number of
+routes doesn't depend on the bucket size. Keys of empty branches are
+routed like the keys of the other half (the routes are mirrored). Nodes need about 20–30
+routes on average and up to about 150 for 99 % of the nodes; only nodes whose NodeIds share
+unusually long prefixes would need more than 4096 mirrored routes and drop some keys instead
+(see the documentation of
+`kira_r2kad::domain::key_routing`). The routes use the same encapsulation as the routes to
+the contacts.
+
+Key-based routing is enabled by default. `--no-key-routing` (`KIRA_NO_KEY_ROUTING=true`)
+installs no key routes: the node then drops packets to KeyIPs, also those passing through,
+so it has to be set on all nodes or none. KeLLy (`kellyd`) needs it on all nodes and exits on
+a node without it; nesttest ignores `--no-key-routing` together with `--kellyd`.
+
+## Control Interface
+
+`kirad` serves a local control interface on a Unix domain socket (`--control-socket`,
+default `/run/kirad/kirad.sock`; `--no-control-socket` to disable it). It uses one JSON
+object per line, e.g.:
+
+```sh
+echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
+```
+
+Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
+paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
+notifications about changed contacts and underlay neighbors.
+See `kira_r2kad::domain::control` for the message definitions.
 
 ## Cloning the repository
 

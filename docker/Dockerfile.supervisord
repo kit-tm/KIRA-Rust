@@ -4,7 +4,8 @@ FROM rust:latest AS chef
 RUN cargo install cargo-chef
 WORKDIR /kirad
 
-ARG FEATURES="api"
+# features of kirad: a serialization format is required, the control socket serves kellyd
+ARG FEATURES="api,format-binrw,control-socket"
 
 ENV WORKDIR=kirad
 
@@ -24,7 +25,8 @@ RUN cargo chef cook --release --target x86_64-unknown-linux-musl --recipe-path r
 COPY ./ .
 
 RUN cargo build --target x86_64-unknown-linux-musl --release --no-default-features --features="$FEATURES"
-RUN strip -s /kirad/target/x86_64-unknown-linux-musl/release/kirad
+RUN strip -s /kirad/target/x86_64-unknown-linux-musl/release/kirad \
+    /kirad/target/x86_64-unknown-linux-musl/release/kellyd
 
 FROM $BASE_IMAGE
 
@@ -47,16 +49,20 @@ RUN apt update && \
 # Setup supervisord (https://docs.docker.com/engine/containers/multi-service_container/#use-a-process-manager)
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY docker/kirad.conf /etc/supervisor/conf.d
+COPY docker/kellyd.conf /etc/supervisor/conf.d
 
 WORKDIR /kirad
 
 # Copy our build
 COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kirad ./
+COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kellyd ./
 
 WORKDIR /
 
 # kirad api
 EXPOSE 8080/tcp
+# kellyd: GUI and REST API (its messages use KIRA's addresses, UDP port 19220)
+EXPOSE 8081/tcp
 
 
 # start supervisord

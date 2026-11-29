@@ -49,6 +49,15 @@ pub use protocol_message::{
 mod ip_prefixes;
 pub use ip_prefixes::*;
 
+pub mod control;
+pub mod key_routing;
+#[doc(inline)]
+pub use key_routing::{
+    KeySubnet,
+    KeyTarget,
+    key_owner,
+};
+
 mod node_id;
 pub use node_id::*;
 

@@ -17,6 +17,7 @@ use crate::use_cases::{
     EventHandler,
     UseCase,
     UseCaseEvent,
+    control_interface::ControlInterface,
     derive_fwd_table_entries::{
         DeriveFwdTableEntries,
         DeriveFwdTableEntriesConfig,
@@ -62,7 +63,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct R2KadPipelineConfig {
     //pub benchmark_path: Option<BufWriter<File>>,
     /// How paths to contacts are split into path segments by the forwarding tier.
@@ -70,6 +71,17 @@ pub struct R2KadPipelineConfig {
     /// Has to match the capabilities of the forwarding tables in use
     /// and has to be the same on all nodes of the network.
     pub path_segmentation: PathSegmentation,
+    /// Whether key-based routing is installed in the forwarding tier (default).
+    pub key_routing: bool,
+}
+
+impl Default for R2KadPipelineConfig {
+    fn default() -> Self {
+        Self {
+            path_segmentation: PathSegmentation::default(),
+            key_routing: true,
+        }
+    }
 }
 
 // NOTE: in the future this can be refactored into a trait
@@ -77,6 +89,7 @@ pub struct R2KadPipelineConfig {
 #[derive(Debug)]
 pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
     derive_forwarding_tables: DeriveFwdTableEntries<C, BUCKET_SIZE>,
+    control_interface: ControlInterface<C, BUCKET_SIZE>,
     distributed_hash_table: DistributedHashTable<C, ComplexHashTable, BUCKET_SIZE>,
     distributed_hash_table_injector: DistributedHashTableInjector<C, BUCKET_SIZE>,
     explicit_path_management: ExplicitPathManagement<C, BUCKET_SIZE>,
@@ -97,6 +110,7 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
         let segmentation = config.path_segmentation;
         let derive_forwarding_tables = DeriveFwdTableEntries::new(DeriveFwdTableEntriesConfig {
             segmentation,
+            key_routing: config.key_routing,
             ..Default::default()
         });
         let distributed_hash_table: DistributedHashTable<_, ComplexHashTable, BUCKET_SIZE> =
@@ -134,6 +148,7 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
 
         Self {
             derive_forwarding_tables,
+            control_interface: ControlInterface::default(),
             distributed_hash_table,
             distributed_hash_table_injector,
             explicit_path_management,
@@ -352,6 +367,10 @@ where
             .handle_event(context, event.clone())
         {
             log::error!("Injecting DHT Messages returned error handling message: {e}");
+        }
+
+        if let Err(e) = self.control_interface.handle_event(context, event.clone()) {
+            log::error!("Control interface returned error handling message: {e}");
         }
 
         if let Err(e) = self.handle_api.handle_event(context, event.clone()) {

@@ -4,12 +4,14 @@ import pytest
 from kira_common import domain
 from kira_common.domain import (
     IPPrefixes,
+    KeyIP,
     NodeID,
     NodeIP,
     Path,
     PathID,
     PathIP,
     get_ip_prefixes,
+    key_owner,
     parse_ip_prefix,
     set_ip_prefixes,
 )
@@ -39,6 +41,41 @@ def test_parse_ip_prefix():
 def test_prefixes_must_differ():
     with pytest.raises(ValueError):
         IPPrefixes("fd00::/16", "fd00::/16")
+
+
+def test_key_prefix_must_differ():
+    with pytest.raises(ValueError):
+        IPPrefixes("fd00::/16", "fdaa::/16", "fdaa::/16")
+    with pytest.raises(ValueError):
+        IPPrefixes("fd00::/16", "fdaa::/16", "fd00::/16")
+
+
+def test_key_ip():
+    set_ip_prefixes(IPPrefixes())
+    key_ip = KeyIP.of(NODE_ID)
+    assert key_ip == IPv6Address("fcbb:0123:4567:89ab:cdef:0123:4567:89ab")
+    assert key_ip.to_key() == NODE_ID
+    with pytest.raises(ValueError):
+        KeyIP(NODE_ID.to_node_ip())
+
+
+def _left_aligned(bits: str) -> bytes:
+    """A 112-bit identifier starting with the given bits, the others are zero."""
+    return (int(bits, 2) << (112 - len(bits))).to_bytes(14)
+
+
+def test_key_owner_matches_kirad():
+    # same cases as the unit test of key_owner in kira-r2kad
+    nodes = [_left_aligned(bits) for bits in ("0001", "0011", "1000", "1110")]
+    for key, owner in [
+        ("0010", "0011"),
+        ("0001", "0001"),
+        ("1100", "1110"),
+        ("1010", "1000"),
+        ("0100", "0001"),
+        ("0110", "0011"),
+    ]:
+        assert key_owner(_left_aligned(key), nodes) == _left_aligned(owner), key
 
 
 def test_prefixes_from_env(monkeypatch):
@@ -81,6 +118,8 @@ def test_kirad_args():
         "fd00::/16",
         "--path-ip-prefix",
         "fdaa::/16",
+        "--key-ip-prefix",
+        "fcbb::/16",
     ]
     assert IPPrefixes().is_default()
     assert not CUSTOM.is_default()

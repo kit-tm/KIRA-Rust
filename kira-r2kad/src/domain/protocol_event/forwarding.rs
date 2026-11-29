@@ -6,6 +6,7 @@ use derive_more::derive::{
 };
 
 use crate::domain::{
+    KeySubnet,
     NodeIdSubnet,
     PathId,
     UnderlayNeighborId,
@@ -22,6 +23,83 @@ pub enum ForwardingTablesUpdate {
     ///
     /// The PathIdForwardingTable consists out of [PathIdEntries](PathIdEntry).
     PathIdTableUpdate(PathIdTableUpdate),
+    /// Update request to the KeyTable used for key-based routing.
+    ///
+    /// The KeyTable consists out of [KeyEntries](KeyEntry), which partition the key space.
+    KeyTableUpdate(KeyTableUpdate),
+}
+
+/// An update request to the KeyTable.
+#[derive(Debug, Clone, Display, PartialEq, Eq)]
+#[display("{_variant}: {_0}")]
+pub enum KeyTableUpdate {
+    /// Creates the given [KeyEntry] or replaces the entry with the same destination.
+    Replace(KeyEntry),
+    /// Removes the [KeyEntry] of the [KeySubnet].
+    ///
+    /// Should *not* fail if no entry of the [KeySubnet] exists.
+    Remove(KeySubnet),
+}
+
+/// An entry in the KeyTable: packets to the KeyIPs of the `destination` are handled
+/// according to the `action`.
+#[derive(Debug, Clone, Display, PartialEq, Eq, Hash)]
+#[display("{destination} => {action}")]
+pub struct KeyEntry {
+    /// The keys whose KeyIPs this entry applies to.
+    pub destination: KeySubnet,
+    /// How the packets are handled.
+    pub action: KeyAction,
+}
+
+/// How packets to KeyIPs are handled.
+#[derive(Debug, Clone, Display, PartialEq, Eq, Hash)]
+pub enum KeyAction {
+    /// Deliver the packets locally, as the node owns the keys.
+    #[display("local")]
+    Local,
+    /// Forward the packets to an underlay neighbor, which is closer to the owner of the keys.
+    #[display("{next_hop}")]
+    Forward {
+        /// [UnderlayNeighborId] of the next node to pass the packet to.
+        next_hop: UnderlayNeighborId,
+    },
+    /// Encapsulate the packets to a contact, which is closer to the owner of the keys.
+    ///
+    /// The fields are the ones of the [NodeIdEncapsulationEntry] of the contact.
+    #[display(
+        "{next_hop} ({out_path_id}{})",
+        second_path_id.as_ref().map(|id| format!(", {id}")).unwrap_or_default()
+    )]
+    Encapsulate {
+        /// [PathId] of the first path segment, used for forwarding to the next hop.
+        out_path_id: PathId,
+        /// [PathId] of the second path segment, if the path is split into two segments.
+        second_path_id: Option<PathId>,
+        /// [UnderlayNeighborId] of the next underlay hop to forward the data packet to.
+        next_hop: UnderlayNeighborId,
+    },
+}
+
+impl KeyAction {
+    /// The action reaching the same node as the [NodeIdEntry], whose destination is ignored.
+    pub fn reaching(entry: &NodeIdEntry) -> Self {
+        match entry {
+            NodeIdEntry::Forward(NodeIdForwardingEntry { next_hop, .. }) => KeyAction::Forward {
+                next_hop: *next_hop,
+            },
+            NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry {
+                out_path_id,
+                second_path_id,
+                next_hop,
+                ..
+            }) => KeyAction::Encapsulate {
+                out_path_id: out_path_id.clone(),
+                second_path_id: second_path_id.clone(),
+                next_hop: *next_hop,
+            },
+        }
+    }
 }
 
 /// An update request to the NodeIdForwardingTable.

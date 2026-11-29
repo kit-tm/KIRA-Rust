@@ -15,6 +15,7 @@ from pathlib import Path
 from subprocess import PIPE, Popen
 from typing import Any
 
+import networkx as nx
 from kira_common.domain import NodeID, NodeIP, PathIP
 from kira_common.domain.forwarding import (
     FwdEntry,
@@ -28,6 +29,7 @@ from PIL import Image
 from term_image.image import AutoImage
 
 from kira_nest.nest.imager import KIRAImager
+from kira_nest.nest.kelly_gui import KellyGuiProxy, component_topology, netns_path
 from kira_nest.nest.link import ForeignLink, KIRALink, VxlanLink
 from kira_nest.nest.node import KIRANode
 from kira_nest.nest.shell.util import (
@@ -67,6 +69,8 @@ class DebugShell[T](Cmd):
     ) -> None:
         super().__init__()
         self.test = test
+        self.unshared = unshared
+        self.kelly_gui: KellyGuiProxy | None = None
         self.imager = KIRAImager(test)
         self.post_process_log_files = post_process_log_files
 
@@ -1266,6 +1270,82 @@ class DebugShell[T](Cmd):
         print(f"netnsname: {netns_name}")
 
     @property
+    def _kelly_gui_parser(self) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(
+            description=(
+                "Serve the GUI of kellyd of a node on this host (nesttest --kellyd)."
+                " Again with another node switches to its kellyd."
+            )
+        )
+        parser.add_argument(
+            "node",
+            nargs="?",
+            action=StoreNode,
+            node_view=self.test.topology.nodes,
+            help="identifier of the node (name, NodeId, topology id)",
+        )
+        parser.add_argument(
+            "-p", "--port", type=int, default=8081, help="port on this host"
+        )
+        parser.add_argument(
+            "-b",
+            "--bind",
+            default="127.0.0.1",
+            help="address on this host, e.g. :: for remote browsers",
+        )
+        parser.add_argument("--stop", action="store_true", help="stop serving the GUI")
+        return parser
+
+    @with_argparser("_kelly_gui_parser")
+    def do_kelly_gui(self, args: argparse.Namespace) -> None:
+        if args.stop:
+            if self.kelly_gui is not None:
+                self.kelly_gui.stop()
+                self.kelly_gui = None
+                print("Stopped serving the KeLLy GUI")
+            return
+        node: KIRANode | None = args.node
+        if node is None:
+            print("ERR: node missing")
+            self._cmd_failed()
+            return
+        if self.unshared:
+            # the namespaces exist in a network namespace of their own, not on the host
+            print("ERR: the GUI needs the network of the host: run nesttest as root")
+            self._cmd_failed()
+            return
+
+        topology = self.test.topology
+        node_ids = {tid: cfg.node_id.hex() for tid, cfg in topology.configs()}
+        names = {node_ids[tid]: cfg.name for tid, cfg in topology.configs()}
+        start = topology.topology_nodes[node.node_id].tid
+
+        def emulated() -> dict[str, list]:
+            down = [(x, y) for x, y, link in topology.links if link.is_down()]
+            graph = nx.restricted_view(topology.topology, [], down)
+            return component_topology(graph, node_ids, start)
+
+        netns = netns_path(node.id)
+        if self.kelly_gui is not None and self.kelly_gui.server_address[1] == args.port:
+            self.kelly_gui.retarget(netns, emulated)
+        else:
+            if self.kelly_gui is not None:
+                self.kelly_gui.stop()
+                self.kelly_gui = None
+            try:
+                self.kelly_gui = KellyGuiProxy(
+                    (args.bind, args.port), netns, lambda: names, emulated
+                )
+            except OSError as e:
+                print(f"ERR: serving on {args.bind} port {args.port} failed: {e}")
+                self._cmd_failed()
+                return
+            self.kelly_gui.start()
+        if not node.kellyd_pids():
+            print(f"WARN: no kellyd runs on {node} (start nesttest with --kellyd)")
+        print(f"KeLLy GUI of {node}: {self.kelly_gui.url}")
+
+    @property
     def _sleep_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description=("Sleep for an amount of time."))
         parser.add_argument("seconds", type=int, help="amount to sleep in seconds")
@@ -1288,6 +1368,9 @@ class DebugShell[T](Cmd):
         _ = arg
 
         print("Exiting...")
+        if self.kelly_gui is not None:
+            self.kelly_gui.stop()
+            self.kelly_gui = None
         # Kill all processes in the network namespaces
         # to make sure everything is cleaned up
 

@@ -30,6 +30,7 @@ use crate::{
         UnderlayNeighborId,
         UnderlayNeighborUpdate,
         VICINITY_RADIUS,
+        control::KeyRouteView,
         protocol_event::forwarding::{
             DecapsulationDestination,
             NodeIdEncapsulationEntry,
@@ -42,22 +43,52 @@ use crate::{
     },
     runtime::UseCaseRuntime,
     use_cases::{
+        ApiEvent,
         ContactEvent,
         EventHandler,
         UseCase,
         UseCaseContext,
         UseCaseEvent,
         UseCaseState,
+        derive_key_routing_entries::KeyRoutingEntries,
     },
 };
 
+/// Returns the [PathId]s of the first and second [segment](PathSegments) of the path.
+pub(crate) fn segment_path_ids(
+    hasher: &Hasher,
+    segmentation: PathSegmentation,
+    path: &Path,
+) -> (PathId, Option<PathId>) {
+    let segments = PathSegments::split(path, segmentation);
+    (
+        hasher.hash(segments.first()),
+        segments.second().map(|second| hasher.hash(second)),
+    )
+}
+
 /// Configuration for [DeriveFwdTableEntries] use case.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DeriveFwdTableEntriesConfig {
     /// Hashing algorithm to use.
     pub hasher: Hasher,
     /// How paths to contacts are split into path segments.
     pub segmentation: PathSegmentation,
+    /// Whether the KeyTable entries for key-based routing are derived (default).
+    ///
+    /// Without them, packets to KeyIPs aren't routed by this node, neither its own nor
+    /// those passing through.
+    pub key_routing: bool,
+}
+
+impl Default for DeriveFwdTableEntriesConfig {
+    fn default() -> Self {
+        Self {
+            hasher: Hasher::default(),
+            segmentation: PathSegmentation::default(),
+            key_routing: true,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -96,7 +127,10 @@ impl UseCaseState for DeriveFwdTableEntriesState {
 pub struct DeriveFwdTableEntries<C, const BUCKET_SIZE: usize> {
     state: DeriveFwdTableEntriesState,
     config: DeriveFwdTableEntriesConfig,
-
+    /// The NodeId entries of the contacts sent to the forwarding tier.
+    node_entries: HashMap<NodeId, NodeIdEntry>,
+    /// The KeyTable entries, which reuse the NodeId entries of the contacts.
+    key_routing: KeyRoutingEntries,
     _pd: PhantomData<C>,
 }
 
@@ -105,6 +139,8 @@ impl<C, const BUCKET_SIZE: usize> DeriveFwdTableEntries<C, BUCKET_SIZE> {
         Self {
             state: DeriveFwdTableEntriesState::default(),
             config,
+            node_entries: HashMap::new(),
+            key_routing: KeyRoutingEntries::default(),
             _pd: PhantomData,
         }
     }
@@ -132,6 +168,7 @@ where
             panic!("remove_node_id_entry called without running DeriveFwdTableEntries");
         };
 
+        self.node_entries.remove(node_id);
         let entry = NodeIdSubnet::new(*node_id);
         tracing::trace!(target: "derive_fwd_table_entries", %entry, "remove entry");
         context
@@ -180,6 +217,7 @@ where
         let local_entry = self.derive_local_entry(context, &contact, &entry);
         self.set_local_entry(context, contact.id(), local_entry);
         tracing::trace!(target: "derive_fwd_table_entries", %entry, "create entry");
+        self.node_entries.insert(*contact.id(), entry.clone());
         context
             .runtime()
             .update_fwd_tables(NodeIdTableUpdate::CreateOrUpdate(entry));
@@ -215,6 +253,7 @@ where
         let local_entry = self.derive_local_entry(context, &contact, &entry);
         self.set_local_entry(context, contact.id(), local_entry);
         tracing::trace!(target: "derive_fwd_table_entries", %entry, "update entry");
+        self.node_entries.insert(*contact.id(), entry.clone());
         context
             .runtime()
             .update_fwd_tables(NodeIdTableUpdate::CreateOrUpdate(entry));
@@ -370,6 +409,19 @@ where
         }
     }
 
+    /// Updates the KeyTable entries after a change of contacts or NodeId entries.
+    fn update_key_routes(&mut self, context: &C) {
+        if !self.config.key_routing {
+            return;
+        }
+        self.key_routing.update::<_, _, BUCKET_SIZE>(
+            *context.root_id(),
+            &*context.routing_table(),
+            &self.node_entries,
+            context.runtime(),
+        );
+    }
+
     /// Returns if the forwarding tier is able to forward data packets to the contact.
     fn is_forwarding_established(&self, contact: &Contact) -> bool {
         contact
@@ -409,13 +461,7 @@ where
 
     /// Returns the [PathId]s of the first and second [segment](PathSegments) of the path.
     fn segment_path_ids(&self, path: &Path) -> (PathId, Option<PathId>) {
-        let segments = PathSegments::split(path, self.config.segmentation);
-        (
-            self.config.hasher.hash(segments.first()),
-            segments
-                .second()
-                .map(|second| self.config.hasher.hash(second)),
-        )
+        segment_path_ids(&self.config.hasher, self.config.segmentation, path)
     }
 
     /// Derives the entry of the PathId forwarding table for the first segment of the path
@@ -598,6 +644,42 @@ where
         context: &C,
         event: UseCaseEvent,
     ) -> Result<Self::Value, Self::Error> {
+        let update_keys = matches!(
+            event,
+            UseCaseEvent::Contact(_) | UseCaseEvent::UnderlayUpdate(_)
+        );
+        if let UseCaseEvent::API(ApiEvent::KeyRoute(key, sender)) = &event {
+            let view = self
+                .key_routing
+                .route_of(key)
+                .map_or(KeyRouteView::Unroutable, |(subnet, target)| {
+                    KeyRouteView::new(subnet, target)
+                });
+            // the requester may have given up waiting
+            let _ = sender.send(view);
+        }
+        let result = self.handle_node_id_event(context, event);
+        // also after errors, as some entries may have changed
+        if update_keys {
+            self.update_key_routes(context);
+        }
+        result
+    }
+}
+
+impl<C, const BUCKET_SIZE: usize> DeriveFwdTableEntries<C, BUCKET_SIZE>
+where
+    C: UseCaseContext,
+    C::Runtime: UseCaseRuntime,
+    C::UnderlayNeighborTable: Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+{
+    /// Updates the NodeId entries on changes of contacts.
+    fn handle_node_id_event(
+        &mut self,
+        context: &C,
+        event: UseCaseEvent,
+    ) -> Result<(), DeriveFwdEntriesError> {
         let contact_event = match event {
             UseCaseEvent::Contact(contact_event) => contact_event,
             UseCaseEvent::UnderlayUpdate(UnderlayNeighborUpdate::UnderlayNeighborDown(ulnid)) => {
@@ -805,6 +887,9 @@ where
             context.runtime().update_fwd_tables(update);
         }
 
+        // the node owns all keys until it knows other nodes
+        self.update_key_routes(context);
+
         Ok(())
     }
 
@@ -839,6 +924,71 @@ mod tests {
         },
         runtime::testing::TestingUseCaseRuntime,
     };
+
+    /// Number of KeyTable updates when a neighbor and a contact behind it are added.
+    fn key_table_updates(key_routing: bool) -> usize {
+        use crate::domain::{
+            ConnectionId,
+            InterfaceId,
+        };
+
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        let ulnid = UnderlayNeighborId {
+            interface_id: InterfaceId::try_from(1).unwrap(),
+            connection_id: ConnectionId::from(0),
+        };
+        let root_id = NodeId::with_lsb(1);
+        let neighbor_id = NodeId::with_lsb(2);
+        let neighbor = Contact::new(
+            Path::from(neighbor_id),
+            SafeStateSeqNr::try_from(1).unwrap(),
+        );
+        let contact = Contact::new(
+            Path::from([neighbor_id, NodeId::with_lsb(3)]),
+            SafeStateSeqNr::try_from(4).unwrap(),
+        );
+        let mut routing_table = SingleBucketRT::<20>::new(root_id);
+        assert!(routing_table.insert(neighbor.clone()).is_ok());
+        let mut uln_table = Box::new(HashMap::new());
+        uln_table.insert(neighbor_id, (ulnid, ULNState::Bidirectional));
+        let sync_context = SyncContext::new(ContextConfig {
+            root_id,
+            routing_table,
+            uln_table,
+            insertion_strategy: (),
+            runtime: TestingUseCaseRuntime::default(),
+            vicinity_graph: (),
+        });
+
+        let mut use_case = DeriveFwdTableEntries::new(DeriveFwdTableEntriesConfig {
+            hasher: Hasher::Shake256,
+            key_routing,
+            ..Default::default()
+        });
+        assert!(use_case.start(&sync_context).is_ok(), "starting failed");
+        for contact in [neighbor, contact] {
+            let event = UseCaseEvent::Contact(Box::new(ContactEvent::New(contact)));
+            assert!(use_case.handle_event(&sync_context, event).is_ok());
+        }
+        sync_context
+            .runtime()
+            .output()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::UpdateForwardingTables(ForwardingTablesUpdate::KeyTableUpdate(_))
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn key_routes_are_only_derived_with_key_routing() {
+        assert!(key_table_updates(true) > 0);
+        assert_eq!(key_table_updates(false), 0);
+    }
 
     mod vicinity {
         //! Tests that DeriveFwdEntries will not change any paths inside the vicinity
@@ -967,6 +1117,8 @@ mod tests {
                         None
                     }
                 })
+                // the KeyTable is checked by the tests of the key routing
+                .filter(|update| !matches!(update, ForwardingTablesUpdate::KeyTableUpdate(_)))
                 .collect::<Vec<_>>();
             assert_eq!(
                 fwd_updates.len(),
@@ -1081,6 +1233,8 @@ mod tests {
                         None
                     }
                 })
+                // the KeyTable is checked by the tests of the key routing
+                .filter(|update| !matches!(update, ForwardingTablesUpdate::KeyTableUpdate(_)))
                 .collect::<Vec<_>>();
             assert_eq!(
                 fwd_updates.len(),
@@ -1195,6 +1349,8 @@ mod tests {
                         None
                     }
                 })
+                // the KeyTable is checked by the tests of the key routing
+                .filter(|update| !matches!(update, ForwardingTablesUpdate::KeyTableUpdate(_)))
                 .collect::<Vec<_>>();
             assert_eq!(
                 fwd_updates.len(),
@@ -1359,6 +1515,8 @@ mod tests {
                         None
                     }
                 })
+                // the KeyTable is checked by the tests of the key routing
+                .filter(|update| !matches!(update, ForwardingTablesUpdate::KeyTableUpdate(_)))
                 .collect::<Vec<_>>();
             assert_eq!(
                 fwd_updates.len(),

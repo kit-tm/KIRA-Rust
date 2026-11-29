@@ -6,12 +6,16 @@ use std::collections::HashMap;
 
 use crate::{
     domain::{
+        KeyAction,
+        KeyEntry,
+        KeySubnet,
         NodeId,
         NodeIdSubnet,
         PathId,
     },
     tables::{
         AsyncForwardingTables,
+        AsyncKeyTable,
         AsyncNodeIdTable,
         AsyncPathIdTable,
         NodeIdEntry,
@@ -27,12 +31,28 @@ use crate::{
 pub struct InMemoryFwdTables {
     node_id_table: HashMap<NodeIdSubnet, NodeIdEntry>,
     path_id_table: HashMap<PathId, PathIdEntry>,
+    key_table: HashMap<KeySubnet, KeyEntry>,
 }
 
 impl InMemoryFwdTables {
     /// Returns the entry by [NodeId].
     pub fn node_id_entry(&self, node_id: &NodeId) -> Option<&NodeIdEntry> {
         self.node_id_table.get(&NodeIdSubnet::new(*node_id))
+    }
+
+    /// Returns the entries of the KeyTable.
+    pub fn key_entries(&self) -> impl Iterator<Item = &KeyEntry> {
+        self.key_table.values()
+    }
+
+    /// Returns the action for packets to the KeyIP of the `key`:
+    /// the one of the longest [KeySubnet] containing it.
+    pub fn key_action(&self, key: &NodeId) -> Option<&KeyAction> {
+        self.key_table
+            .values()
+            .filter(|entry| entry.destination.contains(key))
+            .max_by_key(|entry| entry.destination.length())
+            .map(|entry| &entry.action)
     }
 
     /// Returns the entry by incoming [PathId].
@@ -153,6 +173,22 @@ impl AsyncPathIdTable for InMemoryFwdTables {
         } else {
             AsyncPathIdTable::create(self, entry).await
         }
+    }
+}
+
+impl AsyncKeyTable for InMemoryFwdTables {
+    type Error = error::FwdTableError;
+
+    async fn replace(&mut self, entry: KeyEntry) -> Result<(), Self::Error> {
+        log::trace!(target: "in_memory_fwd_table", "Replaced {entry}");
+        self.key_table.insert(entry.destination, entry);
+        Ok(())
+    }
+
+    async fn remove(&mut self, subnet: &KeySubnet) -> Result<Option<KeyEntry>, Self::Error> {
+        let removed = self.key_table.remove(subnet);
+        log::trace!(target: "in_memory_fwd_table", "Removed {removed:?}");
+        Ok(removed)
     }
 }
 

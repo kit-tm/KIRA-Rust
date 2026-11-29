@@ -15,6 +15,7 @@ use derive_more::{
 };
 
 use crate::domain::{
+    KeySubnet,
     NodeId,
     NodeIdSubnet,
     PathId,
@@ -99,29 +100,58 @@ impl FromStr for Ipv6Prefix16 {
 pub const DEFAULT_NODE_IP_PREFIX: Ipv6Prefix16 = Ipv6Prefix16::new(0xfc00);
 /// Default prefix of PathIPs: `fcaa::/16`.
 pub const DEFAULT_PATH_IP_PREFIX: Ipv6Prefix16 = Ipv6Prefix16::new(0xfcaa);
+/// Default prefix of KeyIPs: `fcbb::/16`.
+pub const DEFAULT_KEY_IP_PREFIX: Ipv6Prefix16 = Ipv6Prefix16::new(0xfcbb);
 
-/// Prefixes of the IPv6 addresses derived from [NodeId]s (NodeIPs) and [PathId]s (PathIPs).
+/// Prefixes of the IPv6 addresses derived from [NodeId]s (NodeIPs), [PathId]s (PathIPs)
+/// and keys (KeyIPs).
 ///
 /// All nodes of a KIRA network must use the same prefixes,
-/// as NodeIPs and PathIPs are used as destination addresses of packets between nodes.
+/// as these addresses are used as destination addresses of packets between nodes.
+///
+/// NodeIPs and KeyIPs both contain a 112-bit identifier, but are routed differently:
+///
+/// - A packet to a NodeIP is delivered to exactly the node with this [NodeId]
+///   (*exact routing*) and is dropped if no such node is known.
+/// - A packet to a KeyIP is delivered to the node *owning* the key
+///   (*key-based routing*, see [key_owner](crate::domain::key_owner)), which always exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpPrefixes {
     node_ip: Ipv6Prefix16,
     path_ip: Ipv6Prefix16,
+    key_ip: Ipv6Prefix16,
 }
 
 /// Error when creating [IpPrefixes].
 #[derive(Debug, Display, Error, PartialEq, Eq)]
-#[display("NodeIP and PathIP prefix must differ, both are {_0}")]
+#[display("NodeIP, PathIP and KeyIP prefixes must differ, {_0} is used twice")]
 pub struct EqualPrefixesError(#[error(not(source))] Ipv6Prefix16);
 
 impl IpPrefixes {
-    /// Creates the prefixes, which must differ to tell NodeIPs and PathIPs apart.
+    /// Creates the prefixes with the [default KeyIP prefix](DEFAULT_KEY_IP_PREFIX).
+    ///
+    /// The prefixes must differ to tell the kinds of addresses apart.
     pub fn new(node_ip: Ipv6Prefix16, path_ip: Ipv6Prefix16) -> Result<Self, EqualPrefixesError> {
-        if node_ip == path_ip {
+        Self::with_key_ip(node_ip, path_ip, DEFAULT_KEY_IP_PREFIX)
+    }
+
+    /// Creates the prefixes, which must differ to tell the kinds of addresses apart.
+    pub fn with_key_ip(
+        node_ip: Ipv6Prefix16,
+        path_ip: Ipv6Prefix16,
+        key_ip: Ipv6Prefix16,
+    ) -> Result<Self, EqualPrefixesError> {
+        if node_ip == path_ip || node_ip == key_ip {
             return Err(EqualPrefixesError(node_ip));
         }
-        Ok(Self { node_ip, path_ip })
+        if path_ip == key_ip {
+            return Err(EqualPrefixesError(path_ip));
+        }
+        Ok(Self {
+            node_ip,
+            path_ip,
+            key_ip,
+        })
     }
 
     /// Returns the prefix of NodeIPs.
@@ -132,6 +162,34 @@ impl IpPrefixes {
     /// Returns the prefix of PathIPs.
     pub const fn path_ip_prefix(&self) -> Ipv6Prefix16 {
         self.path_ip
+    }
+
+    /// Returns the prefix of KeyIPs.
+    pub const fn key_ip_prefix(&self) -> Ipv6Prefix16 {
+        self.key_ip
+    }
+
+    /// Returns the KeyIP of the key, i.e., the address routed to the owner of the key.
+    pub fn key_ip(&self, key: &NodeId) -> Ipv6Addr {
+        self.key_ip.address(u128::from(*key))
+    }
+
+    /// Returns the subnet of KeyIPs equivalent to the [KeySubnet] and its prefix length.
+    pub fn key_ip_subnet(&self, subnet: &KeySubnet) -> (Ipv6Addr, u8) {
+        (
+            self.key_ip.address(u128::from(*subnet.prefix())),
+            Ipv6Prefix16::LENGTH + subnet.length(),
+        )
+    }
+
+    /// Returns the key of a KeyIP, or [None] if the address isn't a KeyIP.
+    pub fn key_of(&self, address: &Ipv6Addr) -> Option<NodeId> {
+        (address.segments()[0] == self.key_ip.bits()).then(|| identifier_of(address))
+    }
+
+    /// Returns the [NodeId] of a NodeIP, or [None] if the address isn't a NodeIP.
+    pub fn node_id_of(&self, address: &Ipv6Addr) -> Option<NodeId> {
+        (address.segments()[0] == self.node_ip.bits()).then(|| identifier_of(address))
     }
 
     /// Returns the NodeIP of the [NodeId].
@@ -172,11 +230,18 @@ impl IpPrefixes {
     }
 }
 
+/// Returns the 112-bit identifier in the address, i.e., the address without its /16 prefix.
+fn identifier_of(address: &Ipv6Addr) -> NodeId {
+    const IDENTIFIER_MASK: u128 = (1 << NodeId::BITS) - 1;
+    NodeId::from(address.to_bits() & IDENTIFIER_MASK)
+}
+
 impl Default for IpPrefixes {
     fn default() -> Self {
         Self {
             node_ip: DEFAULT_NODE_IP_PREFIX,
             path_ip: DEFAULT_PATH_IP_PREFIX,
+            key_ip: DEFAULT_KEY_IP_PREFIX,
         }
     }
 }
@@ -239,6 +304,62 @@ mod tests {
         assert_eq!(
             IpPrefixes::new(DEFAULT_NODE_IP_PREFIX, DEFAULT_NODE_IP_PREFIX),
             Err(EqualPrefixesError(DEFAULT_NODE_IP_PREFIX))
+        );
+    }
+
+    #[test]
+    fn key_prefix_must_differ() {
+        assert_eq!(
+            IpPrefixes::with_key_ip(
+                DEFAULT_NODE_IP_PREFIX,
+                DEFAULT_PATH_IP_PREFIX,
+                DEFAULT_PATH_IP_PREFIX
+            ),
+            Err(EqualPrefixesError(DEFAULT_PATH_IP_PREFIX))
+        );
+        assert_eq!(
+            IpPrefixes::with_key_ip(
+                DEFAULT_NODE_IP_PREFIX,
+                DEFAULT_PATH_IP_PREFIX,
+                DEFAULT_NODE_IP_PREFIX
+            ),
+            Err(EqualPrefixesError(DEFAULT_NODE_IP_PREFIX))
+        );
+    }
+
+    #[test]
+    fn key_ip_and_back() {
+        let key: NodeId = "0123456789abcdef0123456789ab".parse().unwrap();
+        let prefixes = IpPrefixes::default();
+        let key_ip = prefixes.key_ip(&key);
+
+        assert_eq!(
+            key_ip,
+            "fcbb:0123:4567:89ab:cdef:0123:4567:89ab"
+                .parse::<Ipv6Addr>()
+                .unwrap()
+        );
+        assert_eq!(prefixes.key_of(&key_ip), Some(key));
+        assert_eq!(prefixes.node_id_of(&key_ip), None);
+        assert_eq!(prefixes.node_id_of(&prefixes.node_ip(&key)), Some(key));
+    }
+
+    #[test]
+    fn key_ip_subnet_has_ipv6_prefix_length() {
+        let key: NodeId = "0123456789abcdef0123456789ab".parse().unwrap();
+        let prefixes = IpPrefixes::default();
+
+        assert_eq!(
+            prefixes.key_ip_subnet(&KeySubnet::new(key, 0)),
+            ("fcbb::".parse::<Ipv6Addr>().unwrap(), 16)
+        );
+        assert_eq!(
+            prefixes.key_ip_subnet(&KeySubnet::new(key, 8)),
+            ("fcbb:0100::".parse::<Ipv6Addr>().unwrap(), 24)
+        );
+        assert_eq!(
+            prefixes.key_ip_subnet(&KeySubnet::new(key, NodeId::BITS)),
+            (prefixes.key_ip(&key), 128)
         );
     }
 
