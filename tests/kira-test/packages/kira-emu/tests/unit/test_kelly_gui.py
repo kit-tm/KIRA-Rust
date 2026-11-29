@@ -100,8 +100,8 @@ def _get(url: str, data: bytes | None = None) -> tuple[int, bytes]:
 
 def test_names_and_topology_are_served_by_the_proxy(proxy):
     server, netns_seen = proxy
-    assert _get(server.url + "nest/names") == (200, b'{"a1": "n1"}')
-    status, body = _get(server.url + "nest/topology")
+    assert _get(server.url + "emu/names") == (200, b'{"a1": "n1"}')
+    status, body = _get(server.url + "emu/topology")
     assert status == 200
     assert json.loads(body) == {"nodes": ["a1"], "links": []}
     assert netns_seen == []
@@ -127,7 +127,7 @@ def test_retarget_switches_the_node(proxy):
     server.retarget(Path("/run/netns/node-2"), lambda: {"nodes": ["b2"], "links": []})
     _get(server.url + "kelly/stats")
     assert netns_seen == [Path("/run/netns/node-2")]
-    assert json.loads(_get(server.url + "nest/topology")[1])["nodes"] == ["b2"]
+    assert json.loads(_get(server.url + "emu/topology")[1])["nodes"] == ["b2"]
 
 
 def test_unreachable_kellyd_is_a_bad_gateway(proxy, monkeypatch):

@@ -9,8 +9,8 @@
   test beds often have no internet access. It uses the endpoints of kellyd
     POST /kelly/discover, GET /kelly/topology, GET /kelly/stats
   and, if served through the proxy of kiratest (debug shell command kelly_gui), also
-    GET /nest/names     {"<NodeId>": "<name>"}
-    GET /nest/topology  {"nodes": [...], "links": [["<NodeId>", "<NodeId>"], ...]}
+    GET /emu/names     {"<NodeId>": "<name>"}
+    GET /emu/topology  {"nodes": [...], "links": [["<NodeId>", "<NodeId>"], ...]}
   to show the names of the nodes and to compare with the emulated topology.
 -->
 <style>
@@ -277,7 +277,7 @@ async function refresh() {
   try {
     const [stats, reference] = await Promise.all([
       request("/kelly/stats"),
-      state.reference !== null || !state.namesTried ? request("/nest/topology").catch(() => null) : null,
+      state.reference !== null || !state.namesTried ? request("/emu/topology").catch(() => null) : null,
     ]);
     // the topology exists after the first discovery (404 before)
     const topology = stats.ok && stats.json && stats.json.discovery
@@ -285,7 +285,7 @@ async function refresh() {
       : { ok: false, status: 404 };
     if (!state.namesTried) {
       state.namesTried = true;
-      const names = await request("/nest/names").catch(() => null);
+      const names = await request("/emu/names").catch(() => null);
       if (names && names.ok && names.json) state.names = names.json;
     }
     if (stats.ok && stats.json) {

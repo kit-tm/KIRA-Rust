@@ -9,8 +9,8 @@ only), and sockets stay in the namespace they were created in.
 Besides, the proxy serves what only the emulation knows, for the GUI to show the names
 of the nodes and to compare the discovered with the emulated topology:
 
-- `GET /nest/names`: `{"<NodeId>": "<name>", ...}`
-- `GET /nest/topology`: the nodes and links of the emulated topology (the links that are
+- `GET /emu/names`: `{"<NodeId>": "<name>", ...}`
+- `GET /emu/topology`: the nodes and links of the emulated topology (the links that are
   up) in the connected component of the selected node,
   `{"nodes": ["<NodeId>", ...], "links": [["<NodeId>", "<NodeId>"], ...]}`
 """
@@ -150,9 +150,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path == "/nest/names":
+        if path == "/emu/names":
             self._reply_json(self.server.names())
-        elif path == "/nest/topology":
+        elif path == "/emu/topology":
             self._reply_json(self.server.topology())
         else:
             self._forward()
