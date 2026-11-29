@@ -26,7 +26,7 @@ class NodeConfig:
             )
 
         if name is None:
-            self.name = f"d{type(self)._name_counter}"
+            self.name = f"k{type(self)._name_counter}"
             type(self)._name_counter += 1
         else:
             self.name = name

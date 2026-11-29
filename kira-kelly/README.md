@@ -95,7 +95,7 @@ comparison with the emulated topology (links missing or false, nodes not discove
 
 ```sh
 sudo uv --project=tests/kira-test run kiratest -b target/release/kirad --kellyd target/release/kellyd topology.gml
-ntest$ kelly_gui d0        # http://127.0.0.1:8081/, again with another node to switch
+kiratest@host $ kelly_gui k0  # http://127.0.0.1:8081/, again with another node to switch
 ```
 
 `kelly_gui -b ::` serves it for browsers on other hosts (or use `ssh -L 8081:127.0.0.1:8081`),
