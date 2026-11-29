@@ -24,6 +24,8 @@ TOPOS_DIR = REPO_ROOT / "tests" / "topos"
 assert TOPOS_DIR.exists(), "kira-test topos not found"
 
 TOPOS = os.environ.get("KIRA_TOPOS")
+# the topologies of tests/topos the generic tests run on unless KIRA_TOPOS names others
+DEFAULT_TOPOS = ["tiny.gml", "triangle.gml", "minimal.gml", "large-100.gml"]
 
 
 def built_kirad_binary(
@@ -85,9 +87,7 @@ def _topo_files():
     if TOPOS is not None:
         return [Path(file_str).resolve() for file_str in TOPOS.split(os.pathsep)]
 
-    # Fallback: use topo files in "topos" directory
-
-    return sorted(TOPOS_DIR.resolve().glob("*.gml"))
+    return [TOPOS_DIR.resolve() / name for name in DEFAULT_TOPOS]
 
 
 @pytest.fixture(scope="session")

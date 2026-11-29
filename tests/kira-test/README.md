@@ -55,7 +55,8 @@ Alternatively you can provide paths to already compiled binaries
 using the environment variables `KIRAD_BIN` and `KIRAD_BIN_SMALL-K`.
 You can specify a list of special topology files separated by colons
 using the `KIRA_TOPOS` environment variable.
-Otherwise, generic tests will run on all topology files located in [`./tests/topos`].
+Otherwise, generic tests run on `tiny.gml`, `triangle.gml`, `minimal.gml` and
+`large-100.gml` of [`./tests/topos`].
 
 Running the tests can be as simple as just running this command from the root
 of the repository:
