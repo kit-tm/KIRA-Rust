@@ -21,14 +21,58 @@ def _covers_id_space(subnets: list[dict]) -> bool:
     return next_id == 1 << BITS
 
 
+def _missing_contacts(node, table: dict, nodes: list, components: dict) -> dict:
+    """The nodes missing from the buckets of `table` that aren't full, by bucket index.
+
+    kirad refreshes these buckets until they hold all nodes of their range.
+    """
+    known = {c["id"] for b in table["buckets"] for c in b["contacts"]}
+    known |= {c["id"] for c in table["protected"]}
+    missing = {}
+    for bucket in table["buckets"][:-1]:
+        if bucket["full"]:
+            continue
+        (subnet,) = bucket["ranges"]
+        prefix, length = int(subnet["prefix"], 16), subnet["length"]
+        in_range = {
+            n.node_id.hex()
+            for n in nodes
+            if components[n] == components[node]
+            and int(n.node_id.hex(), 16) >> (BITS - length) == prefix >> (BITS - length)
+        }
+        if in_range - known:
+            missing[bucket["index"]] = in_range - known
+    return missing
+
+
+def _wait_for_complete_buckets(nodes: list, components: dict, timeout: float) -> None:
+    """Waits until the buckets of all nodes that aren't full are complete."""
+    deadline = time.monotonic() + timeout
+    pending = list(nodes)
+    while pending and time.monotonic() < deadline:
+        pending = [
+            node
+            for node in pending
+            if _missing_contacts(
+                node, node.control({"request": "routing_table"}), nodes, components
+            )
+        ]
+        if pending:
+            time.sleep(1)
+
+
 def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  # noqa: PLR0914, PLR0915
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
     conn_helpers.checkup_timeout(test, timeout=1)
+    # underlay neighbors are discovered once DAD finished, like in the other tests
+    conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
 
     nodes = list(test.topology.nodes)
     by_id = {node.node_id.hex(): node for node in nodes}
     components = dict(test.topology.connected_components())
+    # the bucket refreshes need a few exploration rounds to find all nodes
+    _wait_for_complete_buckets(nodes, components, timeout=60)
 
     for node in nodes:
         with subtests.test(msg="node_info", node=str(node)):
@@ -56,20 +100,9 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
                         assert test.topology.links.get(
                             test.topology.tid(a), test.topology.tid(b)
                         ), f"path of {contact['id']} uses missing link {a}-{b}"
-            for bucket in table["buckets"][:-1]:
-                if not bucket["full"]:
-                    # all nodes of the range are known in a converged network
-                    (subnet,) = bucket["ranges"]
-                    prefix, length = int(subnet["prefix"], 16), subnet["length"]
-                    in_range = {
-                        n.node_id.hex()
-                        for n in nodes
-                        if components[n] == components[node]
-                        and int(n.node_id.hex(), 16) >> (BITS - length)
-                        == prefix >> (BITS - length)
-                    }
-                    known = {c["id"] for c in contacts}
-                    assert in_range <= known, f"bucket {bucket['index']} incomplete"
+            # buckets that aren't full hold all nodes of their range once converged
+            missing = _missing_contacts(node, table, nodes, components)
+            assert not missing, f"buckets incomplete: {missing}"
 
         with subtests.test(msg="underlay_neighbors", node=str(node)):
             response = node.control({"request": "underlay_neighbors"})
