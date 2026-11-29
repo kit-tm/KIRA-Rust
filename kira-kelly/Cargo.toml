@@ -1,6 +1,6 @@
 [package]
 name = "kira-kelly"
-version = "0.1.0"
+version.workspace = true
 description = "KeLLy: KIRA-enabled link-layer topology discovery (kellyd)"
 license.workspace = true
 authors.workspace = true
