@@ -363,24 +363,26 @@ where
 
     /// Target of the next exploration round.
     ///
-    /// Every other round refreshes an empty bucket (except the deepest one) like Kademlia's
-    /// bucket refresh, going round robin over the empty buckets: a random target inside the
-    /// bucket leads to the nodes of its subtree, if there are any. A random target finds such a
-    /// node only by chance, e.g., the only node of a subtree of 1/8 of the ID space, which takes
-    /// long while the exploration backs off. The other rounds use random targets.
+    /// Every other round refreshes a bucket that isn't full (except the deepest one) like
+    /// Kademlia's bucket refresh, going round robin over these buckets: a random target inside
+    /// the bucket leads to the nodes of its subtree, all of them if they are fewer than the
+    /// bucket size, so a bucket that isn't full eventually holds all nodes of its range. A
+    /// random target finds such a node only by chance, e.g., the only node of a subtree of 1/8
+    /// of the ID space, which takes long while the exploration backs off. The other rounds use
+    /// random targets.
     fn exploration_target(&mut self, context: &C) -> NodeId {
         self.refresh_bucket = !self.refresh_bucket;
         if self.refresh_bucket {
             let rt = context.routing_table();
-            let empty = empty_buckets(&*rt);
-            if let Some(&bucket_index) = empty
+            let not_full = non_full_buckets(&*rt);
+            if let Some(&bucket_index) = not_full
                 .iter()
                 .find(|&&index| index >= self.next_refreshed_bucket)
-                .or(empty.first())
+                .or(not_full.first())
             {
                 self.next_refreshed_bucket = bucket_index + 1;
                 if let Some(target) = random_id_in_bucket(&*rt, bucket_index) {
-                    log::trace!(target: "overlay_neighborhood_discovery", "Refreshing empty bucket {bucket_index} with target {target}");
+                    log::trace!(target: "overlay_neighborhood_discovery", "Refreshing bucket {bucket_index} with target {target}");
                     return target;
                 }
             }
@@ -733,14 +735,14 @@ where
     }
 }
 
-/// Indices of the empty buckets of the routing table, except the deepest one (which contains
-/// the root's own part of the ID space).
-fn empty_buckets<'a, const BUCKET_SIZE: usize>(
+/// Indices of the buckets of the routing table that aren't full, except the deepest one (which
+/// contains the root's own part of the ID space).
+fn non_full_buckets<'a, const BUCKET_SIZE: usize>(
     rt: &impl RoutingTable<'a, BUCKET_SIZE>,
 ) -> Vec<usize> {
     let deepest = rt.get_bucket_index(rt.root());
     (0..deepest)
-        .filter(|&index| rt.bucket_by_index(index).is_empty())
+        .filter(|&index| !rt.bucket_by_index(index).is_full())
         .collect()
 }
 
@@ -1087,11 +1089,33 @@ mod tests {
         }
 
         #[test]
-        fn empty_buckets_exclude_the_deepest_one() {
+        fn non_full_buckets_exclude_the_deepest_one() {
             let _clock = crate::tests::TestClock::new();
             let table = table();
             assert_eq!(table.get_bucket_index(&NodeId::ONE), 2);
-            assert_eq!(empty_buckets(&table), vec![0, 1]);
+            assert_eq!(non_full_buckets(&table), vec![0, 1]);
+        }
+
+        #[test]
+        fn buckets_with_contacts_that_arent_full_are_refreshed() {
+            let _clock = crate::tests::TestClock::new();
+            let contact = |id| Contact::new(Path::from(id), SafeStateSeqNr::try_from(1).unwrap());
+            // buckets of size 2: bucket 0 (prefix 1) with one contact, bucket 1 (prefix 01)
+            // empty, the deepest bucket 2 with the contact 0...01
+            let mut table = FlatRoutingTable::<2, 1>::new(NodeId::ZERO).unwrap();
+            table.add(contact(NodeId::ONE)).unwrap();
+            table.add(contact(NodeId::with_msb(0b1000_0000))).unwrap();
+            table.split_bucket(&NodeId::ONE).unwrap();
+            table.split_bucket(&NodeId::ONE).unwrap();
+            assert_eq!(table.get_bucket_index(&NodeId::ONE), 2);
+            assert!(!table.bucket_by_index(0).is_empty());
+            assert_eq!(non_full_buckets(&table), vec![0, 1]);
+
+            // a full bucket isn't refreshed
+            table.add(contact(NodeId::with_msb(0b0100_0000))).unwrap();
+            table.add(contact(NodeId::with_msb(0b0110_0000))).unwrap();
+            assert!(table.bucket_by_index(1).is_full());
+            assert_eq!(non_full_buckets(&table), vec![0]);
         }
 
         #[test]
