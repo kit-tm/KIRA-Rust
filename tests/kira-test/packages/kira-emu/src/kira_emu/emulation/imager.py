@@ -29,16 +29,23 @@ class KIRAImager[T]:
         default=None,
     )
 
-    def __post_init__(self) -> None:
-        # calculate initial positions
-        self.update_pos()
+    @property
+    def pos(self) -> Any:
+        """The positions of the nodes, laid out when the first image is drawn.
+
+        Not at construction: the layout takes minutes for thousands of nodes, and the
+        debug shell, which creates the imager at its start, needs no image at all.
+        """
+        if self._pos is None:
+            self.update_pos()
+        return self._pos
 
     def update_pos(self) -> None:
         # keep pos of existing nodes but calculate new positions for new nodes
         self._pos = nx.kamada_kawai_layout(self.test.topology.topology, pos=self._pos)
 
     def image_topology(self, dpi: int = 200) -> io.BytesIO:
-        nx.draw_networkx(self.test.topology.topology, pos=self._pos, font_color="w")
+        nx.draw_networkx(self.test.topology.topology, pos=self.pos, font_color="w")
 
         buffer = io.BytesIO()
         plt.savefig(buffer, format="png", transparent=True, dpi=dpi)
@@ -54,21 +61,21 @@ class KIRAImager[T]:
         assert root == node.tid
 
         # draw other parts with their defaults first
-        nx.draw_networkx(self.test.topology.topology, pos=self._pos, font_color="w")
+        nx.draw_networkx(self.test.topology.topology, pos=self.pos, font_color="w")
 
         # draw the vicinity
         nx.draw_networkx_nodes(
             topology,
-            pos=self._pos,
+            pos=self.pos,
             nodelist=vicinity,
             node_color=COLOR_VICINITY_NODE,
         )
         nx.draw_networkx_nodes(
-            topology, pos=self._pos, nodelist=[root], node_color=COLOR_ROOT_NODE
+            topology, pos=self.pos, nodelist=[root], node_color=COLOR_ROOT_NODE
         )
         nx.draw_networkx_edges(
             topology,
-            pos=self._pos,
+            pos=self.pos,
             edgelist=vicinity_edges,
             edge_color=COLOR_VICINITY_EDGE,
             width=2,
@@ -89,37 +96,37 @@ class KIRAImager[T]:
         unknown_edges = tnode.unknown_vicinity_edges(node)
 
         # draw other parts with their defaults first
-        nx.draw_networkx(self.test.topology.topology, pos=self._pos, font_color="w")
+        nx.draw_networkx(self.test.topology.topology, pos=self.pos, font_color="w")
 
         # draw the vicinity
         nx.draw_networkx_nodes(
             self.test.topology.topology,
-            pos=self._pos,
+            pos=self.pos,
             nodelist=list(known_vicinity),
             node_color=COLOR_VICINITY_NODE,
         )
         nx.draw_networkx_nodes(
             self.test.topology.topology,
-            pos=self._pos,
+            pos=self.pos,
             nodelist=list(unknown_vicinity),
             node_color=COLOR_MISSING_VICINITY_NODE,
         )
         nx.draw_networkx_nodes(
             self.test.topology.topology,
-            pos=self._pos,
+            pos=self.pos,
             nodelist=[root],
             node_color=COLOR_ROOT_NODE,
         )
         nx.draw_networkx_edges(
             self.test.topology.topology,
-            pos=self._pos,
+            pos=self.pos,
             edgelist=list(known_edges),
             edge_color=COLOR_VICINITY_EDGE,
             width=2,
         )
         nx.draw_networkx_edges(
             self.test.topology.topology,
-            pos=self._pos,
+            pos=self.pos,
             edgelist=list(unknown_edges),
             edge_color=COLOR_MISSING_VICINITY_EDGE,
             width=2,
