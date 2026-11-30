@@ -116,6 +116,9 @@ struct Args {
     /// Maximum number of ID space walks in parallel.
     #[clap(long, default_value_t = 64)]
     max_parallel_walks: usize,
+    /// Maximum number of queries waiting for their answer at a time.
+    #[clap(long, default_value_t = 16)]
+    max_outstanding_queries: usize,
     /// Time to wait for the answer to a query in milliseconds.
     #[clap(long, default_value_t = 1500)]
     query_timeout_ms: u64,
@@ -126,6 +129,37 @@ struct Args {
 
 /// Maximum size of a received datagram.
 const MAX_DATAGRAM: usize = 65536;
+/// Receive buffer of the socket.
+///
+/// The answers to queries are routing tables of several datagrams each, which arrive in
+/// bursts while a discovery runs. The default buffer of the kernel (208 KiB) dropped
+/// most of them at 3000 nodes.
+const RECEIVE_BUFFER: usize = 4 << 20;
+
+/// Enlarges the receive buffer of the socket to [RECEIVE_BUFFER]: beyond
+/// `net.core.rmem_max` with `CAP_NET_ADMIN`, otherwise up to it.
+fn enlarge_receive_buffer(socket: &UdpSocket) {
+    use nix::sys::socket::{
+        getsockopt,
+        setsockopt,
+        sockopt,
+    };
+    if setsockopt(socket, sockopt::RcvBufForce, &RECEIVE_BUFFER).is_err() {
+        let _ = setsockopt(socket, sockopt::RcvBuf, &RECEIVE_BUFFER);
+    }
+    // Linux reports twice the size set, the rest is for its bookkeeping
+    match getsockopt(socket, sockopt::RcvBuf) {
+        Ok(size) if size / 2 >= RECEIVE_BUFFER => {
+            tracing::debug!(bytes = size / 2, "receive buffer enlarged");
+        }
+        Ok(size) => tracing::warn!(
+            bytes = size / 2,
+            wanted = RECEIVE_BUFFER,
+            "receive buffer smaller than wanted: answers may be lost (raise net.core.rmem_max)"
+        ),
+        Err(e) => tracing::warn!(error = %e, "reading the size of the receive buffer failed"),
+    }
+}
 /// Delay to collect changes of the routing state before reading it again.
 const REFRESH_DELAY: Duration = Duration::from_secs(1);
 /// Maximum time between two reads of the routing table while it changes.
@@ -594,10 +628,12 @@ async fn main() {
     let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)))
         .await
         .expect("binding the UDP socket");
+    enlarge_receive_buffer(&socket);
 
     let config = Config {
         query_timeout: Duration::from_millis(args.query_timeout_ms),
         max_parallel_walks: args.max_parallel_walks,
+        max_outstanding_queries: args.max_outstanding_queries,
         rediscovery: (args.rediscovery_secs > 0)
             .then(|| Duration::from_secs(args.rediscovery_secs)),
         ..Default::default()

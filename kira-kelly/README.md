@@ -29,7 +29,10 @@ It runs as a separate process next to `kirad` on every node:
    last bucket), of which it knows all nodes. The discovering node queries the first identifier
    after the covered ranges until the whole ID space is covered, in up to
    `--max-parallel-walks` walks in parallel. This guarantees that all nodes are found while
-   querying only about 1/(2k−2) of the nodes (≈ 4 % for k = 20).
+   querying only about 1/(2k−2) of the nodes (≈ 4 % for k = 20). At most
+   `--max-outstanding-queries` queries (16) wait for their answer at a time, and the timeouts of
+   retries are spread out: the answers come as bursts of datagrams, which `kellyd` receives into a
+   4 MiB buffer (beyond `net.core.rmem_max` with `CAP_NET_ADMIN`).
 2. **Link completion.** Every `kellyd` sends its degree and the XOR sum of its neighbors'
    NodeIds to the nodes in its discovery range, which return them in answers. The receivers
    acknowledge them, unacknowledged ones are sent again after 1, 2, 4 and 8 s, and all are
