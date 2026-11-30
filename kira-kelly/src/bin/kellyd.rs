@@ -133,8 +133,9 @@ const MAX_DATAGRAM: usize = 65536;
 ///
 /// The answers to queries are routing tables of several datagrams each, which arrive in
 /// bursts while a discovery runs. The default buffer of the kernel (208 KiB) dropped
-/// most of them at 3000 nodes.
-const RECEIVE_BUFFER: usize = 4 << 20;
+/// most of them at 3000 nodes. With at most [Config::max_outstanding_queries] answers of
+/// about 25 KiB on the way, 1 MiB takes them up.
+const RECEIVE_BUFFER: usize = 1 << 20;
 
 /// Enlarges the receive buffer of the socket to [RECEIVE_BUFFER]: beyond
 /// `net.core.rmem_max` with `CAP_NET_ADMIN`, otherwise up to it.
