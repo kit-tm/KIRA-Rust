@@ -69,9 +69,9 @@ pub mod udp {
     ///
     /// Both count their traffic in the same [MessageStats], see [UdpSender::stats].
     ///
-    /// The socket joins the [ALL_KIRA_NODES] multicast group on no interface yet: call
-    /// [UdpSender::join_all_kira_nodes] for every interface that comes up. So the node can
-    /// start before any interface is up.
+    /// The socket joins the [ALL_KIRA_NODES](crate::io::ALL_KIRA_NODES) multicast group
+    /// on no interface yet: call [UdpSender::join_all_kira_nodes] for every interface that
+    /// comes up. So the node can start before any interface is up.
     pub async fn async_channel(
         port: u16,
         format: ProtocolMessageFormat,
