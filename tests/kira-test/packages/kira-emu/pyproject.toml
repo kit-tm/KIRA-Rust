@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 kiratest = "kira_emu.emulation.shell:run_shell"
+kirabench = "kira_emu.emulation.bench:run_bench"
 
 [dependency-groups]
 dev = [

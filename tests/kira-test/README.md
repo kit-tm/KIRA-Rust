@@ -186,6 +186,54 @@ Notes:
 - `link`, `down` and `up` change only the local end of a tunnel. That is enough to
   cut the link, but the other host assumes it is still up in its own checks.
 
+## Scale benchmark
+
+_kirabench_ measures how kirad behaves in a large emulated topology, on one host or
+spanning several (`--cluster` as above):
+```sh
+sudo uv --project=./tests/kira-test run kirabench run big.gml target/release/kirad \
+    --cluster cluster.toml --host alpha --start-at 1796040000 --timeout 1800 \
+    --trace-pairs 200 --fail-links 20 --fail-nodes 20 --result result.json
+```
+It reports, in this order:
+- **Convergence:** the time until 300 random pairs (`--pairs`) ping each other. The
+  sources are nodes of this host, the destinations any node.
+- **All hosts converged:** in a cluster, a host that converged waits for the others.
+  Until then the network as a whole still changes and the CPUs are saturated, so
+  pings fail now and then although the routes are in place.
+- **Recheck:** all pairs once more. Each pair that fails is pinged again for up to
+  120 s and logged (`RECHECKFAIL`) with its destination host, the hops of its path
+  in the forwarding tables, and when it answered again.
+- **Stretch** (`--trace-pairs`): the underlay hops of random pairs along the
+  forwarding tables, also through the nodes of other hosts, divided by the hops of
+  the shortest path.
+- **Link failures** (`--fail-links`, at `--fail-at`, restored at `--restore-at`) and
+  **node crashes** (`--fail-nodes`: kirad killed and links down at `--node-fail-at`,
+  restarted at `--node-restore-at`): the time until the pairs, and the pairs across
+  the failed links or around the crashed nodes, answer again.
+
+Start kirabench on all hosts with the same files and arguments, including
+`--start-at`, the common start (unix time) the failure times count from. All hosts
+then fail the same links and nodes at the same time, each its own part of them. The
+hosts reach each other over HTTP on `--port` (default 8199) of their addresses in
+the cluster file: for the waiting and for tracing paths across hosts. Choose
+`--fail-at` well after the convergence and the tracing, which take several minutes
+with thousands of nodes. Use `--hold` to keep a host running until the others are
+done with it.
+
+The results, including the wall times of the phases, go to `--result` (JSON), the
+traced pairs to `--stretch`. With message statistics (`KIRA_STATS_DIR=stats
+STATS_INTERVAL=5`, see the main README), `kirabench phases` prints the control
+message overhead per phase, summed up over the result and the `stats/` folder of
+each host's run directory:
+```sh
+uv --project=./tests/kira-test run kirabench phases run-alpha run-beta
+```
+
+Each node needs about 25 MB of memory and its share of the CPUs while the network
+converges: with 800 nodes per host on 64 cores, the CPUs are saturated for about
+five minutes, and convergence takes 4–5 minutes at 4000–4800 nodes.
+
 # Development
 
 This project uses the Python project manager [uv].
