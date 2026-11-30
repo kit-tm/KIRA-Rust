@@ -263,7 +263,7 @@ image small-k:
         --local context=. \
         --local dockerfile=docker \
         --opt filename=Dockerfile.supervisord \
-        --opt build-arg:FEATURES="small_buckets,api" \
+        --opt build-arg:FEATURES="small_buckets,api,format-binrw,control-socket" \
         --output "type=image,\"name=$CI_REGISTRY_IMAGE/kirad:$CI_COMMIT_TAG-small-k,$CI_REGISTRY_IMAGE/kirad:small-k\",push=true" \
         --export-cache type=inline \
         --import-cache "type=registry,ref=$CI_REGISTRY_IMAGE/kirad:small-k"

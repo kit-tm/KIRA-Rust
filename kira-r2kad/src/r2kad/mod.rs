@@ -129,6 +129,19 @@ impl<C, const BUCKET_SIZE: usize> Builder<C, BUCKET_SIZE> {
         self
     }
 
+    /// Sets whether key-based routing is installed in the forwarding tier: routes for the
+    /// KeyIPs to the node owning the key.
+    ///
+    /// Packets to KeyIPs are forwarded hop by hop, so key-based routing needs to be enabled
+    /// on all nodes of the network, e.g. for the KeLLy topology discovery.
+    ///
+    /// # Default
+    /// Enabled.
+    pub fn key_routing(mut self, enabled: bool) -> Self {
+        self.pipeline_config.key_routing = enabled;
+        self
+    }
+
     /// Set [NodeId] of protocol instance.
     ///
     /// # Default

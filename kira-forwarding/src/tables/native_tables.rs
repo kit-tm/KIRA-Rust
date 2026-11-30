@@ -28,6 +28,9 @@ use crate::{
         DecapsulationDestination,
         InterfaceId,
         IpPrefixes,
+        KeyAction,
+        KeyEntry,
+        KeySubnet,
         NodeId,
         NodeIdEncapsulationEntry,
         NodeIdForwardingEntry,
@@ -40,6 +43,7 @@ use crate::{
     netlink::ForwardingNetlink,
     tables::{
         AsyncForwardingTables,
+        AsyncKeyTable,
         AsyncNodeIdTable,
         AsyncPathIdTable,
         NodeIdEntry,
@@ -60,6 +64,7 @@ pub struct NativeFwdTables<I> {
 
     node_id_table: HashMap<NodeIdSubnet, NodeIdEntry>,
     path_id_table: HashMap<PathId, PathIdEntry>,
+    key_table: HashMap<KeySubnet, KeyEntry>,
 
     netlink: ForwardingNetlink,
     interface_id_table: HashMap<UnderlayNeighborId, InterfaceId>,
@@ -103,6 +108,7 @@ impl<I> NativeFwdTables<I> {
                 netlink,
                 node_id_table: Default::default(),
                 path_id_table: Default::default(),
+                key_table: Default::default(),
                 interface_id_table: Default::default(),
                 underlay_information_provider: underlay_information,
             },
@@ -405,6 +411,75 @@ fn _pe_record_out_path_id(entry: &PathIdEntry) {
 
     if let Some(out_path_id) = entry.out_path_id() {
         span.record("out_path_id", format!("{out_path_id:X}"));
+    }
+}
+
+impl<I> AsyncKeyTable for NativeFwdTables<I>
+where
+    I: UnderlayInformationProvider<Information = UnderlayNeighborInformation> + Send + Debug,
+    I::Error: Error + 'static,
+{
+    type Error = error::FwdTableError;
+
+    #[tracing::instrument(level = Level::TRACE, target = "native_fwd_table", fields(%entry))]
+    async fn replace(&mut self, entry: KeyEntry) -> Result<(), Self::Error> {
+        let subnet = entry.destination;
+        let previous = self.key_table.get(&subnet);
+        if previous == Some(&entry) {
+            return Ok(());
+        }
+        // a local route can't be replaced by a unicast route and vice versa
+        if previous.is_some_and(|previous| {
+            (previous.action == KeyAction::Local) != (entry.action == KeyAction::Local)
+        }) {
+            self.netlink.delete_key_route(&subnet).await?;
+        }
+
+        match &entry.action {
+            KeyAction::Local => self.netlink.replace_key_local_route(&subnet).await?,
+            KeyAction::Forward { next_hop } => {
+                let neighbor = self
+                    .underlay_information_provider
+                    .get_information(next_hop)
+                    .await
+                    .map_err(|e| error::FwdTableError::UnderlayInformationProviderErr(Box::new(e)))?
+                    .ok_or_else(|| error::FwdTableError::UnknownUnderlayNeighborId(*next_hop))?;
+                let _ = self
+                    .interface_id_table
+                    .insert(*next_hop, neighbor.interface_id);
+                self.netlink
+                    .replace_key_neighbor_route(&subnet, &neighbor)
+                    .await?;
+            }
+            KeyAction::Encapsulate {
+                out_path_id,
+                second_path_id,
+                ..
+            } => {
+                // see the NodeIdEntry: GRE can't carry a second segment
+                if second_path_id.is_some() {
+                    return Err(error::FwdTableError::UnsupportedSecondSegment(
+                        entry.to_string(),
+                    ));
+                }
+                // the route of the PathIP is set up by the NodeIdEntry of the same contact
+                self.netlink
+                    .replace_key_encap_route(&subnet, out_path_id)
+                    .await?;
+            }
+        }
+
+        self.key_table.insert(subnet, entry);
+        Ok(())
+    }
+
+    #[tracing::instrument(level = Level::TRACE, target = "native_fwd_table", fields(%subnet))]
+    async fn remove(&mut self, subnet: &KeySubnet) -> Result<Option<KeyEntry>, Self::Error> {
+        let Some(removed) = self.key_table.remove(subnet) else {
+            return Ok(None);
+        };
+        self.netlink.delete_key_route(subnet).await?;
+        Ok(Some(removed))
     }
 }
 

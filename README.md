@@ -1,18 +1,17 @@
 # KIRA Implementation
 
-This repository collects the different repositories used for the implementation
-of the scalable zero-touch routing architecture [KIRA] in Rust started by
-Moritz Hepp (2022) at the [Institute of Telematics] at [KIT].
-This implementation supplies a routing daemon that provides IPv6 connectivity
-without configuration as well as a [distributed hash table] that can be used to
-provide a simple key-value store to map names to IPv6 addresses.
-The IPv6 addresses are currently randomly generated from the [ULA] address realm
-and are as such _not routable_ on the Internet.
-As [KIRA] is designed to be a routing solution for control planes it deliberately
-uses [ULA]s for now.
+This repository collects the different components used for the implementation of
+the scalable zero-touch routing architecture [KIRA] in Rust started by Moritz
+Hepp (2022) at the [Institute of Telematics] at [KIT]. This implementation
+supplies a [routing daemon](kirad) that provides IPv6 connectivity without
+configuration as well as a [distributed hash table] that can be used to provide
+a simple key-value store to map names to IPv6 addresses. The IPv6 addresses are
+currently randomly generated from the [ULA] address realm and are as such _not
+routable_ on the Internet. As [KIRA] is designed to be a routing solution for
+control planes it deliberately uses [ULA]s for now (they are not routable on the Internet).
 
 ## Implementation Status
-**This implementation is in version 0.0.0 (pre-MVP) and therefore is still work-in-progress in many parts.**
+**This implementation is in version 0.1.0 and therefore is still work-in-progress in many parts.**
 
 For a working example see [DNS-DHT-Example](./examples/dns-4in6-tunnel-example/).
 
@@ -27,6 +26,8 @@ For a working example see [DNS-DHT-Example](./examples/dns-4in6-tunnel-example/)
   routing daemon. Crucially this provides the i/o implementation of R²/KAD.
 - [KIRA Forwarding](kira-forwarding):
   Contains the traits and implementations of the fast forwarding layer of KIRA.
+- [KeLLy](kira-kelly):
+  Contains `kellyd`, the KeLLy link-layer topology discovery running next to `kirad`.
 - [Examples](examples):
   Contains minimal examples of running KIRA in an emulated network using [Containernet].
 
@@ -86,6 +87,48 @@ Running it requires:
 - interfaces with Ethernet framing
 
 The state of the eBPF program can be inspected with `bpftool net show` and `bpftool map dump name PATH_TABLE`.
+
+## Key-Based Routing
+
+Besides NodeIPs (`--node-ip-prefix`, default `fc00::/16`), which are routed *exactly* to the
+node with the NodeId, `kirad` routes *KeyIPs* (`--key-ip-prefix`, default `fcbb::/16`):
+a packet to `fcbb::/16` + a 112-bit key is delivered to the node *owning* the key, i.e., the
+node whose NodeId is closest to the key by the XOR metric, as in KIRA's overlay routing and DHT.
+A packet to the NodeIP of a non-existing node is dropped instead.
+
+Each node derives prefix routes for the KeyIPs from its routing table: for each depth `d`,
+the NodeIds sharing exactly the first `d` bits with the node form a *branch* (the bucket `d`,
+or a subtree of the last bucket's range). Each non-empty branch is routed to one contact in
+it, which is closer to all keys of the branch, and the keys left after the deepest non-empty
+branch get `local` routes, so that sockets bound to `::` receive them. Compared to routes to
+the owners of the keys, packets take about one more overlay hop on average, but the number of
+routes doesn't depend on the bucket size. Keys of empty branches are
+routed like the keys of the other half (the routes are mirrored). Nodes need about 20–30
+routes on average and up to about 150 for 99 % of the nodes; only nodes whose NodeIds share
+unusually long prefixes would need more than 4096 mirrored routes and drop some keys instead
+(see the documentation of
+`kira_r2kad::domain::key_routing`). The routes use the same encapsulation as the routes to
+the contacts.
+
+Key-based routing is enabled by default. `--no-key-routing` (`KIRA_NO_KEY_ROUTING=true`)
+installs no key routes: the node then drops packets to KeyIPs, also those passing through,
+so it has to be set on all nodes or none. KeLLy (`kellyd`) needs it on all nodes and exits on
+a node without it; kiratest ignores `--no-key-routing` together with `--kellyd`.
+
+## Control Interface
+
+`kirad` serves a local control interface on a Unix domain socket (`--control-socket`,
+default `/run/kirad/kirad.sock`; `--no-control-socket` to disable it). It uses one JSON
+object per line, e.g.:
+
+```sh
+echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
+```
+
+Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
+paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
+notifications about changed contacts and underlay neighbors.
+See `kira_r2kad::domain::control` for the message definitions.
 
 ## Cloning the repository
 
@@ -165,10 +208,10 @@ kirad --benchmark-path stats.json --stats-interval 10   # or BENCH_PATH=… STAT
   counters every N seconds, one JSON object per line, for rates over time. It survives a SIGKILL,
   which prevents writing `stats.json`.
 
-In the NeST emulation, set `KIRA_STATS_DIR` to get a file per node and sum them up afterwards:
+In the emulation of [`kira-test`](tests/kira-test), set `KIRA_STATS_DIR` to get a file per node and sum them up afterwards:
 ```sh
 KIRA_STATS_DIR=stats STATS_INTERVAL=5 KIRA_TOPOS="tests/topos/minimal.gml" uv --project=tests/kira-test run pytest
-uv --project=tests/kira-test run python -m kira_nest.stats stats [--json]
+uv --project=tests/kira-test run python -m kira_emu.stats stats [--json]
 ```
 
 ## Development
@@ -189,7 +232,7 @@ You should install the following additional dependencies for development:
 - [`bpftool`](https://github.com/libbpf/bpftool): the counterpart for the SRv6 forwarding,
   used by [`kira-test`] if `KIRA_FORWARDING=srv6` is set.
 
-If you want to contribute to the Python-based emulation powered by [NeST]
+If you want to contribute to the Python-based emulation with network namespaces
 at [`kira-test`](tests/kira-test), you should additionally install the used
 project manager [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
@@ -202,15 +245,15 @@ cargo test --workspace
 ```
 
 Additionally, you can test the `kirad` in network emulation scenarios
-interactively using the _nesttest_ [REPL] or run automatic tests on the provided topology:
+interactively using the _kiratest_ [REPL] or run automatic tests on the provided topology:
 ```sh
-uv --project=./tests/kira-test run nesttest tests/topos/minimal.gml
+uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 KIRA_TOPOS="tests/topos/minimal.gml" uv --project=tests/kira-test run pytest
 ```
 Since the size of the emulated topologies is rather small, you should
 probably build `kirad` with the `small_buckets` feature
 to store less contacts per bucket of the routing table.
-Pytest is doing this automatically but for _nesttest_ you have to build
+Pytest is doing this automatically but for _kiratest_ you have to build
 a binary manually:
 ```sh
 cargo build --features=small_buckets
@@ -228,7 +271,6 @@ More information on the Python-based emulation can be found at [`kira-test`](tes
 [cargo-cross]: https://github.com/cross-rs/cross
 [Docker]: https://www.docker.com/
 [Podman]: https://podman.io/
-[NeST]: https://gitlab.com/nitk-nest/nest
 [REPL]: https://en.wikipedia.org/wiki/Read%E2%80%93eval%E2%80%93print_loop
 
 [^prod_executable_path]: The executable can be found at `target/release/kirad`

@@ -1,5 +1,7 @@
 [workspace]
+
 members = [
+  "kira-kelly",
   "kira-lib",
   "kira-r2kad",
   "kira-forwarding",
@@ -7,7 +9,7 @@ members = [
   "kira-forwarding-ebpf",
   "kirad",
 ]
-default-members = ["kirad", "kira-lib"]
+default-members = ["kirad", "kira-lib", "kira-kelly"]
 resolver = "2"
 
 # Profile which optimizes the compiled binary for performance
@@ -22,6 +24,7 @@ debug = false
 
 
 [workspace.package]
+version = "0.1.0"
 authors = [
   "Moritz Hepp <morith.hepp@student.kit.edu>",
   "Julius Rüberg <julius.rueberg@student.kit.edu>",
@@ -29,7 +32,6 @@ authors = [
   "Paul Seehofer <paul.seehofer@kit.edu>",
   "Roland Bless <roland.bless@kit.edu>",
 ]
-
 homepage = "https://gitlab.kit.edu/kit/tm/telematics/kira/kira-rust"
 edition = "2024"
 license = "MIT"

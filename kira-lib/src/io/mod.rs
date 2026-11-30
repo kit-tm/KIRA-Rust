@@ -28,9 +28,6 @@ pub enum SocketCreationErr {
     /// Failed to bind socket to address.
     #[display("Failed to bind socket to address {_1}")]
     BindFailed(io::Error, SocketAddr),
-    /// Failed to join [`ALL_KIRA_NODES`] multicast address.
-    #[display("Error joining ALL-KIRA-NODES multicast group")]
-    MulticastJoinFailed(io::Error),
 }
 
 /// Utilities for sending and receiving [ProtocolMessages](kira_r2kad::domain::ProtocolMessage)
@@ -52,7 +49,6 @@ pub mod udp {
     use crate::{
         format::ProtocolMessageFormat,
         io::{
-            ALL_KIRA_NODES,
             SocketCreationErr,
             receiver::udp_tokio::UdpReceiver,
             sender::udp_tokio::UdpSender,
@@ -72,6 +68,10 @@ pub mod udp {
     /// *at one receiver* at the time.
     ///
     /// Both count their traffic in the same [MessageStats], see [UdpSender::stats].
+    ///
+    /// The socket joins the [ALL_KIRA_NODES](crate::io::ALL_KIRA_NODES) multicast group
+    /// on no interface yet: call [UdpSender::join_all_kira_nodes] for every interface that
+    /// comes up. So the node can start before any interface is up.
     pub async fn async_channel(
         port: u16,
         format: ProtocolMessageFormat,
@@ -83,9 +83,6 @@ pub mod udp {
         let udp_socket = UdpSocket::bind(socket_addr)
             .await
             .map_err(|e| SocketCreationErr::BindFailed(e, socket_addr))?;
-        udp_socket
-            .join_multicast_v6(&ALL_KIRA_NODES, 0)
-            .map_err(SocketCreationErr::MulticastJoinFailed)?;
         let socket = Arc::new(udp_socket);
         let stats = Arc::new(MessageStats::new());
         let sender = UdpSender::from_socket(

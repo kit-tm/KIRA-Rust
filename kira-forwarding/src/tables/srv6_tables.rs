@@ -52,6 +52,9 @@ use crate::{
         DecapsulationDestination,
         InterfaceId,
         IpPrefixes,
+        KeyAction,
+        KeyEntry,
+        KeySubnet,
         NodeId,
         NodeIdEncapsulationEntry,
         NodeIdForwardingEntry,
@@ -74,6 +77,7 @@ use crate::{
     },
     tables::{
         AsyncForwardingTables,
+        AsyncKeyTable,
         AsyncNodeIdTable,
         AsyncPathIdTable,
         NodeIdEntry,
@@ -94,6 +98,7 @@ use crate::{
 pub struct Srv6FwdTables<I> {
     node_id_table: HashMap<NodeIdSubnet, NodeIdEntry>,
     path_id_table: HashMap<PathId, PathIdEntry>,
+    key_table: HashMap<KeySubnet, KeyEntry>,
 
     routes: RouteNetlink,
     path_table: PathTable,
@@ -177,6 +182,7 @@ impl<I> Srv6FwdTables<I> {
                 drop_events: Some(drop_events),
                 node_id_table: Default::default(),
                 path_id_table: Default::default(),
+                key_table: Default::default(),
                 interface_id_table: Default::default(),
                 underlay_information_provider: underlay_information,
             },
@@ -395,6 +401,70 @@ where
         log::trace!(target: "srv6_fwd_table", "Trying to remove entry from path table: {removed:?}");
         let in_ip = self.routes.ip_prefixes().path_ip(path_id);
         self.path_table.remove(in_ip)?;
+        Ok(Some(removed))
+    }
+}
+
+impl<I> AsyncKeyTable for Srv6FwdTables<I>
+where
+    I: UnderlayInformationProvider<Information = UnderlayNeighborInformation> + Send + Debug,
+    I::Error: Error + 'static,
+{
+    type Error = FwdTableError;
+
+    #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(%entry))]
+    async fn replace(&mut self, entry: KeyEntry) -> Result<(), Self::Error> {
+        let subnet = entry.destination;
+        let previous = self.key_table.get(&subnet);
+        if previous == Some(&entry) {
+            return Ok(());
+        }
+        // a local route can't be replaced by a unicast route and vice versa
+        if previous.is_some_and(|previous| {
+            (previous.action == KeyAction::Local) != (entry.action == KeyAction::Local)
+        }) {
+            self.routes.delete_key_route(&subnet).await?;
+        }
+
+        match &entry.action {
+            KeyAction::Local => self.routes.replace_key_local_route(&subnet).await?,
+            KeyAction::Forward { next_hop } => {
+                let neighbor = self.underlay_information(next_hop).await?;
+                let _ = self
+                    .interface_id_table
+                    .insert(*next_hop, neighbor.interface_id);
+                self.routes
+                    .replace_key_neighbor_route(&subnet, &neighbor)
+                    .await?;
+            }
+            KeyAction::Encapsulate {
+                out_path_id,
+                second_path_id,
+                next_hop,
+            } => {
+                let next_hop = self.underlay_information(next_hop).await?;
+                // as for the NodeIdEntry: the route of the first PathIP comes first
+                self.routes
+                    .replace_via_route(out_path_id, &next_hop)
+                    .await?;
+                let segments: Vec<&PathId> =
+                    std::iter::once(out_path_id).chain(second_path_id).collect();
+                self.routes
+                    .replace_key_seg6_route(&subnet, &segments, next_hop.interface_id)
+                    .await?;
+            }
+        }
+
+        self.key_table.insert(subnet, entry);
+        Ok(())
+    }
+
+    #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(%subnet))]
+    async fn remove(&mut self, subnet: &KeySubnet) -> Result<Option<KeyEntry>, Self::Error> {
+        let Some(removed) = self.key_table.remove(subnet) else {
+            return Ok(None);
+        };
+        self.routes.delete_key_route(subnet).await?;
         Ok(Some(removed))
     }
 }

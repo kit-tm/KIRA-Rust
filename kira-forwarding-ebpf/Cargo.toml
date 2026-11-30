@@ -1,6 +1,6 @@
 [package]
 name = "kira-forwarding-ebpf"
-version = "0.1.0"
+version.workspace = true
 description = "eBPF program of the SRv6-based KIRA fast forwarding"
 license.workspace = true
 authors.workspace = true

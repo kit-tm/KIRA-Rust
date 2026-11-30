@@ -1,6 +1,6 @@
 [package]
 name = "kirad"
-version = "0.1.0"
+version.workspace = true
 description = "A KIRA routing daemon"
 license.workspace = true
 authors.workspace = true
@@ -10,8 +10,10 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["api", "swagger_doc", "format-binrw"]
+default = ["api", "swagger_doc", "format-binrw", "control-socket"]
 api = ["kira-lib/api"]
+# local control interface on a Unix domain socket, e.g., for KeLLy (kellyd)
+control-socket = ["kira-lib/control-socket"]
 swagger_doc = ["kira-lib/swagger_doc"]
 # default routing table bucket size: 3
 small_buckets = []

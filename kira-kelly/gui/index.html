@@ -1,0 +1,963 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KeLLy Topology</title>
+<!--
+  GUI of kellyd, served at / by its REST API. Self-contained (no external resources), as
+  test beds often have no internet access. It uses the endpoints of kellyd
+    POST /kelly/discover, GET /kelly/topology, GET /kelly/stats
+  and, if served through the proxy of kiratest (debug shell command kelly_gui), also
+    GET /emu/names     {"<NodeId>": "<name>"}
+    GET /emu/topology  {"nodes": [...], "links": [["<NodeId>", "<NodeId>"], ...]}
+  to show the names of the nodes and to compare with the emulated topology.
+-->
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #667085; --border: #e3e6eb;
+  --accent: #2563eb; --accent-text: #ffffff; --field: #ffffff;
+  --node: #475467; --node-stroke: #ffffff; --root: #d92d20; --pinned: #f79009;
+  --link: #98a2b3; --calculated: #2e90fa; --reported: #12b76a;
+  --missing: #f04438; --false: #c11574; --highlight: #2563eb; --canvas: #fbfbfc;
+  --queried: #7a5af8; --requeried: #dd2590;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1115; --panel: #171a21; --text: #e6e8ee; --muted: #98a2b3; --border: #2a2f3a;
+    --accent: #4f8cff; --accent-text: #0b1020; --field: #10131a;
+    --node: #b4bccc; --node-stroke: #171a21; --root: #ff6b5e; --pinned: #fdb022;
+    --link: #4b5363; --calculated: #53b1fd; --reported: #32d583;
+    --missing: #f97066; --false: #f670c7; --highlight: #7aa7ff; --canvas: #12151b;
+    --queried: #9b8afb; --requeried: #f670c7;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1115; --panel: #171a21; --text: #e6e8ee; --muted: #98a2b3; --border: #2a2f3a;
+  --accent: #4f8cff; --accent-text: #0b1020; --field: #10131a;
+  --node: #b4bccc; --node-stroke: #171a21; --root: #ff6b5e; --pinned: #fdb022;
+  --link: #4b5363; --calculated: #53b1fd; --reported: #32d583;
+  --missing: #f97066; --false: #f670c7; --highlight: #7aa7ff; --canvas: #12151b;
+  --queried: #9b8afb; --requeried: #f670c7;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  display: flex; overflow: hidden;
+}
+aside {
+  width: 320px; flex: none; height: 100%; overflow-y: auto;
+  background: var(--panel); border-right: 1px solid var(--border); padding: 14px 16px 24px;
+}
+main { flex: 1; position: relative; min-width: 0; }
+canvas { display: block; width: 100%; height: 100%; background: var(--canvas); touch-action: none; }
+h1 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
+h2 {
+  font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+  margin: 18px 0 8px; font-weight: 600;
+}
+.sub { color: var(--muted); margin-top: 2px; word-break: break-all; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.discovering { background: var(--pinned); animation: pulse 1s infinite; }
+.dot.monitoring { background: var(--reported); }
+.dot.error { background: var(--missing); }
+@keyframes pulse { 50% { opacity: .3; } }
+.row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.row label { flex: 1; }
+select, input[type=number], input[type=search] {
+  background: var(--field); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 6px; font: inherit;
+}
+input[type=number] { width: 64px; }
+input[type=search] { width: 100%; }
+button {
+  font: inherit; border: 1px solid var(--border); background: var(--field); color: var(--text);
+  border-radius: 6px; padding: 5px 10px; cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); width: 100%; padding: 7px; font-weight: 600; }
+.buttons { display: flex; gap: 6px; flex-wrap: wrap; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 2px 0; vertical-align: top; }
+td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.msg { margin-top: 8px; color: var(--muted); min-height: 1.4em; word-break: break-word; }
+.msg.error { color: var(--missing); }
+.legend div { display: flex; align-items: center; gap: 8px; margin: 3px 0; }
+.swatch { width: 26px; height: 0; border-top: 2px solid; flex: none; }
+.swatch.dashed { border-top-style: dashed; }
+.swatch.dotted { border-top-style: dotted; border-top-width: 3px; }
+.ndot { width: 10px; height: 10px; border-radius: 50%; flex: none; margin: 0 8px; }
+.ok { color: var(--reported); } .bad { color: var(--missing); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
+#neighbors { max-height: 220px; overflow-y: auto; }
+#neighbors a { color: var(--accent); cursor: pointer; text-decoration: none; }
+#hint {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); pointer-events: none; font-size: 14px; text-align: center; padding: 24px;
+}
+#tooltip {
+  position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; box-shadow: 0 4px 14px rgba(0,0,0,.15); display: none;
+  max-width: 340px;
+}
+#toggle-panel { display: none; }
+@media (max-width: 720px) {
+  body { flex-direction: column; }
+  aside { width: 100%; height: auto; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--border); }
+  aside.collapsed > :not(header) { display: none; }
+  #toggle-panel { display: inline-block; margin-left: auto; }
+  main { flex: 1; min-height: 0; }
+}
+</style>
+</head>
+<body>
+<aside id="panel">
+  <header>
+    <h1><span class="dot" id="status-dot"></span>KeLLy topology
+      <button id="toggle-panel" title="Show or hide the panel">☰</button></h1>
+    <div class="sub" id="root">connecting …</div>
+    <div class="sub mono" id="root-ip"></div>
+  </header>
+
+  <h2>Discovery</h2>
+  <div class="row"><label for="completion">Link completion</label>
+    <select id="completion">
+      <option value="0">0 · none</option>
+      <option value="1">1 · stage 1</option>
+      <option value="2" selected>2 · stages 1–2</option>
+      <option value="3">3 · brute force</option>
+    </select></div>
+  <div class="row"><label for="requery" title="Rounds of queries to the nodes whose links are still missing after the link completion. Empty: until no such node is left, 0: none.">Re-query rounds</label><input type="number" id="requery" min="0" placeholder="all"></div>
+  <div class="row"><label for="monitor">Monitor afterwards</label><input type="checkbox" id="monitor"></div>
+  <button class="primary" id="discover">Discover topology</button>
+  <div class="msg" id="message"></div>
+
+  <h2>View</h2>
+  <div class="row"><label for="refresh">Auto-refresh</label>
+    <select id="refresh">
+      <option value="0">off</option><option value="1000">1 s</option>
+      <option value="2000" selected>2 s</option><option value="5000">5 s</option><option value="10000">10 s</option>
+    </select></div>
+  <div class="row" id="compare-row" hidden><label for="compare">Compare with emulated topology</label><input type="checkbox" id="compare" checked></div>
+  <div class="row"><label for="show-queried" title="Mark the nodes whose routing tables were received">Mark queried nodes</label><input type="checkbox" id="show-queried" checked></div>
+  <div class="row"><label for="labels">Labels</label>
+    <select id="labels"><option value="auto" selected>when zoomed in</option><option value="all">all</option><option value="none">none</option></select></div>
+  <div class="row"><input type="search" id="search" placeholder="Find node by name, NodeId prefix or NodeIP (/)"></div>
+  <div class="buttons"><button id="fit">Fit</button><button id="unpin">Unpin all</button><button id="relayout">Re-layout</button></div>
+
+  <h2>Topology</h2>
+  <table id="summary"></table>
+
+  <div id="selection-box" hidden>
+    <h2>Selected node</h2>
+    <div class="mono" id="sel-id"></div>
+    <div class="mono sub" id="sel-ip" title="NodeIP"></div>
+    <table id="sel-table"></table>
+    <div id="neighbors"></div>
+  </div>
+
+  <h2>Discovery statistics</h2>
+  <table id="dstats"><tr><td class="sub">no discovery yet</td></tr></table>
+
+  <h2>Monitoring</h2>
+  <table id="mstats"></table>
+
+  <h2>Legend</h2>
+  <div class="legend" id="legend">
+    <div><span class="swatch" style="border-color:var(--link)"></span>discovered (source route)</div>
+    <div><span class="swatch dashed" style="border-color:var(--calculated)"></span>calculated (link completion)</div>
+    <div><span class="swatch" style="border-color:var(--reported)"></span>reported (topology update)</div>
+    <div class="cmp" hidden><span class="swatch dotted" style="border-color:var(--missing)"></span>missing (emulated, not found)</div>
+    <div class="cmp" hidden><span class="swatch" style="border-color:var(--false);border-top-width:3px"></span>false (found, not emulated)</div>
+    <div><span class="ndot" style="background:var(--root)"></span>this node (root of the discovery)</div>
+    <div class="qry"><span class="ndot" style="background:var(--queried)"></span>queried in the ID space walk</div>
+    <div class="qry"><span class="ndot" style="background:var(--requeried)"></span>re-queried for missing links</div>
+    <div class="qry"><span class="ndot" style="background:var(--node);box-shadow:0 0 0 2px var(--requeried)"></span>re-queried, no answer</div>
+    <div class="cmp" hidden><span class="ndot" style="border:2px solid var(--missing)"></span>node not discovered</div>
+    <div><span class="ndot" style="background:var(--node);box-shadow:0 0 0 2px var(--pinned)"></span>pinned (double-click to release)</div>
+  </div>
+
+  <h2>Export</h2>
+  <div class="buttons"><button id="export-gml">GML</button><button id="export-json">JSON</button><button id="export-png">PNG</button></div>
+</aside>
+
+<main>
+  <canvas id="canvas"></canvas>
+  <div id="hint">connecting to kellyd …</div>
+  <div id="tooltip"></div>
+</main>
+
+<script>
+"use strict";
+
+// ---------- state ----------
+const $ = (id) => document.getElementById(id);
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+
+const state = {
+  root: null,            // NodeId of the node kellyd runs on
+  nodeIpPrefix: null,    // first 16 bits of the NodeIPs as 4 hex digits
+  queried: new Set(),    // NodeIds whose routing tables were received
+  requeried: new Set(),  // NodeIds queried for their missing links
+  topology: null,        // last TopologyView
+  stats: null,           // last StatsView
+  names: {},             // NodeId -> name (kiratest only)
+  reference: null,       // emulated topology (kiratest only)
+  nodes: new Map(),      // NodeId -> {id, x, y, vx, vy, fx, fy, degree, missing}
+  links: [],             // {a, b, source, target, kind}: kind = origin | "missing" | "false"
+  adjacency: new Map(),  // NodeId -> [{other, kind}]
+  view: { x: 0, y: 0, k: 1 },
+  selected: null,
+  hovered: null,
+  alpha: 0,
+  fitted: false,
+  discovering: false,
+};
+
+const shortId = (id) => id.slice(0, 8);
+const label = (id) => state.names[id] || shortId(id);
+const compareOn = () => state.reference !== null && $("compare").checked;
+
+// The prefix as kellyd displays it, e.g. "fc00::/16", as 4 hex digits.
+function prefixBits(prefix) {
+  const address = String(prefix).split("/")[0];
+  const first = address.startsWith("::") ? "0" : address.split(":")[0];
+  return first.padStart(4, "0");
+}
+// The NodeIP of a node: the prefix followed by the 112 bits of the NodeId (RFC 5952 form).
+function nodeIp(id) {
+  if (!state.nodeIpPrefix || !/^[0-9a-f]{28}$/.test(id)) return null;
+  const groups = (state.nodeIpPrefix + id).match(/.{4}/g).map((g) => g.replace(/^0+(?=.)/, ""));
+  let best = -1, bestLength = 1;
+  for (let i = 0; i < 8;) {
+    let j = i;
+    while (j < 8 && groups[j] === "0") j++;
+    if (j - i > bestLength) { best = i; bestLength = j - i; }
+    i = j === i ? i + 1 : j;
+  }
+  if (best < 0) return groups.join(":");
+  return groups.slice(0, best).join(":") + "::" + groups.slice(best + bestLength).join(":");
+}
+// Parses an IPv6 address into 32 hex digits, or null.
+function ipv6Hex(text) {
+  const parts = text.split("::");
+  if (parts.length > 2) return null;
+  const split = (p) => (p ? p.split(":") : []);
+  const head = split(parts[0]), tail = parts.length === 2 ? split(parts[1]) : [];
+  const missing = 8 - head.length - tail.length;
+  if (missing < 0 || (parts.length === 1 && missing !== 0)) return null;
+  const groups = [...head, ...Array(missing).fill("0"), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map((g) => g.padStart(4, "0")).join("");
+}
+// "walk", "requeried", "silent" (re-queried without answer) or null
+function queryRole(id) {
+  if (state.requeried.has(id)) return state.queried.has(id) ? "requeried" : "silent";
+  return state.queried.has(id) ? "walk" : null;
+}
+const QUERY_ROLE = { walk: "ID space walk", requeried: "re-queried for missing links", silent: "re-queried, no answer" };
+
+// ---------- REST ----------
+async function request(path, options = {}) {
+  const response = await fetch(path, options);
+  const text = await response.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (_) { /* plain text */ }
+  return { ok: response.ok, status: response.status, json, text };
+}
+
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [stats, reference] = await Promise.all([
+      request("/kelly/stats"),
+      state.reference !== null || !state.namesTried ? request("/emu/topology").catch(() => null) : null,
+    ]);
+    // the topology exists after the first discovery (404 before)
+    const topology = stats.ok && stats.json && stats.json.discovery
+      ? await request("/kelly/topology")
+      : { ok: false, status: 404 };
+    if (!state.namesTried) {
+      state.namesTried = true;
+      const names = await request("/emu/names").catch(() => null);
+      if (names && names.ok && names.json) state.names = names.json;
+    }
+    if (stats.ok && stats.json) {
+      state.stats = stats.json;
+      state.root = stats.json.root;
+      if (stats.json.node_ip_prefix) state.nodeIpPrefix = prefixBits(stats.json.node_ip_prefix);
+    } else {
+      setStatus("error", `kellyd unavailable (HTTP ${stats.status})`);
+    }
+    if (reference && reference.ok && reference.json) {
+      state.reference = reference.json;
+      $("compare-row").hidden = false;
+      document.querySelectorAll(".legend .cmp").forEach((e) => (e.hidden = false));
+    }
+    if (topology.ok && topology.json) {
+      setTopology(topology.json);
+    } else if (topology.status === 404) {
+      state.topology = null;
+      state.queried = new Set();
+      state.requeried = new Set();
+    }
+    rebuild();
+    renderPanel();
+  } catch (e) {
+    setStatus("error", "kellyd unreachable: " + e.message);
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function discover() {
+  const params = new URLSearchParams({
+    completion: $("completion").value,
+    monitor: String($("monitor").checked),
+  });
+  // without a limit, kellyd queries the nodes with missing links until none is left
+  const rounds = parseInt($("requery").value, 10);
+  if (Number.isFinite(rounds)) params.set("requery", String(Math.max(0, rounds)));
+  state.discovering = true;
+  $("discover").disabled = true;
+  message("Discovering … (the answer comes when the discovery is complete)");
+  renderPanel();
+  const started = performance.now();
+  try {
+    const result = await request("/kelly/discover?" + params, { method: "POST" });
+    if (result.ok && result.json) {
+      setTopology(result.json);
+      const s = result.json.stats;
+      message(`Discovered ${result.json.nodes.length} nodes and ${result.json.links.length} links in `
+        + `${((performance.now() - started) / 1000).toFixed(1)} s, querying ${s.queried_nodes} nodes.`);
+      state.fitted = false;
+      rebuild();
+    } else {
+      message(`Discovery failed (HTTP ${result.status}): ${result.text || "no answer"}`, true);
+    }
+  } catch (e) {
+    message("Discovery failed: " + e.message, true);
+  } finally {
+    state.discovering = false;
+    $("discover").disabled = false;
+    await refresh();
+  }
+}
+
+function message(text, error = false) {
+  $("message").textContent = text;
+  $("message").classList.toggle("error", error);
+}
+
+function setStatus(kind, text) {
+  $("status-dot").className = "dot " + kind;
+  if (text) $("root").textContent = text;
+  $("root-ip").textContent = state.root ? nodeIp(state.root) || "" : "";
+}
+
+function setTopology(topology) {
+  state.topology = topology;
+  state.queried = new Set(topology.queried || []);
+  state.requeried = new Set(topology.requeried || []);
+  if (topology.node_ip_prefix) state.nodeIpPrefix = prefixBits(topology.node_ip_prefix);
+}
+
+// ---------- graph model ----------
+function rebuild() {
+  const topology = state.topology;
+  const compare = compareOn();
+  const ids = new Set(topology ? topology.nodes : []);
+  const key = (a, b) => (a < b ? a + "|" + b : b + "|" + a);
+
+  const links = new Map();
+  if (topology) {
+    for (const l of topology.links) links.set(key(l.a, l.b), { a: l.a, b: l.b, kind: l.origin });
+  }
+  const missingNodes = new Set();
+  if (compare) {
+    const reference = new Set();
+    for (const [a, b] of state.reference.links) {
+      const k = key(a, b);
+      reference.add(k);
+      if (!links.has(k)) links.set(k, { a, b, kind: "missing" });
+    }
+    for (const link of links.values()) {
+      if (link.kind !== "missing" && !reference.has(key(link.a, link.b))) link.kind = "false";
+    }
+    for (const id of state.reference.nodes) {
+      if (!ids.has(id)) { missingNodes.add(id); ids.add(id); }
+    }
+  }
+  if (state.root && (ids.size > 0 || topology)) ids.add(state.root);
+
+  // keep the positions of known nodes, place new ones next to a known neighbor
+  const adjacency = new Map([...ids].map((id) => [id, []]));
+  for (const link of links.values()) {
+    if (!adjacency.has(link.a) || !adjacency.has(link.b)) continue;
+    adjacency.get(link.a).push({ other: link.b, kind: link.kind });
+    adjacency.get(link.b).push({ other: link.a, kind: link.kind });
+  }
+  let added = 0;
+  for (const id of state.nodes.keys()) if (!ids.has(id)) state.nodes.delete(id);
+  const pending = [...ids].filter((id) => !state.nodes.has(id));
+  // breadth first from placed nodes, so new nodes appear next to their neighbors
+  for (let round = 0; pending.length && round < 4; round++) {
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const id = pending[i];
+      const anchor = adjacency.get(id).map((n) => state.nodes.get(n.other)).find(Boolean);
+      if (!anchor && state.nodes.size > 0 && round < 3) continue;
+      const base = anchor || { x: 0, y: 0 };
+      const angle = Math.random() * 2 * Math.PI, radius = anchor ? 20 : 30 * Math.sqrt(added + 1);
+      state.nodes.set(id, { id, x: base.x + radius * Math.cos(angle), y: base.y + radius * Math.sin(angle),
+        vx: 0, vy: 0, fx: null, fy: null });
+      pending.splice(i, 1);
+      added++;
+    }
+  }
+  for (const node of state.nodes.values()) {
+    node.degree = adjacency.get(node.id).filter((n) => n.kind !== "missing").length;
+    node.missing = missingNodes.has(node.id);
+  }
+  state.adjacency = adjacency;
+  state.links = [...links.values()]
+    .filter((l) => state.nodes.has(l.a) && state.nodes.has(l.b))
+    .map((l) => ({ ...l, source: state.nodes.get(l.a), target: state.nodes.get(l.b) }));
+  if (state.selected && !state.nodes.has(state.selected)) state.selected = null;
+  if (added > 0 || state.alpha < 0.05) reheat(added > 0 ? 1 : 0.3);
+  $("hint").style.display = state.nodes.size > 1 ? "none" : "flex";
+  $("hint").textContent = state.stats
+    ? (state.discovering ? "discovering …" : "No topology discovered yet: start a discovery.")
+    : "connecting to kellyd …";
+}
+
+// ---------- force layout (velocity Verlet as in d3-force, Barnes-Hut repulsion) ----------
+const LINK_DISTANCE = 34, CHARGE = -70, THETA2 = 0.81, GRAVITY = 0.04, VELOCITY_DECAY = 0.4;
+const ALPHA_MIN = 0.002, ALPHA_DECAY = 1 - Math.pow(ALPHA_MIN, 1 / 300);
+let alphaTarget = 0;
+
+function reheat(alpha) { state.alpha = Math.max(state.alpha, alpha); }
+
+function buildQuadtree(nodes) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const n of nodes) { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); }
+  const size = Math.max(x1 - x0, y1 - y0, 1);
+  const root = { x0, y0, size, mass: 0, cx: 0, cy: 0, node: null, children: null };
+  for (const n of nodes) insert(root, n, 0);
+  return root;
+}
+
+function insert(cell, n, depth) {
+  // accumulate the center of mass on the way down
+  cell.cx = (cell.cx * cell.mass + n.x) / (cell.mass + 1);
+  cell.cy = (cell.cy * cell.mass + n.y) / (cell.mass + 1);
+  cell.mass++;
+  if (cell.mass === 1) { cell.node = n; return; }
+  if (depth > 40) return; // coincident nodes
+  if (!cell.children) {
+    cell.children = [null, null, null, null];
+    const old = cell.node;
+    cell.node = null;
+    if (old) insertChild(cell, old, depth);
+  }
+  insertChild(cell, n, depth);
+}
+
+function insertChild(cell, n, depth) {
+  const half = cell.size / 2;
+  const i = (n.x >= cell.x0 + half ? 1 : 0) + (n.y >= cell.y0 + half ? 2 : 0);
+  if (!cell.children[i]) {
+    cell.children[i] = { x0: cell.x0 + (i & 1 ? half : 0), y0: cell.y0 + (i & 2 ? half : 0), size: half,
+      mass: 0, cx: 0, cy: 0, node: null, children: null };
+  }
+  insert(cell.children[i], n, depth + 1);
+}
+
+function repel(cell, n, alpha) {
+  if (!cell || cell.mass === 0 || cell.node === n && cell.mass === 1) return;
+  let dx = cell.cx - n.x, dy = cell.cy - n.y;
+  let d2 = dx * dx + dy * dy;
+  if (cell.children && cell.size * cell.size / THETA2 > d2) {
+    for (const child of cell.children) repel(child, n, alpha);
+    return;
+  }
+  const mass = cell.node === n ? cell.mass - 1 : cell.mass;
+  if (mass <= 0) return;
+  if (d2 < 1) { dx = (Math.random() - 0.5) * 1e-3; dy = (Math.random() - 0.5) * 1e-3; d2 = Math.max(d2, 1); }
+  const w = CHARGE * alpha * mass / d2;
+  n.vx += dx * w;
+  n.vy += dy * w;
+}
+
+function tick() {
+  const nodes = [...state.nodes.values()];
+  if (nodes.length === 0) return;
+  state.alpha += (alphaTarget - state.alpha) * ALPHA_DECAY;
+  const alpha = state.alpha;
+
+  for (const link of state.links) {
+    const s = link.source, t = link.target;
+    let x = t.x + t.vx - s.x - s.vx || 1e-3, y = t.y + t.vy - s.y - s.vy || 1e-3;
+    const l = Math.sqrt(x * x + y * y);
+    const ds = Math.max(s.degree, 1), dt = Math.max(t.degree, 1);
+    const strength = 1 / Math.min(ds, dt);
+    const k = (l - LINK_DISTANCE) / l * alpha * strength;
+    x *= k; y *= k;
+    const bias = ds / (ds + dt);
+    t.vx -= x * bias; t.vy -= y * bias;
+    s.vx += x * (1 - bias); s.vy += y * (1 - bias);
+  }
+  const tree = buildQuadtree(nodes);
+  for (const n of nodes) {
+    repel(tree, n, alpha);
+    n.vx -= n.x * GRAVITY * alpha;
+    n.vy -= n.y * GRAVITY * alpha;
+  }
+  for (const n of nodes) {
+    if (n.fx !== null) { n.x = n.fx; n.y = n.fy; n.vx = n.vy = 0; continue; }
+    n.vx *= 1 - VELOCITY_DECAY; n.vy *= 1 - VELOCITY_DECAY;
+    n.x += n.vx; n.y += n.vy;
+  }
+}
+
+// ---------- rendering ----------
+let colors = {};
+function readColors() {
+  const style = getComputedStyle(document.documentElement);
+  for (const name of ["node", "node-stroke", "root", "pinned", "link", "calculated", "reported",
+    "missing", "false", "highlight", "text", "muted", "canvas", "panel", "queried", "requeried"]) {
+    colors[name] = style.getPropertyValue("--" + name).trim();
+  }
+}
+
+const LINK_STYLE = {
+  discovered: { color: "link", width: 1.2, dash: [] },
+  calculated: { color: "calculated", width: 1.4, dash: [5, 4] },
+  reported: { color: "reported", width: 1.6, dash: [] },
+  missing: { color: "missing", width: 1.6, dash: [2, 4] },
+  false: { color: "false", width: 2.6, dash: [] },
+};
+
+function radius(n) { return 3.5 + Math.sqrt(n.degree || 0) * 1.6; }
+
+let canvasSize = null;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.round(rect.width * dpr));
+  canvas.height = Math.max(1, Math.round(rect.height * dpr));
+  // keep the center of the view: the world origin starts in the middle
+  const [w, h] = canvasSize || [0, 0];
+  state.view.x += (rect.width - w) / 2;
+  state.view.y += (rect.height - h) / 2;
+  canvasSize = [rect.width, rect.height];
+}
+
+function toScreen(x, y) {
+  return [x * state.view.k + state.view.x, y * state.view.k + state.view.y];
+}
+function toWorld(sx, sy) {
+  return [(sx - state.view.x) / state.view.k, (sy - state.view.y) / state.view.k];
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const { x, y, k } = state.view;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(dpr * k, 0, 0, dpr * k, dpr * x, dpr * y);
+
+  const focus = state.selected || state.hovered;
+  const neighbors = new Set(focus ? state.adjacency.get(focus)?.map((n) => n.other) ?? [] : []);
+  const dim = focus !== null;
+
+  // links, batched per style
+  for (const [kind, style] of Object.entries(LINK_STYLE)) {
+    ctx.beginPath();
+    let any = false;
+    for (const l of state.links) {
+      if (l.kind !== kind) continue;
+      ctx.moveTo(l.source.x, l.source.y);
+      ctx.lineTo(l.target.x, l.target.y);
+      any = true;
+    }
+    if (!any) continue;
+    ctx.strokeStyle = colors[style.color];
+    ctx.globalAlpha = dim ? 0.25 : (kind === "discovered" ? 0.8 : 1);
+    ctx.lineWidth = style.width / Math.sqrt(k);
+    ctx.setLineDash(style.dash.map((d) => d / k));
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  if (focus) {
+    for (const l of state.links) {
+      if (l.a !== focus && l.b !== focus) continue;
+      const style = LINK_STYLE[l.kind] || LINK_STYLE.discovered;
+      ctx.beginPath();
+      ctx.moveTo(l.source.x, l.source.y);
+      ctx.lineTo(l.target.x, l.target.y);
+      ctx.strokeStyle = l.kind === "discovered" ? colors.highlight : colors[style.color];
+      ctx.lineWidth = (style.width + 1) / Math.sqrt(k);
+      ctx.setLineDash(style.dash.map((d) => d / k));
+      ctx.stroke();
+    }
+  }
+  ctx.setLineDash([]);
+
+  // nodes
+  const strokeWidth = 1.2 / k;
+  const markQueried = $("show-queried").checked;
+  for (const n of state.nodes.values()) {
+    const role = markQueried ? queryRole(n.id) : null;
+    const r = radius(n);
+    const faded = dim && n.id !== focus && !neighbors.has(n.id);
+    ctx.globalAlpha = faded ? 0.3 : 1;
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, r, 0, 2 * Math.PI);
+    if (n.missing) {
+      ctx.fillStyle = colors.canvas;
+      ctx.fill();
+      ctx.strokeStyle = colors.missing;
+      ctx.lineWidth = 2 / k;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = n.id === state.root ? colors.root
+        : n.id === focus || neighbors.has(n.id) ? colors.highlight
+        : role === "walk" ? colors.queried : role === "requeried" ? colors.requeried : colors.node;
+      ctx.fill();
+      ctx.strokeStyle = colors["node-stroke"];
+      ctx.lineWidth = strokeWidth;
+      ctx.stroke();
+    }
+    if (role === "silent") {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 1.5 / k, 0, 2 * Math.PI);
+      ctx.strokeStyle = colors.requeried;
+      ctx.lineWidth = 2 / k;
+      ctx.stroke();
+    }
+    if (n.fx !== null) {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 2.5 / k, 0, 2 * Math.PI);
+      ctx.strokeStyle = colors.pinned;
+      ctx.lineWidth = 2 / k;
+      ctx.stroke();
+    }
+    if (n.id === state.selected) {
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 5 / k, 0, 2 * Math.PI);
+      ctx.strokeStyle = colors.highlight;
+      ctx.lineWidth = 2 / k;
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  // labels in screen space, so they stay crisp
+  const mode = $("labels").value;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  for (const n of state.nodes.values()) {
+    const important = n.id === focus || neighbors.has(n.id) || n.id === state.root;
+    const show = mode === "all" || (mode === "auto" && (k > 1.6 || state.nodes.size <= 40)) || (mode !== "none" && important);
+    if (!show) continue;
+    const [sx, sy] = toScreen(n.x, n.y);
+    const text = label(n.id);
+    const ox = sx + radius(n) * k + 4;
+    ctx.strokeStyle = colors.canvas;
+    ctx.lineWidth = 3;
+    ctx.strokeText(text, ox, sy);
+    ctx.fillStyle = important ? colors.text : colors.muted;
+    ctx.fillText(text, ox, sy);
+  }
+}
+
+function frame() {
+  if (state.alpha > ALPHA_MIN || alphaTarget > 0) {
+    const steps = state.nodes.size < 400 ? 2 : 1;
+    for (let i = 0; i < steps; i++) tick();
+    if (!state.fitted && state.alpha < 0.3 && state.nodes.size > 1) { fit(); state.fitted = true; }
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+function fit() {
+  const nodes = [...state.nodes.values()];
+  if (nodes.length === 0) return;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const n of nodes) { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); }
+  const rect = canvas.getBoundingClientRect();
+  const pad = 40;
+  const k = Math.min((rect.width - 2 * pad) / Math.max(x1 - x0, 1), (rect.height - 2 * pad) / Math.max(y1 - y0, 1), 4);
+  state.view.k = Math.max(k, 0.02);
+  state.view.x = rect.width / 2 - (x0 + x1) / 2 * state.view.k;
+  state.view.y = rect.height / 2 - (y0 + y1) / 2 * state.view.k;
+}
+
+function center(n) {
+  const rect = canvas.getBoundingClientRect();
+  state.view.k = Math.max(state.view.k, 1.5);
+  state.view.x = rect.width / 2 - n.x * state.view.k;
+  state.view.y = rect.height / 2 - n.y * state.view.k;
+}
+
+// ---------- panel ----------
+function row(name, value, cls = "") {
+  return `<tr><td>${name}</td><td class="${cls}">${value}</td></tr>`;
+}
+const fmt = (n) => (typeof n === "number" ? n.toLocaleString() : n ?? "–");
+const escape = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function renderPanel() {
+  const stats = state.stats, topology = state.topology;
+  if (stats) {
+    const kind = state.discovering || stats.discovering ? "discovering" : (stats.monitoring.relays > 0 ? "monitoring" : "");
+    setStatus(kind, `${state.names[stats.root] ? state.names[stats.root] + " · " : ""}${stats.root}`);
+  }
+
+  const counts = { discovered: 0, calculated: 0, reported: 0, missing: 0, false: 0 };
+  for (const l of state.links) counts[l.kind] = (counts[l.kind] || 0) + 1;
+  let html = "";
+  if (topology) {
+    html += row("Nodes", fmt(topology.nodes.length));
+    html += row("Links", fmt(topology.links.length));
+    html += row("· discovered", fmt(counts.discovered));
+    html += row("· calculated", fmt(counts.calculated));
+    if (counts.reported) html += row("· reported", fmt(counts.reported));
+    html += row("All nodes guaranteed", topology.all_nodes ? "yes" : `no (${topology.uncovered.length} ranges uncovered)`, topology.all_nodes ? "ok" : "bad");
+    html += row("Nodes with missing links", fmt(topology.incomplete_nodes), topology.incomplete_nodes ? "bad" : "");
+    if (topology.unverified_nodes) {
+      html += row("Nodes of unknown degree", fmt(topology.unverified_nodes), "bad");
+    }
+  } else {
+    html += row("Nodes", "–");
+  }
+  if (compareOn()) {
+    const missingNodes = [...state.nodes.values()].filter((n) => n.missing).length;
+    html += row("Emulated nodes / links", `${fmt(state.reference.nodes.length)} / ${fmt(state.reference.links.length)}`);
+    html += row("Nodes not discovered", fmt(missingNodes), missingNodes ? "bad" : "ok");
+    html += row("Links missing", fmt(counts.missing), counts.missing ? "bad" : "ok");
+    html += row("False links", fmt(counts.false), counts.false ? "bad" : "ok");
+  }
+  $("summary").innerHTML = html;
+
+  if (topology) {
+    const s = topology.stats;
+    const n = Math.max(topology.nodes.length, 1);
+    const silent = [...state.requeried].filter((id) => !state.queried.has(id)).length;
+    $("dstats").innerHTML = row("Queried nodes", `${fmt(s.queried_nodes)} (${(100 * s.queried_nodes / n).toFixed(1)} %)`)
+      + row("Queries sent", fmt(s.queries_sent))
+      + row("Answer bytes", fmt(s.answer_bytes))
+      + row("Iterations", fmt(s.iterations))
+      + row("ID space walks", fmt(s.walks))
+      + row("Calculated links", fmt(s.calculated_links))
+      + row("Re-queries", `${fmt(s.requeries)} in ${fmt(s.requery_rounds ?? 0)} rounds`)
+      + (silent ? row("· without answer", fmt(silent), "bad") : "")
+      + row("Duration", `${(s.duration_ms / 1000).toFixed(2)} s`);
+  }
+  if (stats) {
+    $("mstats").innerHTML = row("Relays", fmt(stats.monitoring.relays))
+      + row("Updates received", fmt(stats.monitoring.updates))
+      + row("Monitors registered here", fmt(stats.monitors))
+      + row("Link parameters known", fmt(stats.known_params))
+      + row("Contacts in discovery range", fmt(stats.range_contacts));
+  }
+  renderSelection();
+}
+
+function renderSelection() {
+  const id = state.selected;
+  $("selection-box").hidden = !id;
+  if (!id) return;
+  const node = state.nodes.get(id);
+  const adjacent = state.adjacency.get(id) || [];
+  $("sel-id").textContent = id;
+  $("sel-ip").textContent = nodeIp(id) || "";
+  let html = "";
+  if (state.names[id]) html += row("Name", escape(state.names[id]));
+  html += row("Degree", fmt(node.degree));
+  if (state.topology && !node.missing) {
+    const role = queryRole(id);
+    html += row("Queried", role ? QUERY_ROLE[role] : "no", role === "silent" ? "bad" : "");
+  }
+  if (id === state.root) html += row("Role", "root of the discovery");
+  if (node.missing) html += row("Status", "not discovered", "bad");
+  $("sel-table").innerHTML = html;
+  $("neighbors").innerHTML = adjacent
+    .slice().sort((p, q) => label(p.other).localeCompare(label(q.other), undefined, { numeric: true }))
+    .map((n) => `<div class="row"><a data-id="${n.other}">${escape(label(n.other))}</a><span class="sub">${n.kind}</span></div>`)
+    .join("");
+}
+
+function select(id, centerOn = false) {
+  state.selected = id;
+  renderSelection();
+  if (id && centerOn) center(state.nodes.get(id));
+}
+
+// ---------- interaction ----------
+function nodeAt(sx, sy) {
+  const [wx, wy] = toWorld(sx, sy);
+  let best = null, bestD = Infinity;
+  for (const n of state.nodes.values()) {
+    const d = Math.hypot(n.x - wx, n.y - wy);
+    const reach = radius(n) + 5 / state.view.k;
+    if (d < reach && d < bestD) { best = n; bestD = d; }
+  }
+  return best;
+}
+
+let drag = null; // {node} or {pan: [sx, sy, vx, vy]}
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  const n = nodeAt(e.offsetX, e.offsetY);
+  drag = n ? { node: n, moved: false, sx: e.offsetX, sy: e.offsetY }
+    : { pan: [e.offsetX, e.offsetY, state.view.x, state.view.y], moved: false };
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (drag && drag.node) {
+    if (Math.hypot(e.offsetX - drag.sx, e.offsetY - drag.sy) > 3) drag.moved = true;
+    if (drag.moved) {
+      const [wx, wy] = toWorld(e.offsetX, e.offsetY);
+      drag.node.fx = wx; drag.node.fy = wy;
+      alphaTarget = 0.2; reheat(0.2);
+    }
+  } else if (drag && drag.pan) {
+    const [sx, sy, vx, vy] = drag.pan;
+    if (Math.hypot(e.offsetX - sx, e.offsetY - sy) > 3) drag.moved = true;
+    state.view.x = vx + e.offsetX - sx;
+    state.view.y = vy + e.offsetY - sy;
+  } else {
+    const n = nodeAt(e.offsetX, e.offsetY);
+    state.hovered = n ? n.id : null;
+    canvas.style.cursor = n ? "pointer" : "grab";
+    showTooltip(n, e.offsetX, e.offsetY);
+  }
+});
+canvas.addEventListener("pointerup", () => {
+  if (drag && drag.node && !drag.moved) select(drag.node.id);
+  if (drag && drag.pan && !drag.moved) select(null);
+  drag = null;
+  alphaTarget = 0;
+});
+canvas.addEventListener("pointerleave", () => { state.hovered = null; showTooltip(null); });
+canvas.addEventListener("dblclick", (e) => {
+  const n = nodeAt(e.offsetX, e.offsetY);
+  if (n) { n.fx = n.fy = null; reheat(0.2); }
+});
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const factor = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015));
+  const k = Math.min(Math.max(state.view.k * factor, 0.02), 30);
+  const [wx, wy] = toWorld(e.offsetX, e.offsetY);
+  state.view.k = k;
+  state.view.x = e.offsetX - wx * k;
+  state.view.y = e.offsetY - wy * k;
+}, { passive: false });
+
+function showTooltip(n, sx, sy) {
+  const tip = $("tooltip");
+  if (!n) { tip.style.display = "none"; return; }
+  const kinds = {};
+  for (const a of state.adjacency.get(n.id) || []) kinds[a.kind] = (kinds[a.kind] || 0) + 1;
+  tip.innerHTML = `<b>${escape(label(n.id))}</b>${n.id === state.root ? " · root" : ""}${n.missing ? ' · <span class="bad">not discovered</span>' : ""}`
+    + `<div class="mono">${n.id}</div>`
+    + (nodeIp(n.id) ? `<div class="mono">${nodeIp(n.id)}</div>` : "")
+    + (queryRole(n.id) ? `<div class="sub">queried: ${QUERY_ROLE[queryRole(n.id)]}</div>` : "")
+    + `<div class="sub">${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(", ") || "no links"}</div>`;
+  tip.style.display = "block";
+  const rect = canvas.getBoundingClientRect();
+  tip.style.left = Math.min(sx + 14, rect.width - tip.offsetWidth - 8) + "px";
+  tip.style.top = Math.min(sy + 14, rect.height - tip.offsetHeight - 8) + "px";
+}
+
+$("neighbors").addEventListener("click", (e) => {
+  const id = e.target.dataset && e.target.dataset.id;
+  if (id) select(id, true);
+});
+$("search").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const q = e.target.value.trim().toLowerCase();
+  if (!q) return;
+  const ids = [...state.nodes.keys()];
+  const hex = q.includes(":") ? ipv6Hex(q) : null;
+  const hit = (hex && state.nodeIpPrefix && hex.startsWith(state.nodeIpPrefix) && ids.find((id) => id === hex.slice(4)))
+    || ids.find((id) => (state.names[id] || "").toLowerCase() === q)
+    || ids.find((id) => id.startsWith(q))
+    || ids.find((id) => (state.names[id] || "").toLowerCase().startsWith(q));
+  if (hit) { select(hit, true); message(""); } else { message(`No node matches “${e.target.value}”.`, true); }
+});
+document.addEventListener("keydown", (e) => {
+  const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (e.key === "/" && !typing) { e.preventDefault(); $("search").focus(); }
+  if (e.key === "Escape") { select(null); $("search").blur(); }
+});
+$("discover").addEventListener("click", discover);
+$("fit").addEventListener("click", fit);
+$("unpin").addEventListener("click", () => { for (const n of state.nodes.values()) n.fx = n.fy = null; reheat(0.3); });
+$("relayout").addEventListener("click", () => {
+  for (const n of state.nodes.values()) {
+    n.fx = n.fy = null; n.x = (Math.random() - 0.5) * 400; n.y = (Math.random() - 0.5) * 400;
+  }
+  state.fitted = false; reheat(1);
+});
+$("compare").addEventListener("change", () => { rebuild(); renderPanel(); });
+$("show-queried").addEventListener("change", () => {
+  document.querySelectorAll(".legend .qry").forEach((e) => (e.hidden = !$("show-queried").checked));
+});
+$("toggle-panel").addEventListener("click", () => $("panel").classList.toggle("collapsed"));
+
+let timer = null;
+function schedule() {
+  clearInterval(timer);
+  const interval = parseInt($("refresh").value, 10);
+  if (interval > 0) timer = setInterval(refresh, interval);
+}
+$("refresh").addEventListener("change", schedule);
+
+// ---------- export ----------
+function download(name, blob) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const fileBase = () => "kelly-" + (state.names[state.root] || shortId(state.root || "topology"));
+$("export-gml").addEventListener("click", async () => {
+  const r = await request("/kelly/topology?format=gml");
+  if (r.ok) download(fileBase() + ".gml", new Blob([r.text], { type: "text/plain" }));
+  else message("No topology to export yet.", true);
+});
+$("export-json").addEventListener("click", () => {
+  if (!state.topology) { message("No topology to export yet.", true); return; }
+  download(fileBase() + ".json", new Blob([JSON.stringify(state.topology, null, 2)], { type: "application/json" }));
+});
+$("export-png").addEventListener("click", () => {
+  const out = document.createElement("canvas");
+  out.width = canvas.width; out.height = canvas.height;
+  const c = out.getContext("2d");
+  c.fillStyle = colors.canvas; c.fillRect(0, 0, out.width, out.height);
+  c.drawImage(canvas, 0, 0);
+  out.toBlob((blob) => download(fileBase() + ".png", blob));
+});
+
+// ---------- start ----------
+readColors();
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", readColors);
+window.addEventListener("resize", resize);
+resize();
+refresh().then(() => { if (state.nodes.size > 1) state.fitted = false; });
+schedule();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

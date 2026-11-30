@@ -1,7 +1,8 @@
 # Introduction
 
 This is a Python project managed by [uv] for testing the behavior of the
-`kirad` Rust daemon in emulated topologies using the [NeST] framework.
+`kirad` Rust daemon in emulated topologies: every node is a network [namespace][namespaces]
+running `kirad`, every link a veth pair (see `kira_emu/netns.py`).
 
 # Dependencies
 
@@ -13,34 +14,40 @@ This _only_ includes dependencies not managed by [uv].
 - _Userspace_ utilities of [nftables]: Check the current state of the forwarding tier
 - `bpftool`: Check the current state of the forwarding tier with SRv6 forwarding
 - Linux based operating system with root privileges:
-  [NeST] is utilizing network [namespaces] for emulating the different topology nodes.
+  the emulation uses network [namespaces] for the different topology nodes.
   This is a Linux exclusive feature and requires `CAP_SYS_ADMIN`.
+
+The emulation configures only what `kirad` can't do itself, as on a real host: the
+namespaces, the links (up), and IP forwarding. The interfaces get their IPv6
+link-local addresses from the kernel, `kirad` assigns its NodeIP to them, and
+duplicate address detection (DAD) runs as by default, so addresses are usable about
+a second after a link came up.
 
 # Usage
 
-You can test topologies interactively using a shell called _nesttest_.
+You can test topologies interactively using a shell called _kiratest_ (formerly _nesttest_, when it was built on NeST).
 To start the shell run the following command
 ```sh
-uv --project=./tests/kira-test run nesttest tests/topos/minimal.gml
+uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 ```
 
 It is recommended to automatically create the directory `/var/run/netns` on boot.
 Otherwise, you have to manually create the directory once before running
-the nesttest in unshare(2) isolation.
+_kiratest_ in unshare(2) isolation.
 This can be achieved using tmpfiles.d(5):
 ```sh
 printf "d /run/netns 0755 root root -\n" | sudo install -m 0644 /dev/stdin /etc/tmpfiles.d/netns.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/netns.conf
 ```
 
-**Note:** Currently, unshare(2) isolation of nesttest isn't supported if you want to collect OpenTelemetry data
-(`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] as required by [NeST].
+**Note:** Currently, unshare(2) isolation of _kiratest_ isn't supported if you want to collect OpenTelemetry data
+(`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] to create the namespaces.
 
 Instructions on how to use the shell can be acquired by typing `help` inside the shell.
 
 ## `kirad` integration tests
 
-The integration tests for `kirad` are located at `kira-test/packages/kira-nest/tests`.
+The integration tests for `kirad` are located at `kira-test/packages/kira-emu/tests`.
 They are using the [pytest] framework.
 
 The required `kirad` binaries are automatically compiled by pytest.
@@ -48,7 +55,8 @@ Alternatively you can provide paths to already compiled binaries
 using the environment variables `KIRAD_BIN` and `KIRAD_BIN_SMALL-K`.
 You can specify a list of special topology files separated by colons
 using the `KIRA_TOPOS` environment variable.
-Otherwise, generic tests will run on all topology files located in [`./tests/topos`].
+Otherwise, generic tests run on `tiny.gml`, `triangle.gml`, `minimal.gml` and
+`large-100.gml` of [`./tests/topos`].
 
 Running the tests can be as simple as just running this command from the root
 of the repository:
@@ -81,11 +89,11 @@ uv --project=tests/kira-test run generate_random_gml watts -c 3 --seed 42 \
 ```
 
 Note that `generate_random_gml` by itself doesn't generate _any_ node configs.
-If you use the generated topology in _nesttest_, new NodeIds will be
+If you use the generated topology in _kiratest_, new NodeIds will be
 generated on every startup, unless you specify a seed for reproducibility:
 ```sh
 uv --project=tests/kira-test run generate_random_gml erdos \
-    | uv --project=tests/kira-test run nesttest --seed 1234
+    | uv --project=tests/kira-test run kiratest --seed 1234
 ```
 
 To bake in static NodeIds you can use the `alter_gml_config` utility like this:
@@ -123,11 +131,11 @@ sudo sysctl -w net.ipv6.neigh.default.gc_thresh1=8192 \
     net.ipv6.neigh.default.gc_thresh3=131072
 ```
 The setting lasts until the next reboot. To keep it, add the same values to a file in
-`/etc/sysctl.d/`, e.g. `/etc/sysctl.d/90-kira-nest.conf`.
+`/etc/sysctl.d/`, e.g. `/etc/sysctl.d/90-kira-emu.conf`.
 
 ## Topologies spanning several hosts
 
-_nesttest_ can emulate one topology on several hosts together, e.g. to go beyond
+_kiratest_ can emulate one topology on several hosts together, e.g. to go beyond
 the nodes a single host can run. Every host loads the same GML file and the same
 cluster file, emulates only the nodes assigned to it and connects them to the nodes
 on other hosts over VXLAN tunnels. The hosts derive the assignment of the nodes and
@@ -149,10 +157,10 @@ address = "192.0.2.2"
 nodes = ["k7", "k8"]  # optional: nodes pinned to this host (labels or names)
 ```
 
-Start _nesttest_ on every host at about the same time, as root, with the same
+Start _kiratest_ on every host at about the same time, as root, with the same
 files, `kirad` version and environment (e.g. `KIRA_FORWARDING`):
 ```sh
-sudo uv --project=./tests/kira-test run nesttest big.gml --cluster cluster.toml --host alpha
+sudo uv --project=./tests/kira-test run kiratest big.gml --cluster cluster.toml --host alpha
 ```
 `--host` defaults to the hostname. The NodeIDs must be the same on all hosts: either
 the GML file contains them (see `alter_gml_config`) or all hosts pass the same `--seed`.
@@ -178,6 +186,54 @@ Notes:
 - `link`, `down` and `up` change only the local end of a tunnel. That is enough to
   cut the link, but the other host assumes it is still up in its own checks.
 
+## Scale benchmark
+
+_kirabench_ measures how kirad behaves in a large emulated topology, on one host or
+spanning several (`--cluster` as above):
+```sh
+sudo uv --project=./tests/kira-test run kirabench run big.gml target/release/kirad \
+    --cluster cluster.toml --host alpha --start-at 1796040000 --timeout 1800 \
+    --trace-pairs 200 --fail-links 20 --fail-nodes 20 --result result.json
+```
+It reports, in this order:
+- **Convergence:** the time until 300 random pairs (`--pairs`) ping each other. The
+  sources are nodes of this host, the destinations any node.
+- **All hosts converged:** in a cluster, a host that converged waits for the others.
+  Until then the network as a whole still changes and the CPUs are saturated, so
+  pings fail now and then although the routes are in place.
+- **Recheck:** all pairs once more. Each pair that fails is pinged again for up to
+  120 s and logged (`RECHECKFAIL`) with its destination host, the hops of its path
+  in the forwarding tables, and when it answered again.
+- **Stretch** (`--trace-pairs`): the underlay hops of random pairs along the
+  forwarding tables, also through the nodes of other hosts, divided by the hops of
+  the shortest path.
+- **Link failures** (`--fail-links`, at `--fail-at`, restored at `--restore-at`) and
+  **node crashes** (`--fail-nodes`: kirad killed and links down at `--node-fail-at`,
+  restarted at `--node-restore-at`): the time until the pairs, and the pairs across
+  the failed links or around the crashed nodes, answer again.
+
+Start kirabench on all hosts with the same files and arguments, including
+`--start-at`, the common start (unix time) the failure times count from. All hosts
+then fail the same links and nodes at the same time, each its own part of them. The
+hosts reach each other over HTTP on `--port` (default 8199) of their addresses in
+the cluster file: for the waiting and for tracing paths across hosts. Choose
+`--fail-at` well after the convergence and the tracing, which take several minutes
+with thousands of nodes. Use `--hold` to keep a host running until the others are
+done with it.
+
+The results, including the wall times of the phases, go to `--result` (JSON), the
+traced pairs to `--stretch`. With message statistics (`KIRA_STATS_DIR=stats
+STATS_INTERVAL=5`, see the main README), `kirabench phases` prints the control
+message overhead per phase, summed up over the result and the `stats/` folder of
+each host's run directory:
+```sh
+uv --project=./tests/kira-test run kirabench phases run-alpha run-beta
+```
+
+Each node needs about 25 MB of memory and its share of the CPUs while the network
+converges: with 800 nodes per host on 64 cores, the CPUs are saturated for about
+five minutes, and convergence takes 4–5 minutes at 4000–4800 nodes.
+
 # Development
 
 This project uses the Python project manager [uv].
@@ -197,7 +253,6 @@ uv --project=./tests/kira-test run nvim .
 [iproute]: https://wiki.linuxfoundation.org/networking/iproute2
 [nftables]: https://wiki.nftables.org/wiki-nftables/index.php/Main_Page#Installing_nftables
 [namespaces]: https://en.wikipedia.org/wiki/Linux_namespaces
-[NeST]: https://nest.nitk.ac.in/docs/master/index.html
 [pytest]: https://docs.pytest.org/en/stable/index.html
 [`./tests/topos`]: ../topos
 [GML format]: https://networkx.org/documentation/stable/reference/readwrite/gml.html

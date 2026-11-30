@@ -7,14 +7,17 @@ pub mod native_tables;
 pub mod srv6_tables;
 
 use crate::domain::{
+    KeySubnet,
     NodeIdSubnet,
     PathId,
     r2kad::{
         self,
         ForwardingTablesUpdate::{
+            KeyTableUpdate,
             NodeIdTableUpdate,
             PathIdTableUpdate,
         },
+        KeyEntry,
         NodeIdEntry,
         PathIdEntry,
     },
@@ -68,17 +71,40 @@ pub trait LocalAsyncPathIdTable {
     async fn remove(&mut self, path_id: &PathId) -> Result<Option<PathIdEntry>, Self::Error>;
 }
 
+/// Access interface to the forwarding table of key-based routing.
+///
+/// Its entries partition the key space, see [key_routing](kira_r2kad::domain::key_routing).
+#[trait_variant::make(AsyncKeyTable: Send)]
+pub trait LocalAsyncKeyTable {
+    #[allow(missing_docs)]
+    type Error: std::fmt::Debug;
+
+    /// Creates the given [KeyEntry] or replaces the entry with the same destination.
+    async fn replace(&mut self, entry: KeyEntry) -> Result<(), Self::Error>;
+
+    /// Removes the [KeyEntry] of the [KeySubnet].
+    ///
+    /// Doesn't emit an error if no such entry exists.
+    ///
+    /// Returns the removed [KeyEntry].
+    async fn remove(&mut self, subnet: &KeySubnet) -> Result<Option<KeyEntry>, Self::Error>;
+}
+
 /// CRUD access interface to the whole forwarding layer and its forwarding tables.
-pub trait LocalAsyncForwardingTables: LocalAsyncNodeIdTable + LocalAsyncPathIdTable {}
+pub trait LocalAsyncForwardingTables:
+    LocalAsyncNodeIdTable + LocalAsyncPathIdTable + LocalAsyncKeyTable
+{
+}
 /// CRUD access interface to the whole forwarding layer and its forwarding tables.
-pub trait AsyncForwardingTables: AsyncNodeIdTable + AsyncPathIdTable {}
+pub trait AsyncForwardingTables: AsyncNodeIdTable + AsyncPathIdTable + AsyncKeyTable {}
 
 /// Handle an [ForwardingTablesUpdate](r2kad::ForwardingTablesUpdate) by
 /// delegating it to the `table`.
 ///
 /// # Note
 ///
-/// The result of [AsyncNodeIdTable::remove] and [AsyncPathIdTable::remove] are ignored.
+/// The results of [AsyncNodeIdTable::remove], [AsyncPathIdTable::remove] and
+/// [AsyncKeyTable::remove] are ignored.
 pub async fn handle_r2kad_request<FT, E>(
     tables: &mut FT,
     req: r2kad::ForwardingTablesUpdate,
@@ -88,6 +114,7 @@ where
     FT: AsyncForwardingTables,
     FT: AsyncNodeIdTable<Error = E>,
     FT: AsyncPathIdTable<Error = E>,
+    FT: AsyncKeyTable<Error = E>,
 {
     match req {
         NodeIdTableUpdate(update) => {
@@ -108,6 +135,13 @@ where
                 Update(entry) => AsyncPathIdTable::update(tables, entry).await,
                 CreateOrUpdate(entry) => AsyncPathIdTable::create_or_update(tables, entry).await,
                 Remove(path_id) => AsyncPathIdTable::remove(tables, &path_id).await.map(|_| ()),
+            }
+        }
+        KeyTableUpdate(update) => {
+            use r2kad::KeyTableUpdate::*;
+            match update {
+                Replace(entry) => AsyncKeyTable::replace(tables, entry).await,
+                Remove(subnet) => AsyncKeyTable::remove(tables, &subnet).await.map(|_| ()),
             }
         }
     }
