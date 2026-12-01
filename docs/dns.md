@@ -49,11 +49,47 @@ kirad (startup) ──store <name>.kira.internal → NodeIP──▶ KIRA DHT (r
   `kira-dns:<name>.<zone>` (lowercase, no trailing dot). The value is one type byte
   (`0x01` = AAAA) followed by the 16 bytes of the address.
 
+## Service Names
+
+Besides its own name, a node can register its NodeIP under further names. Several nodes
+registering the same name, e.g. the instances of a service, form a simple service
+rendezvous: the name resolves to the NodeIPs of all of them.
+
+```sh
+ssh xyz-service.kira.internal   # any of the nodes offering the service
+```
+
+- **Static:** `--dns-alias xyz-service,backup` registers the names from startup on,
+  with the same retries and refreshes as the node's name.
+- **By applications:** a local application registers a name through the
+  [control socket](../README.md#control-interface) of `kirad`, which stores the NodeIP
+  and refreshes it as long as the connection is open:
+
+  ```text
+  → {"request":"register_name","name":"xyz-service"}
+  ← {"response":"name_registered","name":"xyz-service.kira.internal","node_ip":"fc00:…"}
+  → {"request":"deregister_name","name":"xyz-service"}
+  ← {"response":"name_deregistered","name":"xyz-service.kira.internal"}
+  ```
+
+  Closing the connection deregisters all names registered on it, so the
+  registration ends with the application. A connection can register several names.
+
+Names are relative to the zone or end with it, and may have several labels
+(`api.xyz-service`). Only the node's own NodeIP can be registered, and only local users
+with access to the control socket (owner and group) can do so.
+
+Deregistering only stops the refreshes: the DHT has no delete, so the NodeIP remains
+listed until the value expires (see [Limitations](#limitations)). The resolvers cache
+answers for 60 s, so instances that registered after an answer appear up to 60 s later
+on a node that resolved the name before. An answer holds about 40 addresses at most.
+
 ## Options
 
 | Option                  | Environment         | Default         | Description                                                    |
 |-------------------------|---------------------|-----------------|----------------------------------------------------------------|
 | `--dns-name <label>`    | `KIRA_DNS_NAME`     | host name       | Name registered for this node                                  |
+| `--dns-alias <names>`   | `KIRA_DNS_ALIASES`  | none            | Further names (comma-separated), e.g. service names, see [Service Names](#service-names) |
 | `--dns-zone <zone>`     | `KIRA_DNS_ZONE`     | `kira.internal` | Zone resolved via the DHT (must be the same on all nodes)      |
 | `--dns-listen <addrs>`  | `KIRA_DNS_LISTEN`   | `[::1]:53`      | Comma-separated IPv6 socket addresses of the resolver          |
 | `--dns-upstream <addr>` | `KIRA_DNS_UPSTREAM` | none            | IPv6 DNS server for names outside the zone, e.g. `[2001:db8::53]:53` |
@@ -113,6 +149,6 @@ In the container images, setting `KIRA_DNS_RESOLV=1` does this in
   access, so stale addresses remain while the name is in use. The resolver returns all
   addresses, so clients try them one after another.
   Use a fixed NodeID (`--root-id`/`NODE_ID`) to avoid this.
-- **No authentication:** every node can register every name.
+- **No authentication:** every node can register every name (in the DHT, not only via `kirad`).
 - **UDP only:** responses are limited to 512 bytes (1232 bytes with EDNS(0));
   addresses not fitting into a response are left out.

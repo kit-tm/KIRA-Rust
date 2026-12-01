@@ -8,10 +8,11 @@ The namespaces have no IPv4 addresses, so this also shows that it works IPv6-onl
 import random
 import shutil
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from subprocess import run
 
+from kira_emu.emulation.node import control_request
 from kira_emu.emulation.test import KIRATest
 
 NETNS_ETC = Path("/etc/netns")
@@ -24,6 +25,13 @@ NSSWITCH_CONF = "passwd: files\ngroup: files\nhosts: files dns\n"
 # of the registration (every 10 s after startup) has reached the closest nodes
 RESOLVE_ATTEMPTS = 15
 RESOLVE_COOL_DOWN = 2.0
+# the resolvers cache answers for 60 s: an answer with only some of the instances of a
+# service may hide the others for that long
+SERVICE_ATTEMPTS = 50
+SERVICE = "xyz-service"
+# nodes registering the service name and nodes resolving it
+SERVICE_INSTANCES = 3
+SERVICE_CLIENTS = 5
 
 
 @contextmanager
@@ -50,6 +58,17 @@ def resolve_with_retries(src, name):
             return addrs
         time.sleep(RESOLVE_COOL_DOWN)
     return []
+
+
+def resolve_until(src, name, expected):
+    """Resolves the name until the answer is the expected set of addresses."""
+    addrs = []
+    for _ in range(SERVICE_ATTEMPTS):
+        addrs = src.resolve(name)
+        if set(addrs) == expected:
+            break
+        time.sleep(RESOLVE_COOL_DOWN)
+    return addrs
 
 
 def test_dns_resolve_node_names(kirad_small_k, kira_topo, conn_helpers, subtests):
@@ -102,3 +121,57 @@ def test_dns_resolve_node_names(kirad_small_k, kira_topo, conn_helpers, subtests
         with subtests.test(msg="unknown name"):
             src = random.choice(nodes)
             assert src.resolve(f"does-not-exist.{src.DNS_ZONE}") == []
+
+
+def test_dns_service_names(kirad_small_k, kira_topo, conn_helpers, subtests):
+    """Several nodes register a service name via the control socket of their kirad."""
+    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
+
+    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.converge(test)
+    conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
+
+    # instances and clients in the largest connected component
+    components: dict[int, list] = {}
+    for node, comp in test.topology.connected_components():
+        components.setdefault(comp, []).append(node)
+    nodes = max(components.values(), key=len)
+    instances = random.sample(nodes, min(len(nodes), SERVICE_INSTANCES))
+    clients = random.sample(nodes, min(len(nodes), SERVICE_CLIENTS))
+    fqdn = f"{SERVICE}.{instances[0].DNS_ZONE}"
+    expected = {node.config.ipv6 for node in instances}
+
+    with resolver_config(list(test.topology.nodes)), ExitStack() as stack:
+        connections = {}
+        for node in instances:
+            sock, response = node.register_name(SERVICE)
+            stack.enter_context(closing(sock))
+            connections[node] = sock
+            with subtests.test(msg="register", node=str(node)):
+                assert response == {
+                    "response": "name_registered",
+                    "name": fqdn,
+                    "node_ip": str(node.config.ipv6),
+                }
+
+        for src in clients:
+            with subtests.test(msg="resolve service", src=str(src)):
+                addrs = resolve_until(src, fqdn, expected)
+                assert set(addrs) == expected, (
+                    f"{src} resolved {fqdn} to {addrs}, expected {sorted(expected)}"
+                )
+
+        sock = connections[instances[0]]
+        with subtests.test(msg="invalid name"):
+            response = control_request(
+                sock, {"request": "register_name", "name": "no_service"}
+            )
+            assert response["response"] == "error", response
+        with subtests.test(msg="deregister"):
+            request = {"request": "deregister_name", "name": fqdn}
+            assert control_request(sock, request) == {
+                "response": "name_deregistered",
+                "name": fqdn,
+            }
+            # only once: the name is no longer registered on this connection
+            assert control_request(sock, request)["response"] == "error"

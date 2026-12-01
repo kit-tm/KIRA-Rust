@@ -103,6 +103,34 @@ pub fn validate_name(name: &str) -> Result<String, InvalidName> {
     Ok(name_lc)
 }
 
+/// Validates a name of the zone and returns it fully qualified, in lowercase and
+/// without trailing dot.
+///
+/// The name is either relative to the zone (`xyz-service` → `xyz-service.<zone>`)
+/// or already ends with the zone. The zone is expected as returned by
+/// [validate_name].
+pub fn qualify(name: &str, zone: &str) -> Result<String, InvalidName> {
+    let name_lc = validate_name(name)?;
+    if name_lc == zone {
+        return Err(InvalidName(
+            name.to_string(),
+            "the zone itself cannot be registered",
+        ));
+    }
+    let fqdn = if name_lc.ends_with(&format!(".{zone}")) {
+        name_lc
+    } else {
+        format!("{name_lc}.{zone}")
+    };
+    if fqdn.len() > 253 {
+        return Err(InvalidName(
+            name.to_string(),
+            "names must not exceed 253 characters",
+        ));
+    }
+    Ok(fqdn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +169,23 @@ mod tests {
         assert!(validate_label("a_b").is_err());
         assert!(validate_label("a.b").is_err());
         assert!(validate_label(&"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn qualified_names() {
+        let zone = "kira.internal";
+        assert_eq!(
+            qualify("XYZ-Service", zone).unwrap(),
+            "xyz-service.kira.internal"
+        );
+        assert_eq!(qualify("a.b", zone).unwrap(), "a.b.kira.internal");
+        assert_eq!(
+            qualify("xyz-service.kira.internal.", zone).unwrap(),
+            "xyz-service.kira.internal"
+        );
+        assert!(qualify("kira.internal", zone).is_err());
+        assert!(qualify("a_b", zone).is_err());
+        assert!(qualify(&["a"; 125].join("."), zone).is_err());
     }
 
     #[test]

@@ -132,6 +132,9 @@ echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
 Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
 paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
 notifications about changed contacts and underlay neighbors.
+`register_name` and `deregister_name` (`"name": "xyz-service"`) register the node's NodeIP
+under a DNS name while the connection is open, e.g. for a service several nodes offer
+(see [docs/dns.md](docs/dns.md#service-names)).
 See `kira_r2kad::domain::control` for the message definitions.
 
 ## Cloning the repository

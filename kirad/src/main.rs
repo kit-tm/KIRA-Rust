@@ -199,6 +199,15 @@ struct Args {
     #[arg(long, env = "KIRA_DNS_NAME")]
     dns_name: Option<String>,
 
+    /// Further names under which this node registers its NodeIP (comma-separated),
+    /// e.g. service names that several nodes register (`xyz-service`).
+    ///
+    /// Relative to the zone or ending with it. Local applications can also register
+    /// names while they run, via the control socket (`register_name`).
+    #[cfg(feature = "dns")]
+    #[arg(long, env = "KIRA_DNS_ALIASES", value_delimiter = ',')]
+    dns_alias: Vec<String>,
+
     /// DNS zone of the names of KIRA nodes which are resolved via the DHT.
     #[cfg(feature = "dns")]
     #[arg(long, env = "KIRA_DNS_ZONE", default_value = dns::DEFAULT_ZONE)]
@@ -462,6 +471,16 @@ async fn main() {
         #[cfg(feature = "srv6")]
         ForwardingMode::Srv6 => PathSegmentation::TwoSegments,
     };
+    // where local applications register names via the control socket
+    #[cfg(all(feature = "control-socket", feature = "dns"))]
+    let control_names = dns_names
+        .as_ref()
+        .map(|names| kira_lib::control::NameConfig {
+            zone: names.zone.clone(),
+            node_ip: ip_prefixes.node_ip(&root_id),
+        });
+    #[cfg(all(feature = "control-socket", not(feature = "dns")))]
+    let control_names = None;
     // bound before the daemon runs, so that clients can connect right away
     #[cfg(feature = "control-socket")]
     let mut control = (!args.no_control_socket)
@@ -475,6 +494,7 @@ async fn main() {
                     node_ip_prefix: ip_prefixes.node_ip_prefix().to_string(),
                     key_ip_prefix: ip_prefixes.key_ip_prefix().to_string(),
                     key_routing: !args.no_key_routing,
+                    names: control_names,
                 },
             )),
             Err(e) => {
@@ -620,8 +640,8 @@ async fn main() {
     };
 
     #[cfg(feature = "dns")]
-    if let Some((zone, fqdn)) = dns_names {
-        start_dns(&args, zone, fqdn, dht, ip_prefixes.node_ip(&root_id));
+    if let Some(names) = dns_names {
+        start_dns(&args, names, dht, ip_prefixes.node_ip(&root_id));
     }
     #[cfg(not(feature = "dns"))]
     let _: Option<DhtClient> = dht;
@@ -707,11 +727,21 @@ enum ForwardingCleanup {
     },
 }
 
-/// Returns the DNS zone and the fully qualified name of this node (if it has a usable one).
+/// The names of the node in the DNS zone of KIRA.
+#[cfg(feature = "dns")]
+struct DnsNames {
+    zone: String,
+    /// The fully qualified name of this node, if it has a usable one.
+    fqdn: Option<String>,
+    /// The fully qualified further names (`--dns-alias`).
+    aliases: Vec<String>,
+}
+
+/// Returns the DNS zone and the names of this node.
 ///
 /// Exits on invalid arguments.
 #[cfg(feature = "dns")]
-fn dns_names(args: &Args) -> (String, Option<String>) {
+fn dns_names(args: &Args) -> DnsNames {
     let zone = dns::record::validate_name(&args.dns_zone)
         .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit());
 
@@ -736,24 +766,35 @@ fn dns_names(args: &Args) -> (String, Option<String>) {
         },
     };
     let fqdn = name.map(|name| format!("{name}.{zone}"));
-    (zone, fqdn)
+    let mut aliases: Vec<String> = Vec::new();
+    for alias in &args.dns_alias {
+        let alias = dns::record::qualify(alias, &zone)
+            .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit());
+        if Some(&alias) != fqdn.as_ref() && !aliases.contains(&alias) {
+            aliases.push(alias);
+        }
+    }
+    DnsNames {
+        zone,
+        fqdn,
+        aliases,
+    }
 }
 
-/// Starts the DNS resolver and registers the name of this node in the DHT.
+/// Starts the DNS resolver and registers the names of this node in the DHT.
 #[cfg(feature = "dns")]
-fn start_dns(
-    args: &Args,
-    zone: String,
-    fqdn: Option<String>,
-    dht: Option<DhtClient>,
-    node_ip: Ipv6Addr,
-) {
+fn start_dns(args: &Args, names: DnsNames, dht: Option<DhtClient>, node_ip: Ipv6Addr) {
+    let DnsNames {
+        zone,
+        fqdn,
+        aliases,
+    } = names;
     let Some(dht) = dht else {
         log::error!("No DHT access, DNS is disabled");
         return;
     };
 
-    if let Some(fqdn) = &fqdn {
+    for fqdn in fqdn.iter().chain(&aliases) {
         tracing::info!(%fqdn, %node_ip, "Registering name in the DHT");
         tokio::task::Builder::new()
             .name("DNS registration")

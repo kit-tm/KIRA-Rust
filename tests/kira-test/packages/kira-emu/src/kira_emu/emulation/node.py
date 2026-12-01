@@ -76,6 +76,21 @@ def require_nft() -> None:
         )
 
 
+def control_request(sock: socket.socket, request: dict) -> dict:
+    """Sends a request on an open connection to the control socket of kirad.
+
+    Returns the response, i.e. the next JSON line.
+    """
+    sock.sendall(json.dumps(request).encode() + b"\n")
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError("control connection closed")
+        line += chunk
+    return json.loads(line)
+
+
 @dataclass(frozen=True)
 class KIRANodeApi:
     """
@@ -346,6 +361,24 @@ class KIRANode(Namespace):
         sock.connect(str(self.control_socket))
         sock.sendall(b'{"request":"subscribe"}\n')
         return sock
+
+    def register_name(
+        self, name: str, timeout: float = 5.0
+    ) -> tuple[socket.socket, dict]:
+        """Registers the NodeIP of the node under the name, e.g. a service name.
+
+        Returns the connected socket and the response of kirad. kirad refreshes the
+        registration in the DHT until the socket is closed.
+        """
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(str(self.control_socket))
+        try:
+            response = control_request(sock, {"request": "register_name", "name": name})
+        except BaseException:
+            sock.close()
+            raise
+        return sock, response
 
     def kirad_pids(self) -> list[int]:
         """Returns the process ids of kirad in the node's namespace.
