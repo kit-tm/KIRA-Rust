@@ -1293,6 +1293,55 @@ mod tests {
     }
 
     #[test]
+    fn closest_node_replicates_to_at_least_four_nodes() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        // the root is closest to the key, followed by the contacts in this order
+        let root_id = NodeId::with_lsb(0x21);
+        let key = NodeId::with_lsb(0x20);
+        let contacts = [0x22, 0x24, 0x28, 0x30, 0x60].map(NodeId::with_lsb);
+        let mut routing_table = SingleBucketRT::<6>::new(root_id);
+        for contact in contacts {
+            routing_table
+                .insert(Contact::new(
+                    Path::from(contact),
+                    SafeStateSeqNr::try_from(1).unwrap(),
+                ))
+                .unwrap();
+        }
+        let sync_context = SyncContext::new(ContextConfig {
+            root_id,
+            routing_table,
+            uln_table: InMemoryULNTable::new(),
+            insertion_strategy: (),
+            runtime: TestingUseCaseRuntime::default(),
+            vicinity_graph: (),
+        });
+        let mut dht = DistributedHashTable::<_, SingleValueHashTable, 6>::default();
+        dht.start(&sync_context).unwrap();
+
+        // a store of this node, so the response is delivered locally
+        dht.handle_event(
+            &sync_context,
+            UseCaseEvent::NodeIpMessage(store_req_to_root(root_id, key, None), root_id),
+        )
+        .unwrap();
+
+        // k/2 = 3 is below the lower bound, so 4 nodes store the key:
+        // this node and the 3 closest contacts
+        let replica_nodes: Vec<_> = sync_context
+            .runtime()
+            .output()
+            .map(|output| match output {
+                Output::SendToNodeIp(ProtocolMessage::StoreReq(_), node) => node,
+                output => panic!("Expected only replicas, got {output:?}"),
+            })
+            .collect();
+        assert_eq!(replica_nodes, contacts[..3]);
+    }
+
+    #[test]
     fn fetch_reqs_are_sent_to_the_nodeip_of_the_next_overlay_hop() {
         let _clock = crate::tests::TestClock::new();
         crate::tests::init();

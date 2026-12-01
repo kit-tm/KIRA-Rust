@@ -33,17 +33,27 @@ pub use hash_table::*;
 /// Default timeout duration of RPCs by the DHT use cases.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The lower bound of nodes storing a key-value pair with [RedundancyFactor::HalfBucketSize].
+pub const MIN_REDUNDANCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
 #[derive(Debug, Default, PartialEq, Eq, From, Clone, Copy)]
 /// The redundancy factor ensures that data is stored at multiple locations to prevent loss if nodes
 /// go offline.
 ///
-/// The replicas are stored at the *k* key-wise closest nodes of.
-/// You can resolve the concrete *k* using [RedundancyFactor::resolve].
+/// The replicas are stored at the key-wise closest nodes.
+/// You can resolve the concrete number of nodes using [RedundancyFactor::resolve].
 ///
 /// The redundancy factor *includes* the key-wise closest node.
 pub enum RedundancyFactor {
+    /// Half the bucket size *k*, but at least [MIN_REDUNDANCY] nodes, which suffices for
+    /// redundancy and halves the replication traffic compared to [RedundancyFactor::BucketSize].
+    ///
+    /// Fewer nodes store a key-value pair if fewer are known.
     #[default]
+    HalfBucketSize,
+    /// The bucket size *k*.
     BucketSize,
+    /// A fixed number of nodes.
     #[from]
     Fixed(NonZeroUsize),
 }
@@ -62,8 +72,10 @@ impl RedundancyFactor {
     /// // When set to BucketSize it should return the provided bucket size.
     /// let bucket_redundancy = RedundancyFactor::BucketSize;
     /// assert_eq!(bucket_redundancy.resolve(bucket_size).get(), bucket_size);
-    /// // The default RedundancyFactor is BucketSize.
-    /// assert_eq!(RedundancyFactor::default().resolve(bucket_size).get(), bucket_size);
+    /// // The default RedundancyFactor is HalfBucketSize, at least four nodes.
+    /// assert_eq!(RedundancyFactor::default().resolve(bucket_size).get(), bucket_size / 2);
+    /// assert_eq!(RedundancyFactor::HalfBucketSize.resolve(6).get(), 4);
+    /// assert_eq!(RedundancyFactor::HalfBucketSize.resolve(1).get(), 4);
     ///
     /// // When set to a fixed value it should return the fixed value.
     /// let fixed_redundancy = RedundancyFactor::Fixed(fixed.try_into().unwrap());
@@ -71,6 +83,10 @@ impl RedundancyFactor {
     /// ```
     pub fn resolve(&self, bucket_size: usize) -> NonZeroUsize {
         match self {
+            Self::HalfBucketSize => (bucket_size / 2)
+                .max(MIN_REDUNDANCY.get())
+                .try_into()
+                .expect("at least MIN_REDUNDANCY"),
             Self::BucketSize => bucket_size.try_into().expect("bucket size > 0"),
             Self::Fixed(redundancy) => *redundancy,
         }
