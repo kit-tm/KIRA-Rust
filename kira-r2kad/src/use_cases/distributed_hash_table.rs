@@ -1,15 +1,8 @@
 use core::time::Duration;
 use std::{
-    collections::{
-        HashMap,
-        hash_map::Entry::Occupied,
-    },
+    collections::HashMap,
     fmt::Debug,
     marker::PhantomData,
-    num::{
-        NonZeroU64,
-        NonZeroUsize,
-    },
     ops::Deref,
 };
 
@@ -23,28 +16,21 @@ use crate::{
     domain::{
         Age,
         Contact,
-        ContactState,
         NodeId,
         Nonce,
-        Path,
         ProtocolMessage,
         ProtocolMessageKind,
         RoutingTable,
-        SourceRoute,
         ULNState,
         ULNTable,
         UnderlayNeighborId,
         dht,
         dht::{
-            DEFAULT_TIMEOUT,
             EntryMeta,
             LocalHashTable,
             RedundancyFactor,
         },
         protocol_message::{
-            CommonHeader,
-            ErrorData,
-            FindNodeReqData,
             ReqRspMessage,
             dht::{
                 FetchErr,
@@ -93,13 +79,6 @@ pub const DEFAULT_REPUBLISH_SUPPRESSION_WINDOW: Duration = Duration::from_mins(5
 /// Configuration for [DistributedHashTable].
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub struct DistributedHashTableConfig {
-    /// Timeout duration of FindNodeReqs.
-    ///
-    /// FindNodeReqs are used by StoreReqs to locate
-    /// the nearest neighbors for redundancy.
-    /// The number of nodes depends on the [redundancy_factor](Self::redundancy_factor).
-    pub find_node_timeout: Duration,
-
     /// Interval between garbage collections of the [LocalHashTable].
     ///
     /// The garbage collection evicts expired entries from the [LocalHashTable].
@@ -122,7 +101,8 @@ pub struct DistributedHashTableConfig {
     /// [`collect_interval`]: DistributedHashTableConfig::collect_interval
     pub key_value_timeout: Duration,
 
-    /// Determines the number of additional data replications stored in the network.
+    /// The number of nodes storing a key-value pair: the node closest to the key and the
+    /// closest contacts of it, to which it replicates the pair.
     pub redundancy_factor: RedundancyFactor,
 
     /// A node republishes a key at most once in this window: republishing the key
@@ -150,11 +130,10 @@ impl Default for DistributedHashTableConfig {
     ///     DEFAULT_REPUBLISH_SUPPRESSION_WINDOW,
     ///     DEFAULT_KEY_VALUE_TIMEOUT
     /// };
-    /// use kira_r2kad::domain::dht::{DEFAULT_TIMEOUT, RedundancyFactor};
+    /// use kira_r2kad::domain::dht::RedundancyFactor;
     ///
     /// let config = DistributedHashTableConfig::default();
     ///
-    /// assert_eq!(config.find_node_timeout, DEFAULT_TIMEOUT);
     /// assert_eq!(config.collect_interval, DEFAULT_COLLECT_INTERVAL);
     /// assert_eq!(config.key_value_timeout, DEFAULT_KEY_VALUE_TIMEOUT);
     /// assert_eq!(config.republish_suppression_window, DEFAULT_REPUBLISH_SUPPRESSION_WINDOW);
@@ -162,7 +141,6 @@ impl Default for DistributedHashTableConfig {
     /// ```
     fn default() -> Self {
         Self {
-            find_node_timeout: DEFAULT_TIMEOUT,
             collect_interval: DEFAULT_COLLECT_INTERVAL,
             key_value_timeout: DEFAULT_KEY_VALUE_TIMEOUT,
             republish_suppression_window: DEFAULT_REPUBLISH_SUPPRESSION_WINDOW,
@@ -171,24 +149,10 @@ impl Default for DistributedHashTableConfig {
     }
 }
 
-/// Information about the pending response to a request.
-#[derive(Debug, Eq, PartialEq, Clone)]
-pub struct RequestState {
-    response_kind: ProtocolMessageKind,
-    response_hook: ResponseHook,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone)]
-enum ResponseHook {
-    RepublishKey { key: NodeId },
-}
-
 #[derive(Debug, Display, Eq, PartialEq, Clone)]
 pub enum TimerHook {
     #[display("GarbageCollection")]
     GarbageCollection,
-    #[display("Timeout: FindNodeReq")]
-    TimeoutFindNodeReq(Nonce),
 }
 
 /// Represents the state of the [DistributedHashTable] UseCase.
@@ -205,7 +169,6 @@ pub enum DHTState {
     Initialized,
     Running {
         timer_hooks: HashMap<TimerId, TimerHook>,
-        pending_reqs: HashMap<Nonce, RequestState>,
     },
     Error,
 }
@@ -216,21 +179,25 @@ pub enum DHTState {
 ///
 /// 1. **Key-based Routing (KBR)**:
 ///    Routes [StoreReq] and [FetchReq] to the key-wise closest node.
-///    At each overlay hop the current [SourceRoute] is extended to the key-wise closest node
-///    (known to the overlay hop).
+///    Each overlay hop sends the request to the NodeIP of the contact in its routing table
+///    that is closest to the key, via the forwarding tier, so the nodes on the paths between
+///    the overlay hops don't process it. Responses go to the NodeIP of the requester.
 /// 2. **Recursive DHT-Value Lookups**:
 ///    Checks _at each overlay hop_ if the node has stored the key-value pair.
-/// 3. **Storage Backend**:
+/// 3. **Redundancy**:
+///    The closest node replicates a stored key-value pair to its closest contacts to the
+///    key ([`redundancy_factor`] nodes in total).
+/// 4. **Storage Backend**:
 ///    Utilizes a [LocalHashTable] to manage and store key-value data.
 ///    In particular the [UseCase] periodically evicts expired key-value pairs from
 ///    its [LocalHashTable] (soft-state).
 ///    The interval is configurable: [`collect_interval`].
-/// 4. **Key Re-Publishing**:
+/// 5. **Key Re-Publishing**:
 ///    Ensures availability under node churn.
 ///    - _Actively republishes_ key-value pairs to newly joined nodes
 ///      if the node is key-wise closer to the key-value pair.
-///    - _Periodically republishes_ key-value pairs to the k-closest
-///      nodes to account for node churn.
+///    - _Periodically republishes_ key-value pairs to its closest contacts to the key
+///      to account for node churn.
 ///
 /// For injecting new requests into the network see the [DistributedHashTableInjector] use case.
 ///
@@ -244,6 +211,7 @@ pub enum DHTState {
 /// [FetchReq]: ProtocolMessage::FetchReq
 /// [DistributedHashTableInjector]: super::distributed_hash_table_injector::DistributedHashTableInjector
 /// [`collect_interval`]: DistributedHashTableConfig::collect_interval
+/// [`redundancy_factor`]: DistributedHashTableConfig::redundancy_factor
 #[derive(Debug)]
 pub struct DistributedHashTable<C, H, const BUCKET_SIZE: usize> {
     _c: PhantomData<C>,
@@ -285,67 +253,6 @@ impl<C, H, const BUCKET_SIZE: usize> DistributedHashTable<C, H, BUCKET_SIZE>
 where
     C: UseCaseContext,
     C::Runtime: UseCaseRuntime,
-{
-    #[allow(clippy::too_many_arguments)]
-    fn register_pending_req(
-        &mut self,
-        context: &C,
-        destination: NodeId,
-        expected_nonce: Nonce,
-        expected_kind: ProtocolMessageKind,
-        timeout: Duration,
-        timeout_hook: TimerHook,
-        response_hook: ResponseHook,
-    ) {
-        let DHTState::Running {
-            timer_hooks,
-            pending_reqs,
-            ..
-        } = &mut self.state
-        else {
-            panic!("DistributedHashTable should be running");
-        };
-
-        tracing::debug!(
-            target: "distributed_hash_table",
-            %destination,
-            %expected_nonce,
-            %expected_kind,
-            timeout_ms = timeout.as_millis(),
-            "register pending request",
-        );
-
-        pending_reqs.insert(
-            expected_nonce,
-            RequestState {
-                response_kind: expected_kind,
-                response_hook,
-            },
-        );
-
-        // set timeout timer
-        let timeout_timer_id = context.runtime().register_rand_request_timer(timeout);
-        timer_hooks.insert(timeout_timer_id, timeout_hook);
-    }
-
-    fn generate_distinct_nonce(&self) -> Nonce {
-        let DHTState::Running { pending_reqs, .. } = &self.state else {
-            panic!("DistributedHashTable should be running");
-        };
-
-        loop {
-            let nonce = Nonce::random();
-            if !pending_reqs.contains_key(&nonce) {
-                break nonce;
-            }
-        }
-    }
-}
-
-impl<C, H, const BUCKET_SIZE: usize> DistributedHashTable<C, H, BUCKET_SIZE>
-where
-    C: UseCaseContext,
-    C::Runtime: UseCaseRuntime,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
@@ -355,114 +262,82 @@ where
     H::FetchErr: Into<FetchErr>,
 {
     // ========== Sending Message Helper ==========
-    fn send_store_rsp(
-        context: &C,
-        store_res: StoreResult,
-        msgid: Nonce,
-        source_route: SourceRoute,
-    ) {
-        let rsp = ReqRspMessage {
-            common_header: CommonHeader::new(
-                ProtocolMessageKind::StoreRsp,
-                *context.root_id(),
-                *source_route.destination(),
-                Some(msgid),
-                *context.uln_table().state_seq_nr(),
-                context.uln_table().size(),
-            ),
-            data: StoreRspData { status: store_res },
-            not_via: None,
-            source_route,
-        };
-
+    fn send_store_rsp(context: &C, store_res: StoreResult, msgid: Nonce, requester: NodeId) {
+        let rsp = dht::construct_dht_msg(
+            context,
+            ProtocolMessageKind::StoreRsp,
+            msgid,
+            requester,
+            StoreRspData { status: store_res },
+        );
         tracing::trace!(target: "distributed_hash_table", protocol_message = ?rsp, "Sending StoreRsp");
-        context
-            .runtime()
-            .send_message(rsp, context.uln_table().deref(), context.root_id());
-    }
-
-    fn send_dead_end(context: &C, msgid: Nonce, source_route: SourceRoute) {
-        let rsp = ReqRspMessage {
-            common_header: CommonHeader::new(
-                ProtocolMessageKind::Error,
-                *context.root_id(),
-                *source_route.destination(),
-                Some(msgid),
-                *context.uln_table().state_seq_nr(),
-                context.uln_table().size(),
-            ),
-            data: ErrorData::DeadEnd,
-            not_via: None,
-            source_route,
-        };
-
-        tracing::trace!(target: "distributed_hash_table", protocol_message = ?rsp, "Sending DeadEnd Error");
-        context
-            .runtime()
-            .send_message(rsp, context.uln_table().deref(), context.root_id());
+        dht::send_to_node(context, rsp, requester);
     }
 
     fn send_fetch_rsp(
         context: &C,
         data: Result<LHTOutput, FetchErr>,
         msgid: Nonce,
-        source_route: SourceRoute,
+        requester: NodeId,
     ) {
-        let rsp = ReqRspMessage {
-            common_header: CommonHeader::new(
-                ProtocolMessageKind::FetchRsp,
-                *context.root_id(),
-                *source_route.destination(),
-                Some(msgid),
-                *context.uln_table().state_seq_nr(),
-                context.uln_table().size(),
-            ),
-            data: FetchRspData { data },
-            not_via: None,
-            source_route,
-        };
-
-        tracing::trace!(target: "distributed_hash_table", protocol_message = ?rsp, "Sending FetchRsp");
-        context
-            .runtime()
-            .send_message(rsp, context.uln_table().deref(), context.root_id());
-    }
-
-    fn send_find_node_req(context: &C, destination: NodeId, k: NonZeroUsize, nonce: Nonce) {
-        let neighbors = match k.get().try_into() {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::warn!(
-                    target: "distributed_hash_table",
-                    %err,
-                    "Requested more nodes than FindNodeReq can address. Returning max value.",
-                );
-                u64::MAX
-            }
-        };
-
-        let req = dht::construct_req_rsp_msg_kbr(
+        let rsp = dht::construct_dht_msg(
             context,
-            ProtocolMessageKind::FindNodeReq,
-            nonce,
-            destination,
-            FindNodeReqData {
-                neighborhood: NonZeroU64::new(neighbors).unwrap(),
-            },
+            ProtocolMessageKind::FetchRsp,
+            msgid,
+            requester,
+            FetchRspData { data },
         );
-
-        tracing::debug!(
-            target: "distributed_hash_table",
-            %nonce,
-            protocol_message = ?req,
-            "Sending FindNodeReq",
-        );
-        context
-            .runtime()
-            .send_message(req, context.uln_table().deref(), context.root_id());
+        tracing::trace!(target: "distributed_hash_table", protocol_message = ?rsp, "Sending FetchRsp");
+        dht::send_to_node(context, rsp, requester);
     }
 
-    // ========== Handle Message Responses ==========
+    /// Sends a store of the key-value pairs that doesn't get a response (fire and forget)
+    /// to the `node`, e.g., a replica or a republish.
+    fn send_replica(
+        context: &C,
+        key: NodeId,
+        values: impl IntoIterator<Item = LHTInput>,
+        last_accessed_ms: Age,
+        node: NodeId,
+    ) {
+        // TODO: make this more efficient by just sending one big request
+        for data in values {
+            let req = dht::construct_dht_msg(
+                context,
+                ProtocolMessageKind::StoreReq,
+                Nonce::random(), // fire and forget, no distinct Nonce needed
+                node,
+                StoreReqData {
+                    handle: key,
+                    data,
+                    last_accessed_ms: Some(last_accessed_ms),
+                },
+            );
+            dht::send_to_node(context, req, node);
+        }
+    }
+
+    /// The contacts closest to the key that store the replicas of a key-value pair
+    /// besides this node.
+    fn replica_nodes(&self, context: &C, key: &NodeId) -> Vec<NodeId> {
+        let replicas = self
+            .config
+            .redundancy_factor
+            .resolve(BUCKET_SIZE)
+            .get()
+            .saturating_sub(1);
+        if replicas == 0 {
+            return Vec::new();
+        }
+        context
+            .routing_table()
+            .closest(key, replicas)
+            .into_iter()
+            .map(|(_, contact)| *contact.id())
+            .collect()
+    }
+
+    // ========== Handle Requests ==========
 
     #[instrument(
         level = Level::DEBUG,
@@ -473,115 +348,92 @@ where
             destination = %message.dest_id(),
         )
     )]
-    fn handle_store_req(
-        &mut self,
-        context: &C,
-        mut message: ReqRspMessage<StoreReqData<LHTInput>>,
-    ) {
+    fn handle_store_req(&mut self, context: &C, message: ReqRspMessage<StoreReqData<LHTInput>>) {
+        let destination = *message.dest_id();
+        // the source route only consists of the previous and this overlay hop
+        let requester = *message.common_header.src_node_id();
         let msg_id = message.msg_id();
-        let destination = message.dest_id();
-        if destination == context.root_id() {
-            let StoreReqData {
-                handle: key,
-                data: value,
-                last_accessed_ms,
-            } = message.data;
 
-            let now = context.runtime().current_time();
-            let store_res = match self.hash_table.store(key, value) {
-                Ok(_) if let Some(last_accessed) = last_accessed_ms => {
-                    tracing::debug!(
-                        target: "distributed_hash_table",
-                        reason = "final destination",
-                        "Register republish StoreReq",
-                    );
-
-                    let last_accessed = now
-                        .checked_sub(last_accessed.into())
-                        .expect("relative last_accessed underflow");
-
-                    let meta = self
-                        .hash_table
-                        .meta_mut(&key)
-                        .expect("metadata present for successfully stored key-value pair");
-                    meta.access(last_accessed);
-                    // The sender republished the key to all k closest nodes:
-                    // this node doesn't need to republish it in the suppression window.
-                    meta.republished(now);
-
-                    // Republish StoreReq are fire and forget: Don't respond with StoreRsp
-                    return;
-                }
-                Ok(ok) => {
-                    let meta = self
-                        .hash_table
-                        .meta_mut(&key)
-                        .expect("metadata present for successfully stored key-value pair");
-                    meta.access(now);
-                    // a (redundant) store by the publisher counts as republish
-                    meta.republished(now);
-
-                    Ok(ok.into())
-                }
-                Err(err) => Err(err.into()),
-            };
-
-            tracing::debug!(
-                target: "distributed_hash_table",
-                reason = "final destination",
-                ?store_res,
-                "Responding to StoreReq with StoreRsp",
-            );
-
-            return Self::send_store_rsp(
-                context,
-                store_res,
-                msg_id,
-                SourceRoute::from_reversed(message.source_route),
-            );
-        }
-
-        // route to next overlay hop
-        match context.routing_table().next_hop(destination) {
-            Some(next_overlay_hop) => {
-                assert_eq!(
-                    next_overlay_hop.state(),
-                    &ContactState::Valid,
-                    "invalid next overlay overlay hop"
-                );
-
-                let path = next_overlay_hop.into_path().unwrap();
-                message.source_route.extend(path);
-                message.source_route.advance();
-
+        // route to the node closest to the destination (the key or, for replicas, a node)
+        if destination != *context.root_id() {
+            let next_hop = dht::next_overlay_hop(context, &destination);
+            if next_hop != *context.root_id() {
                 tracing::trace!(
                     target: "distributed_hash_table",
-                    reason = "value not stored",
-                    next_overlay_hop = %message.destination(),
-                    uln = %message
-                        .source_route
-                        .current_hop(),
+                    %next_hop,
                     "Route StoreReq to next overlay hop by key-based routing",
                 );
-
-                context.runtime().send_message(
-                    message,
-                    context.uln_table().deref(),
-                    context.root_id(),
-                )
+                return dht::send_to_node(context, message, next_hop);
             }
-            None => {
+        }
+
+        let StoreReqData {
+            handle: key,
+            data: value,
+            last_accessed_ms,
+        } = message.data;
+        let now = context.runtime().current_time();
+
+        match (self.hash_table.store(key, value.clone()), last_accessed_ms) {
+            // a replica or republish of another node: fire and forget, no StoreRsp
+            (Ok(_), Some(last_accessed)) => {
                 tracing::debug!(
                     target: "distributed_hash_table",
-                    reason = "unable to complete route to destination",
-                    "Responding to StoreReq with DeadEnd Error",
+                    reason = "final destination",
+                    "Register republish StoreReq",
                 );
 
-                Self::send_dead_end(
-                    context,
-                    message.msg_id(),
-                    SourceRoute::from_reversed(message.source_route),
-                )
+                let last_accessed = now
+                    .checked_sub(last_accessed.into())
+                    .expect("relative last_accessed underflow");
+
+                let meta = self
+                    .hash_table
+                    .meta_mut(&key)
+                    .expect("metadata present for successfully stored key-value pair");
+                meta.access(last_accessed);
+                // The sender republished the key to all k closest nodes:
+                // this node doesn't need to republish it in the suppression window.
+                meta.republished(now);
+            }
+            (Err(err), Some(_)) => {
+                let err: StoreErr = err.into();
+                tracing::debug!(
+                    target: "distributed_hash_table",
+                    ?err,
+                    "Failed to store replica",
+                );
+            }
+            // a store of the publisher: this node is the closest node to the key
+            (Ok(ok), None) => {
+                let meta = self
+                    .hash_table
+                    .meta_mut(&key)
+                    .expect("metadata present for successfully stored key-value pair");
+                meta.access(now);
+                // the replicas are stored now
+                meta.republished(now);
+
+                let replicas = self.replica_nodes(context, &key);
+                tracing::debug!(
+                    target: "distributed_hash_table",
+                    reason = "closest node",
+                    ?replicas,
+                    "Responding to StoreReq with StoreRsp and replicating",
+                );
+                Self::send_store_rsp(context, Ok(ok.into()), msg_id, requester);
+                for node in replicas {
+                    Self::send_replica(context, key, [value.clone()], Age::from(0), node);
+                }
+            }
+            (Err(err), None) => {
+                let store_res = Err(err.into());
+                tracing::debug!(
+                    target: "distributed_hash_table",
+                    ?store_res,
+                    "Responding to StoreReq with StoreRsp",
+                );
+                Self::send_store_rsp(context, store_res, msg_id, requester);
             }
         }
     }
@@ -595,8 +447,10 @@ where
             destination = %message.dest_id(),
         )
     )]
-    fn handle_fetch_req(&mut self, context: &C, mut message: ReqRspMessage<FetchReqData>) {
+    fn handle_fetch_req(&mut self, context: &C, message: ReqRspMessage<FetchReqData>) {
         let key = &message.data.handle;
+        // the source route only consists of the previous and this overlay hop
+        let requester = *message.common_header.src_node_id();
         let fetch_err = match self.hash_table.fetch(key).map(|values| values.collect()) {
             Ok(values) => {
                 // record access
@@ -610,19 +464,13 @@ where
                     reason = "value stored",
                     "Responding to FetchReq with FetchRsp",
                 );
-                Self::send_fetch_rsp(
-                    context,
-                    Ok(values),
-                    message.msg_id(),
-                    SourceRoute::from_reversed(message.source_route),
-                );
-                return;
+                return Self::send_fetch_rsp(context, Ok(values), message.msg_id(), requester);
             }
             Err(fetch_err) => fetch_err,
         };
 
-        let destination = message.dest_id();
-        if destination != &message.data.handle {
+        let destination = *message.dest_id();
+        if destination != message.data.handle {
             // the message is going to routed by destination
             // therefor the resulting routing will not be key-based routing
             tracing::warn!(
@@ -632,64 +480,30 @@ where
                 "Received FetchReq where destination doesn't match requested key",
             );
         }
-        if destination == context.root_id() {
+
+        // route to next overlay hop (ideally this results in key-based routing)
+        let next_hop = dht::next_overlay_hop(context, &destination);
+        if destination == *context.root_id() || next_hop == *context.root_id() {
             tracing::debug!(
                 target: "distributed_hash_table",
                 reason = "final destination",
                 "Responding to FetchReq with FetchRsp",
             );
-
             return Self::send_fetch_rsp(
                 context,
                 Err(fetch_err.into()),
                 message.msg_id(),
-                SourceRoute::from_reversed(message.source_route),
+                requester,
             );
         }
 
-        // route to next overlay hop (ideally this results in key-based routing)
-        match context.routing_table().next_hop(destination) {
-            Some(next_overlay_hop) => {
-                assert_eq!(
-                    next_overlay_hop.state(),
-                    &ContactState::Valid,
-                    "invalid next overlay overlay hop"
-                );
-
-                let path = next_overlay_hop.into_path().unwrap();
-                message.source_route.extend(path);
-                message.source_route.advance();
-
-                tracing::trace!(
-                    target: "distributed_hash_table",
-                    reason = "value not stored",
-                    next_overlay_hop = %message.destination(),
-                    uln = %message
-                        .source_route
-                        .current_hop(),
-                    "Route FetchReq to next overlay hop",
-                );
-
-                context.runtime().send_message(
-                    message,
-                    context.uln_table().deref(),
-                    context.root_id(),
-                )
-            }
-            None => {
-                tracing::debug!(
-                    target: "distributed_hash_table",
-                    reason = "unable to route to nearer overlay hop",
-                    "Responding to FetchReq with FetchRsp",
-                );
-                Self::send_fetch_rsp(
-                    context,
-                    Err(fetch_err.into()),
-                    message.msg_id(),
-                    SourceRoute::from_reversed(message.source_route),
-                )
-            }
-        }
+        tracing::trace!(
+            target: "distributed_hash_table",
+            reason = "value not stored",
+            %next_hop,
+            "Route FetchReq to next overlay hop",
+        );
+        dht::send_to_node(context, message, next_hop);
     }
 
     // ========== Republishing ==========
@@ -752,106 +566,44 @@ where
             }
             log::debug!(target: "distributed_hash_table", "Replicate local hash entry at nearer node: [{}] at [{}]", key, contact.id());
 
-            let last_accessed_ms = self
-                .hash_table
-                .meta(key)
-                .expect("key in LocalHashTable should have metadata attached")
-                .last_access()
-                .map(|last_access| {
-                    Age::from(now.saturating_duration_since(last_access).as_millis() as u64)
-                });
-
-            // TODO: make this more efficient by just sending one big request
-            for value in values {
-                let data = StoreReqData {
-                    handle: *key,
-                    data: value,
-                    last_accessed_ms,
-                };
-                dht::send_store_req_kbr(context, Nonce::random(), data, *key);
-            }
+            let last_accessed_ms = self.last_accessed_age(key, now);
+            Self::send_replica(context, *key, values, last_accessed_ms, *contact.id());
         }
     }
 
-    #[instrument(
-        level = Level::TRACE,
-        target = "distributed_hash_table",
-        skip(self, context),
-    )]
-    fn init_republish_key(&mut self, context: &C, key: NodeId) {
-        let destination = key;
-        let redundancy = self.config.redundancy_factor.resolve(BUCKET_SIZE);
-
-        let nonce = self.generate_distinct_nonce();
-        Self::send_find_node_req(context, destination, redundancy, nonce);
-
-        self.register_pending_req(
-            context,
-            destination,
-            nonce,
-            ProtocolMessageKind::FindNodeRsp,
-            self.config.find_node_timeout,
-            TimerHook::TimeoutFindNodeReq(nonce),
-            ResponseHook::RepublishKey { key },
-        );
-    }
-
-    #[instrument(
-        level = Level::TRACE,
-        target = "distributed_hash_table",
-        skip(self, context),
-    )]
-    fn republish_key(
-        &mut self,
-        context: &C,
-        key: &NodeId,
-        source_route_to_closest: SourceRoute,
-        kpaths_to_redundant_copies_via_closest: Vec<Path>,
-    ) {
-        // republish received in the meantime
-        if !self.key_republish_needed(context, key) {
-            return;
-        }
-        let Ok(key_data) = self.hash_table.fetch(key) else {
-            return;
-        };
-
-        let now = context.runtime().current_time();
-        let nonce = Nonce::random(); // fire and forget, no distinct Nonce needed
-        let last_accessed_ms = self
-            .hash_table
+    /// The age of the last access of the key, sent with replicas and republishes.
+    fn last_accessed_age(&self, key: &NodeId, now: std::time::Instant) -> Age {
+        self.hash_table
             .meta(key)
             .expect("key in LocalHashTable should have metadata attached")
             .last_access()
-            .map(|last_access| {
+            .map_or(Age::from(0), |last_access| {
                 Age::from(now.saturating_duration_since(last_access).as_millis() as u64)
-            });
-        let paths: Vec<_> = kpaths_to_redundant_copies_via_closest
-            .into_iter()
-            .map(|path_via_closest| {
-                let mut s = source_route_to_closest.clone();
-                s.extend(path_via_closest);
-                s
             })
-            .collect();
+    }
 
-        // TODO: make this more efficient by just sending one big request
-        for data in key_data {
-            let payload = StoreReqData {
-                handle: *key,
-                data,
-                last_accessed_ms,
-            };
-            dht::send_store_req(
+    /// Republishes the key-value pairs of the key to the closest contacts to the key.
+    #[instrument(
+        level = Level::TRACE,
+        target = "distributed_hash_table",
+        skip(self, context),
+    )]
+    fn republish_key(&mut self, context: &C, key: &NodeId) {
+        let Ok(values) = self.hash_table.fetch(key) else {
+            return;
+        };
+        let values: Vec<_> = values.collect();
+        let now = context.runtime().current_time();
+        let last_accessed_ms = self.last_accessed_age(key, now);
+
+        for node in self.replica_nodes(context, key) {
+            Self::send_replica(
                 context,
-                nonce,
-                payload.clone(),
-                source_route_to_closest.clone(),
+                *key,
+                values.iter().cloned(),
+                last_accessed_ms,
+                node,
             );
-
-            for contact_path in paths.iter().cloned() {
-                dht::send_store_req(context, nonce, payload.clone(), contact_path);
-            }
         }
 
         // suppresses further republishes of the key in the suppression window
@@ -935,7 +687,7 @@ where
 
             // 2. Republish key
             if self.key_republish_needed(context, &key) {
-                self.init_republish_key(context, key);
+                self.republish_key(context, &key);
             }
         }
     }
@@ -975,34 +727,24 @@ where
     ) -> Result<Self::Value, Self::Error> {
         match (event, &mut self.state) {
             // ========== Respond to Requests ==========
-            (UseCaseEvent::Message(ProtocolMessage::StoreReq(req), _), _) => {
+            // from the previous overlay hop or this node
+            (
+                UseCaseEvent::NodeIpMessage(ProtocolMessage::StoreReq(req), _)
+                | UseCaseEvent::Message(ProtocolMessage::StoreReq(req), _),
+                _,
+            ) => {
                 self.handle_store_req(context, req);
             }
-            (UseCaseEvent::Message(ProtocolMessage::FetchReq(req), _), _) => {
+            (
+                UseCaseEvent::NodeIpMessage(ProtocolMessage::FetchReq(req), _)
+                | UseCaseEvent::Message(ProtocolMessage::FetchReq(req), _),
+                _,
+            ) => {
                 self.handle_fetch_req(context, req);
             }
             // ========== Handle Timers ==========
-            (
-                UseCaseEvent::Timer(ref id),
-                DHTState::Running {
-                    timer_hooks,
-                    pending_reqs,
-                    ..
-                },
-            ) => {
+            (UseCaseEvent::Timer(ref id), DHTState::Running { timer_hooks }) => {
                 match timer_hooks.remove(id) {
-                    Some(timeout_hook @ TimerHook::TimeoutFindNodeReq(nonce)) => {
-                        // timeout timer still fires if successfully completed request
-                        if let Some(req) = pending_reqs.remove(&nonce) {
-                            tracing::debug!(
-                                target: "distributed_hash_table",
-                                %nonce,
-                                kind=%timeout_hook,
-                                request=?req,
-                                "Request timed out",
-                            );
-                        };
-                    }
                     Some(TimerHook::GarbageCollection) => {
                         // register timer first to use &mut self later
                         let timer_id = context
@@ -1014,52 +756,6 @@ where
                     }
                     None => {}
                 };
-            }
-            // ========== Handle Responses ==========
-            (
-                UseCaseEvent::Message(message @ ProtocolMessage::FindNodeRsp(_), _),
-                DHTState::Running { pending_reqs, .. },
-            ) => {
-                // FIND CORRESPONDING PENDING REQUEST
-                let nonce = message
-                    .msg_id()
-                    .expect("RPC response message have a message-id");
-                let Occupied(req_state_entry) = pending_reqs.entry(nonce) else {
-                    return Ok(());
-                };
-                let expected_response_kind = req_state_entry.get().response_kind;
-                if message.kind() != expected_response_kind {
-                    tracing::trace!(
-                        target: "distributed_hash_table",
-                        %nonce,
-                        expected_kind = ?expected_response_kind,
-                        kind = ?message.kind(),
-                        "received unexpected response kind",
-                    );
-                    return Ok(());
-                }
-
-                // HANDLE RESPONSE
-                let state = req_state_entry.remove();
-                let ResponseHook::RepublishKey { key } = state.response_hook;
-                let ProtocolMessage::FindNodeRsp(ReqRspMessage {
-                    source_route,
-                    data: rtable,
-                    ..
-                }) = message
-                else {
-                    unreachable!("only handles FindNodeRsp");
-                };
-                self.republish_key(
-                    context,
-                    &key,
-                    SourceRoute::from_reversed(source_route),
-                    rtable
-                        .contacts
-                        .into_iter()
-                        .filter_map(Contact::into_path)
-                        .collect(),
-                );
             }
             // ========== Republish values ==========
             (UseCaseEvent::Contact(contact_event), _) => match *contact_event {
@@ -1112,7 +808,6 @@ where
 
         self.state = DHTState::Running {
             timer_hooks: std::iter::once((timer_id, TimerHook::GarbageCollection)).collect(),
-            pending_reqs: Default::default(),
         };
 
         Ok(())
@@ -1374,9 +1069,14 @@ mod tests {
         // Check if message is forwarded
         let output: Vec<_> = sync_context.runtime().output().collect();
         assert_eq!(output.len(), 1);
-        if let Output::SendProtocolMessage(ProtocolMessage::StoreReq(req), _) = &output[0] {
+        if let Output::SendToNodeIp(ProtocolMessage::StoreReq(req), node) = &output[0] {
             assert_eq!(req.msg_id(), 123.into());
-            assert_eq!(*req.destination(), neighbor_id);
+            assert_eq!(*node, neighbor_id);
+            // only the overlay hops: no path to the next overlay hop
+            assert_eq!(
+                req.source_route.iter().copied().collect::<Vec<_>>(),
+                vec![root_id, neighbor_id]
+            );
         } else {
             panic!("Expected forwarded StoreReq, got {:?}", output[0]);
         }
@@ -1454,25 +1154,17 @@ mod tests {
             .unwrap();
         assert!(dht.key_republish_needed(&sync_context, &key));
 
-        // the neighbor is the closest node to the key
-        dht.republish_key(
-            &sync_context,
-            &key,
-            SourceRoute::new(root_id, neighbor_id),
-            vec![],
+        dht.republish_key(&sync_context, &key);
+        let output: Vec<_> = sync_context.runtime().output().collect();
+        let [Output::SendToNodeIp(ProtocolMessage::StoreReq(req), node)] = &output[..] else {
+            panic!("Expected one StoreReq to the neighbor, got {output:?}");
+        };
+        assert_eq!(*node, neighbor_id);
+        assert!(
+            req.data.last_accessed_ms.is_some(),
+            "republish expects no response"
         );
-        assert_eq!(sync_context.runtime().output().count(), 1);
         assert!(!dht.key_republish_needed(&sync_context, &key));
-
-        // a second FindNodeRsp for the same key doesn't republish it again
-        // the neighbor is the closest node to the key
-        dht.republish_key(
-            &sync_context,
-            &key,
-            SourceRoute::new(root_id, neighbor_id),
-            vec![],
-        );
-        assert_eq!(sync_context.runtime().output().count(), 0);
     }
 
     #[test]
@@ -1534,11 +1226,12 @@ mod tests {
 
             let output: Vec<_> = sync_context.runtime().output().collect();
             if replicated {
-                let [Output::SendProtocolMessage(ProtocolMessage::StoreReq(req), _)] = &output[..]
+                let [Output::SendToNodeIp(ProtocolMessage::StoreReq(req), node)] = &output[..]
                 else {
                     panic!("Expected one StoreReq to {contact_id}, got {output:?}");
                 };
-                assert_eq!(*req.destination(), contact_id);
+                assert_eq!(*node, contact_id);
+                assert_eq!(*req.dest_id(), contact_id);
             } else {
                 assert!(
                     output.is_empty(),
@@ -1546,5 +1239,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn closest_node_responds_to_the_requester_and_replicates() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        // the contact is farther from the key than this node
+        let root_id = NodeId::with_lsb(0x21);
+        let contact_id = NodeId::with_msb(1);
+        let requester = NodeId::with_msb(2);
+        let key = NodeId::with_lsb(0x20);
+        let sync_context = context_with_neighbor(root_id, contact_id);
+        let mut dht = DistributedHashTable::<_, SingleValueHashTable, 20>::default();
+        dht.start(&sync_context).unwrap();
+
+        let mut req = store_req_to_root(requester, key, None);
+        if let ProtocolMessage::StoreReq(req) = &mut req {
+            req.common_header = CommonHeader::new(
+                ProtocolMessageKind::StoreReq,
+                requester,
+                key,
+                Some(123.into()),
+                StateSeqNr::Invalid,
+                0,
+            );
+        }
+        dht.handle_event(&sync_context, UseCaseEvent::NodeIpMessage(req, requester))
+            .unwrap();
+
+        assert!(
+            dht.hash_table.fetch(&key).is_ok(),
+            "stored at the closest node"
+        );
+        let output: Vec<_> = sync_context.runtime().output().collect();
+        let [
+            Output::SendToNodeIp(ProtocolMessage::StoreRsp(rsp), rsp_node),
+            Output::SendToNodeIp(ProtocolMessage::StoreReq(replica), replica_node),
+        ] = &output[..]
+        else {
+            panic!("Expected a StoreRsp and a replica, got {output:?}");
+        };
+        assert_eq!(*rsp_node, requester);
+        assert_eq!(rsp.msg_id(), 123.into());
+        assert_eq!(rsp.data.status, Ok(StoreOk::Created));
+        assert_eq!(*replica_node, contact_id);
+        assert_eq!(*replica.dest_id(), contact_id);
+        assert!(
+            replica.data.last_accessed_ms.is_some(),
+            "replicas get no response"
+        );
+    }
+
+    #[test]
+    fn fetch_reqs_are_sent_to_the_nodeip_of_the_next_overlay_hop() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        let root_id = NodeId::with_lsb(0x01);
+        let closer_id = NodeId::with_lsb(0x21);
+        let requester = NodeId::with_msb(2);
+        let key = NodeId::with_lsb(0x20);
+        let sync_context = context_with_neighbor(root_id, closer_id);
+        let mut dht = DistributedHashTable::<_, SingleValueHashTable, 20>::default();
+        dht.start(&sync_context).unwrap();
+
+        let req = ReqRspMessage {
+            common_header: CommonHeader::new(
+                ProtocolMessageKind::FetchReq,
+                requester,
+                key,
+                Some(7.into()),
+                StateSeqNr::Invalid,
+                0,
+            ),
+            data: FetchReqData { handle: key },
+            not_via: None,
+            source_route: SourceRoute::new(requester, Path::from(root_id)),
+        };
+        dht.handle_event(
+            &sync_context,
+            UseCaseEvent::NodeIpMessage(req.into(), requester),
+        )
+        .unwrap();
+
+        let output: Vec<_> = sync_context.runtime().output().collect();
+        let [Output::SendToNodeIp(ProtocolMessage::FetchReq(fwd), node)] = &output[..] else {
+            panic!("Expected the FetchReq to the next overlay hop, got {output:?}");
+        };
+        assert_eq!(*node, closer_id);
+        assert_eq!(
+            fwd.common_header.src_node_id(),
+            &requester,
+            "the response goes to the requester"
+        );
+        assert_eq!(
+            fwd.source_route.iter().copied().collect::<Vec<_>>(),
+            vec![root_id, closer_id]
+        );
     }
 }

@@ -75,6 +75,7 @@ use crate::{
         },
         sender::{
             AsyncProtocolMessageSender,
+            MessageDestination,
             error::SenderError,
         },
     },
@@ -252,7 +253,15 @@ where
         let (pm_sender_tx, mut pm_sender_rx) = mpsc::channel(buffer_size::SEND_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Sender channel").spawn(async move {
             while let Some((msg, dest, kira_span)) = pm_sender_rx.recv().await {
-                match pm_sender.send_message(msg, dest).instrument(kira_span).await {
+                let sent = match dest {
+                    MessageDestination::Underlay(dest) => {
+                        pm_sender.send_message(msg, dest).instrument(kira_span).await
+                    }
+                    MessageDestination::NodeIp(node) => {
+                        pm_sender.send_to_node_ip(msg, node).instrument(kira_span).await
+                    }
+                };
+                match sent {
                     Ok(()) => {}
                     Err(SenderError::Closed) => {
                         log::debug!(target: "kira", "Protocol message sender closed: {}", SenderError::Closed);

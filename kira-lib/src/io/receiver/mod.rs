@@ -34,11 +34,21 @@ pub trait LocalAsyncProtocolMessageReceiver {
     async fn recv(&mut self) -> Option<Result<ReceivedMessage, RecvError>>;
 }
 
-/// A received [ProtocolMessage], the [UnderlayNeighborId] it was received from and when.
+/// A received [ProtocolMessage], where it was received from and when.
 ///
 /// The time of receipt may be well before the message is processed, e.g., if it waited in the
 /// receive buffer of the socket.
-pub type ReceivedMessage = (ProtocolMessage, UnderlayNeighborId, std::time::Instant);
+pub type ReceivedMessage = (ProtocolMessage, MessageSource, std::time::Instant);
+
+/// Where a [ProtocolMessage] was received from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageSource {
+    /// An underlay neighbor.
+    UnderlayNeighbor(UnderlayNeighborId),
+    /// The node with the [NodeId](kira_r2kad::domain::NodeId) sent it to the NodeIP of this
+    /// node, via the forwarding tier.
+    NodeIp(kira_r2kad::domain::NodeId),
+}
 
 /// Struct wrapping an [AsyncProtocolMessageReceiver] for implementing [Stream] and
 /// [TryStream](futures::prelude::TryStream).
