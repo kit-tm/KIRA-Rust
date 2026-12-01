@@ -84,7 +84,10 @@ pub const DEFAULT_COLLECT_INTERVAL: Duration = Duration::from_mins(1);
 /// A key-value pair is evicted from the [LocalHashTable] if not accessed for the duration.
 pub const DEFAULT_KEY_VALUE_TIMEOUT: Duration = Duration::from_hours(4);
 
-/// TODO: DOCUMENT
+/// A node doesn't republish a key for the duration after it republished the key
+/// or received a store of the key (see [`republish_suppression_window`]).
+///
+/// [`republish_suppression_window`]: DistributedHashTableConfig::republish_suppression_window
 pub const DEFAULT_REPUBLISH_SUPPRESSION_WINDOW: Duration = Duration::from_mins(5);
 
 /// Configuration for [DistributedHashTable].
@@ -122,7 +125,16 @@ pub struct DistributedHashTableConfig {
     /// Determines the number of additional data replications stored in the network.
     pub redundancy_factor: RedundancyFactor,
 
-    /// TODO: DOCUMENT
+    /// A node republishes a key at most once in this window: republishing the key
+    /// or receiving a store of it (from the publisher or another replica)
+    /// suppresses the periodic republish of the key ([`collect_interval`]) until
+    /// the window has passed.
+    ///
+    /// With k replicas, the first replica whose garbage collection finds the
+    /// window passed republishes the key to the others, so the key is republished
+    /// about once per window instead of once per replica and collect interval.
+    ///
+    /// [`collect_interval`]: DistributedHashTableConfig::collect_interval
     pub republish_suppression_window: Duration,
 }
 
@@ -475,6 +487,7 @@ where
                 last_accessed_ms,
             } = message.data;
 
+            let now = context.runtime().current_time();
             let store_res = match self.hash_table.store(key, value) {
                 Ok(_) if let Some(last_accessed) = last_accessed_ms => {
                     tracing::debug!(
@@ -483,25 +496,30 @@ where
                         "Register republish StoreReq",
                     );
 
-                    let last_accessed = context
-                        .runtime()
-                        .current_time()
+                    let last_accessed = now
                         .checked_sub(last_accessed.into())
                         .expect("relative last_accessed underflow");
 
-                    self.hash_table
+                    let meta = self
+                        .hash_table
                         .meta_mut(&key)
-                        .expect("metadata present for successfully stored key-value pair")
-                        .access(last_accessed);
+                        .expect("metadata present for successfully stored key-value pair");
+                    meta.access(last_accessed);
+                    // The sender republished the key to all k closest nodes:
+                    // this node doesn't need to republish it in the suppression window.
+                    meta.republished(now);
 
                     // Republish StoreReq are fire and forget: Don't respond with StoreRsp
                     return;
                 }
                 Ok(ok) => {
-                    self.hash_table
+                    let meta = self
+                        .hash_table
                         .meta_mut(&key)
-                        .expect("metadata present for successfully stored key-value pair")
-                        .access(context.runtime().current_time());
+                        .expect("metadata present for successfully stored key-value pair");
+                    meta.access(now);
+                    // a (redundant) store by the publisher counts as republish
+                    meta.republished(now);
 
                     Ok(ok.into())
                 }
@@ -725,12 +743,11 @@ where
         let now = context.runtime().current_time();
 
         for (key, values) in self.hash_table.fetch_all() {
-            let contact_prefix = contact.id().shared_prefix_len(key);
-            let root_prefix = context.root_id().shared_prefix_len(key);
-
+            // only replicate at contacts closer (XOR distance) to the key than this node
+            //
             // FIXME: Don't republish to closer node if key-value pair is only kept
             // at the node for redundancy <=> node is not closest to key
-            if contact_prefix > root_prefix {
+            if (contact.id() ^ key) >= (context.root_id() ^ key) {
                 continue;
             }
             log::debug!(target: "distributed_hash_table", "Replicate local hash entry at nearer node: [{}] at [{}]", key, contact.id());
@@ -785,7 +802,7 @@ where
         skip(self, context),
     )]
     fn republish_key(
-        &self,
+        &mut self,
         context: &C,
         key: &NodeId,
         source_route_to_closest: SourceRoute,
@@ -836,6 +853,12 @@ where
                 dht::send_store_req(context, nonce, payload.clone(), contact_path);
             }
         }
+
+        // suppresses further republishes of the key in the suppression window
+        self.hash_table
+            .meta_mut(key)
+            .expect("key in LocalHashTable should have metadata attached")
+            .republished(now);
     }
 }
 
@@ -1146,6 +1169,7 @@ mod tests {
             testing::TestingUseCaseRuntime,
         },
         use_cases::{
+            ContactEvent,
             EventHandler,
             UseCase,
             UseCaseEvent,
@@ -1358,5 +1382,169 @@ mod tests {
         }
     }
 
-    // TODO: tests for periodic republish
+    /// Context with one underlay neighbor that is also a contact in the routing table.
+    fn context_with_neighbor(
+        root_id: NodeId,
+        neighbor_id: NodeId,
+    ) -> SyncContext<SingleBucketRT<20>, TestingUseCaseRuntime, (), InMemoryULNTable, ()> {
+        let mut routing_table = SingleBucketRT::<20>::new(root_id);
+        routing_table
+            .insert(Contact::new(
+                Path::from(neighbor_id),
+                SafeStateSeqNr::try_from(1).unwrap(),
+            ))
+            .unwrap();
+        let mut uln_table = InMemoryULNTable::new();
+        uln_table.insert(
+            neighbor_id,
+            UnderlayNeighborId {
+                interface_id: 1.try_into().unwrap(),
+                connection_id: 0.into(),
+            },
+        );
+        SyncContext::new(ContextConfig {
+            root_id,
+            routing_table,
+            uln_table,
+            insertion_strategy: (),
+            runtime: TestingUseCaseRuntime::default(),
+            vicinity_graph: (),
+        })
+    }
+
+    fn store_req_to_root(
+        root_id: NodeId,
+        key: NodeId,
+        last_accessed_ms: Option<Age>,
+    ) -> ProtocolMessage {
+        ReqRspMessage {
+            common_header: CommonHeader::new(
+                ProtocolMessageKind::StoreReq,
+                root_id,
+                root_id,
+                Some(123.into()),
+                StateSeqNr::Invalid,
+                0,
+            ),
+            data: StoreReqData {
+                handle: key,
+                data: LHTInput::from(vec![1, 2, 3]),
+                last_accessed_ms,
+            },
+            not_via: None,
+            source_route: SourceRoute::new(root_id, root_id),
+        }
+        .into()
+    }
+
+    #[test]
+    fn republishing_a_key_suppresses_further_republishes() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        let root_id = NodeId::with_msb(1);
+        let neighbor_id = NodeId::with_msb(2);
+        let sync_context = context_with_neighbor(root_id, neighbor_id);
+        let mut dht = DistributedHashTable::<_, SingleValueHashTable, 20>::default();
+        dht.start(&sync_context).unwrap();
+
+        let key = NodeId::with_lsb(2);
+        dht.hash_table
+            .store(key, LHTInput::from(vec![1, 2, 3]))
+            .unwrap();
+        assert!(dht.key_republish_needed(&sync_context, &key));
+
+        // the neighbor is the closest node to the key
+        dht.republish_key(
+            &sync_context,
+            &key,
+            SourceRoute::new(root_id, neighbor_id),
+            vec![],
+        );
+        assert_eq!(sync_context.runtime().output().count(), 1);
+        assert!(!dht.key_republish_needed(&sync_context, &key));
+
+        // a second FindNodeRsp for the same key doesn't republish it again
+        // the neighbor is the closest node to the key
+        dht.republish_key(
+            &sync_context,
+            &key,
+            SourceRoute::new(root_id, neighbor_id),
+            vec![],
+        );
+        assert_eq!(sync_context.runtime().output().count(), 0);
+    }
+
+    #[test]
+    fn received_stores_suppress_republishes() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        let root_id = NodeId::with_msb(1);
+        let sync_context = context_with_neighbor(root_id, NodeId::with_msb(2));
+        let mut dht = DistributedHashTable::<_, SingleValueHashTable, 20>::default();
+        dht.start(&sync_context).unwrap();
+
+        // republish of another replica (fire and forget) and store of the publisher
+        for (key, last_accessed_ms) in [
+            (NodeId::with_lsb(2), Some(Age::from(1000))),
+            (NodeId::with_lsb(3), None),
+        ] {
+            dht.handle_event(
+                &sync_context,
+                UseCaseEvent::Message(
+                    store_req_to_root(root_id, key, last_accessed_ms),
+                    UnderlayNeighborSource::Local,
+                ),
+            )
+            .unwrap();
+            assert!(dht.hash_table.fetch(&key).is_ok());
+            assert!(
+                !dht.key_republish_needed(&sync_context, &key),
+                "republish of {key} not suppressed"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_are_replicated_only_at_closer_contacts() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        let root_id = NodeId::with_lsb(0x01);
+        let closer_id = NodeId::with_lsb(0x21);
+        let farther_id = NodeId::with_msb(1);
+        let key = NodeId::with_lsb(0x20);
+
+        for (contact_id, replicated) in [(farther_id, false), (closer_id, true)] {
+            let sync_context = context_with_neighbor(root_id, contact_id);
+            let mut dht = DistributedHashTable::<_, SingleValueHashTable, 20>::default();
+            dht.start(&sync_context).unwrap();
+            dht.hash_table
+                .store(key, LHTInput::from(vec![1, 2, 3]))
+                .unwrap();
+
+            let contact =
+                Contact::new(Path::from(contact_id), SafeStateSeqNr::try_from(1).unwrap());
+            dht.handle_event(
+                &sync_context,
+                UseCaseEvent::Contact(Box::new(ContactEvent::New(contact))),
+            )
+            .unwrap();
+
+            let output: Vec<_> = sync_context.runtime().output().collect();
+            if replicated {
+                let [Output::SendProtocolMessage(ProtocolMessage::StoreReq(req), _)] = &output[..]
+                else {
+                    panic!("Expected one StoreReq to {contact_id}, got {output:?}");
+                };
+                assert_eq!(*req.destination(), contact_id);
+            } else {
+                assert!(
+                    output.is_empty(),
+                    "replicated at farther contact: {output:?}"
+                );
+            }
+        }
+    }
 }
