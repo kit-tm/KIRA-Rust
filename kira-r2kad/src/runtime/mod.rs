@@ -150,6 +150,30 @@ pub trait UseCaseRuntime {
         self.send_message_via(protocol_message, underlay_dest);
     }
 
+    /// Sends a [ProtocolMessage] to the NodeIP of the `node` via the forwarding tier
+    /// ([Output::SendToNodeIp](crate::Output::SendToNodeIp)).
+    ///
+    /// The nodes on the path to the `node` don't process the message.
+    fn send_message_to_node_ip<P: Into<ProtocolMessage>>(&self, protocol_message: P, node: NodeId);
+
+    /// Sends a [ProtocolMessage] to the NodeIP of the `node`
+    /// ([send_message_to_node_ip](UseCaseRuntime::send_message_to_node_ip)),
+    /// or delivers it by [_local broadcast_] if the `node` is the `root_id`.
+    ///
+    /// [_local broadcast_]: UseCaseRuntime::broadcast_event
+    fn send_message_to_node<P: Into<ProtocolMessage>>(
+        &self,
+        protocol_message: P,
+        node: &NodeId,
+        root_id: &NodeId,
+    ) {
+        let protocol_message: ProtocolMessage = protocol_message.into();
+        if node == root_id {
+            return self.broadcast_event(protocol_message);
+        }
+        self.send_message_to_node_ip(protocol_message, *node);
+    }
+
     /// Sends an [ForwardingTablesUpdate] request to the forwarding tables.
     fn update_fwd_tables<U: Into<ForwardingTablesUpdate>>(&self, update: U);
 
@@ -206,6 +230,10 @@ impl<UR: UseCaseRuntime, D: Deref<Target = UR>> UseCaseRuntime for D {
         destination: UnderlayNeighborDestination,
     ) {
         self.deref().send_message_via(protocol_message, destination);
+    }
+
+    fn send_message_to_node_ip<P: Into<ProtocolMessage>>(&self, protocol_message: P, node: NodeId) {
+        self.deref().send_message_to_node_ip(protocol_message, node);
     }
 
     fn update_fwd_tables<U: Into<ForwardingTablesUpdate>>(&self, update: U) {

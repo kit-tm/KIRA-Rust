@@ -2,9 +2,13 @@
 //!
 //! The protocol (JSON lines) is defined in [kira_r2kad::domain::control].
 //! Requests are passed to the R²/KAD instance as [ApiEvent]s.
+//! Names registered on a connection (see [ControlRequest::RegisterName]) are
+//! refreshed in the DHT until they are deregistered or the connection closes.
 
 use std::{
+    collections::HashMap,
     io,
+    net::Ipv6Addr,
     os::unix::fs::{
         FileTypeExt,
         PermissionsExt,
@@ -60,6 +64,93 @@ pub struct ControlConfig {
     pub key_ip_prefix: String,
     /// Whether the node routes packets to KeyIPs (key-based routing).
     pub key_routing: bool,
+    /// Where applications register names, `None` if the node doesn't resolve names.
+    pub names: Option<NameConfig>,
+}
+
+/// Configuration of the names applications register for the node.
+#[derive(Debug, Clone)]
+pub struct NameConfig {
+    /// The DNS zone of the names, e.g., `kira.internal`.
+    pub zone: String,
+    /// The NodeIP registered under the names.
+    pub node_ip: Ipv6Addr,
+}
+
+/// The names registered on a connection, whose refreshes stop with the connection.
+#[derive(Default)]
+struct Registrations(HashMap<String, tokio::task::AbortHandle>);
+
+impl Registrations {
+    fn register(
+        &mut self,
+        config: Option<&NameConfig>,
+        sender: &mpsc::Sender<DebugEvent>,
+        name: &str,
+    ) -> Result<ControlResponse, String> {
+        let Some(config) = config else {
+            return Err("names are not resolved on this node (DNS disabled)".to_string());
+        };
+        #[cfg(feature = "dns")]
+        {
+            let fqdn =
+                crate::dns::record::qualify(name, &config.zone).map_err(|e| e.to_string())?;
+            if !self.0.contains_key(&fqdn) {
+                log::info!(target: "control", "Registering {fqdn} -> {} for a local application", config.node_ip);
+                let dht = crate::dht::DhtClient::new(sender.clone());
+                let task = tokio::task::Builder::new()
+                    .name("DNS registration (control)")
+                    .spawn(crate::dns::register(dht, fqdn.clone(), config.node_ip))
+                    .map_err(|e| e.to_string())?;
+                self.0.insert(fqdn.clone(), task.abort_handle());
+            }
+            Ok(ControlResponse::NameRegistered {
+                name: fqdn,
+                node_ip: config.node_ip,
+            })
+        }
+        #[cfg(not(feature = "dns"))]
+        {
+            let _ = (sender, name, config);
+            Err("names are not supported by this build (feature `dns`)".to_string())
+        }
+    }
+
+    fn deregister(
+        &mut self,
+        config: Option<&NameConfig>,
+        name: &str,
+    ) -> Result<ControlResponse, String> {
+        let Some(config) = config else {
+            return Err("names are not resolved on this node (DNS disabled)".to_string());
+        };
+        #[cfg(feature = "dns")]
+        {
+            let fqdn =
+                crate::dns::record::qualify(name, &config.zone).map_err(|e| e.to_string())?;
+            let task = self
+                .0
+                .remove(&fqdn)
+                .ok_or_else(|| format!("{fqdn} is not registered on this connection"))?;
+            task.abort();
+            log::info!(target: "control", "No longer refreshing {fqdn}");
+            Ok(ControlResponse::NameDeregistered { name: fqdn })
+        }
+        #[cfg(not(feature = "dns"))]
+        {
+            let _ = (name, config);
+            Err("names are not supported by this build (feature `dns`)".to_string())
+        }
+    }
+}
+
+impl Drop for Registrations {
+    fn drop(&mut self) {
+        for (fqdn, task) in self.0.drain() {
+            log::info!(target: "control", "No longer refreshing {fqdn}: connection closed");
+            task.abort();
+        }
+    }
 }
 
 /// Binds the socket of the control interface.
@@ -148,6 +239,7 @@ async fn handle_connection(
 ) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
+    let mut registrations = Registrations::default();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -184,6 +276,12 @@ async fn handle_connection(
             ControlRequest::KeyRoute { key } => ask(sender, |tx| ApiEvent::KeyRoute(key, tx))
                 .await
                 .map(ControlResponse::KeyRoute),
+            ControlRequest::RegisterName { name } => {
+                registrations.register(config.names.as_ref(), sender, &name)
+            }
+            ControlRequest::DeregisterName { name } => {
+                registrations.deregister(config.names.as_ref(), &name)
+            }
             ControlRequest::Subscribe => {
                 let (tx, mut events) = mpsc::unbounded_channel();
                 if sender

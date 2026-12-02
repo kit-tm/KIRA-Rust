@@ -10,13 +10,15 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["udp-tokio", "api", "swagger_doc", "format-binrw", "control-socket"]
+default = ["udp-tokio", "api", "swagger_doc", "format-binrw", "control-socket", "dns"]
 #bench = ["log/release_max_level_off"]
 api = ["axum", "hex", "sha2", "base64", "serde", "serde/derive", "serde_json"]
 swagger_doc = ["utoipa", "utoipa-swagger-ui", "api", "itertools"]
 udp-tokio = ["tokio/net"]
 # local control interface on a Unix domain socket (JSON lines)
 control-socket = ["tokio/net", "tokio/io-util", "serde", "serde_json"]
+# DNS resolver for names registered in the DHT
+dns = ["tokio/net"]
 # BinRW message format (default)
 format-binrw = ["binrw", "kira-r2kad/binrw"]
 # CBOR message format

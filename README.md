@@ -42,6 +42,10 @@ To generate and view the documentation for the respective packages, run:
 make doc
 ```
 
+Further documents:
+
+- [Node names (`*.kira.internal`)](docs/dns.md): resolving the names of KIRA nodes via the DHT
+
 ## Fast Forwarding
 
 Data packets are forwarded along paths identified by PathIDs (see section 3.10 of the [KIRA] draft).
@@ -128,6 +132,9 @@ echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
 Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
 paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
 notifications about changed contacts and underlay neighbors.
+`register_name` and `deregister_name` (`"name": "xyz-service"`) register the node's NodeIP
+under a DNS name while the connection is open, e.g. for a service several nodes offer
+(see [docs/dns.md](docs/dns.md#service-names)).
 See `kira_r2kad::domain::control` for the message definitions.
 
 ## Cloning the repository
@@ -193,6 +200,12 @@ systemctl enable --now kirad@$(systemd-escape 4,2).service
 
 This will exclude the interface `4` and `2` interface from being managed by the routing daemon.
 You can obtain a list of all your interfaces by running `ip link`.
+
+#### Node Names
+
+Each node registers its host name in the DHT, so applications on KIRA nodes can reach
+other nodes by name, e.g. `ssh k12.kira.internal`.
+The installation configures systemd-resolved accordingly; see [docs/dns.md](docs/dns.md).
 
 ## Message Statistics
 

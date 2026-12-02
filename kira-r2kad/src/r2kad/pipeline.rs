@@ -264,6 +264,13 @@ where
                 };
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Message", %nonce, source = %message.source(), details = ?message)
             }
+            UseCaseEvent::NodeIpMessage(message, sender) => {
+                let nonce = match message.msg_id() {
+                    Some(nonce) => nonce.to_string(),
+                    None => "None".to_string(),
+                };
+                span!(target: "r2kad", Level::INFO, "event", "type" = "NodeIpMessage", %nonce, %sender, details = ?message)
+            }
             UseCaseEvent::UnderlayUpdate(event) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "UnderlayUpdate", details = ?event)
             }
@@ -295,6 +302,24 @@ where
             && !self.vicinity_disc.is_interface_up(ulnid.interface_id)
         {
             log::debug!(target: "r2kad", "Dismissing {:?} from {} received on interface {} that is down", message.kind(), message.source(), ulnid.interface_id);
+            return Ok(());
+        }
+
+        // Messages to the NodeIP of this node (via the forwarding tier) are DHT messages
+        // between overlay hops: they carry no information about paths or contacts.
+        if let UseCaseEvent::NodeIpMessage(..) = &event {
+            if let Err(e) = self
+                .distributed_hash_table
+                .handle_event(context, event.clone())
+            {
+                log::error!("Distributed Hash Table returned error handling message: {e}");
+            }
+            if let Err(e) = self
+                .distributed_hash_table_injector
+                .handle_event(context, event)
+            {
+                log::error!("Injecting DHT Messages returned error handling message: {e}");
+            }
             return Ok(());
         }
 

@@ -27,6 +27,7 @@
 //! - **`format-mp`**  —  Protocol Message Format support: Message Pack
 //! - **`format-json`**  —  Protocol Message Format support: Json
 //! - **`api`**  —  API REST service for accessing the DHT and inspecting internal data structures
+//! - **`dns`**  —  DNS resolver for names registered in the DHT (e.g. `k11.kira.internal`)
 //! - **`swagger_doc`**  —  Swagger documentation of the API service.
 
 #![forbid(unsafe_code)]
@@ -36,6 +37,9 @@
 pub mod api;
 #[cfg(feature = "control-socket")]
 pub mod control;
+pub mod dht;
+#[cfg(feature = "dns")]
+pub mod dns;
 pub mod domain;
 pub mod format;
 pub mod io;

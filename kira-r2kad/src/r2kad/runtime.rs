@@ -300,6 +300,14 @@ impl UseCaseRuntime for R2KadRuntime {
         self.send_output(output)
     }
 
+    fn send_message_to_node_ip<P: Into<ProtocolMessage>>(
+        &self,
+        protocol_message: P,
+        node: crate::domain::NodeId,
+    ) {
+        self.send_output(Output::SendToNodeIp(protocol_message.into(), node))
+    }
+
     /// Sends an [ForwardingTablesUpdate] request to the forwarding tables.
     fn update_fwd_tables<U: Into<ForwardingTablesUpdate>>(&self, update: U) {
         let update = update.into();

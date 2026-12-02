@@ -1,7 +1,8 @@
 //! Messages of the local control interface of a KIRA routing daemon.
 //!
 //! The control interface gives local applications, e.g., the KeLLy topology discovery,
-//! read access to the routing state and notifies them about changes.
+//! read access to the routing state and notifies them about changes. Applications can
+//! also register names for the node in the DNS zone of KIRA (service rendezvous).
 //! The daemon serves it on a Unix domain socket, using one JSON object per line:
 //!
 //! - The client sends a [ControlRequest] and receives a [ControlResponse].
@@ -9,6 +10,8 @@
 //!   until the client closes the connection.
 //!
 //! [NodeId]s and keys are encoded as hexadecimal strings.
+
+use std::net::Ipv6Addr;
 
 use serde::{
     Deserialize,
@@ -210,6 +213,20 @@ pub enum ControlRequest {
     },
     /// Returns [ControlResponse::Subscribed], followed by [ControlEvent]s.
     Subscribe,
+    /// Registers the NodeIP of the node under the name in the DHT, so that the DNS
+    /// resolvers of all nodes resolve the name to it, among the NodeIPs of all other
+    /// nodes that registered the same name (e.g., instances of a service).
+    ///
+    /// The name is relative to the DNS zone (`xyz-service` for
+    /// `xyz-service.kira.internal`) or ends with the zone. The node refreshes the
+    /// registration while the connection is open, until [Self::DeregisterName].
+    /// Returns [ControlResponse::NameRegistered].
+    RegisterName { name: String },
+    /// Stops refreshing a name registered on this connection.
+    ///
+    /// The DHT has no delete, so the NodeIP stays registered until the value
+    /// expires. Returns [ControlResponse::NameDeregistered].
+    DeregisterName { name: String },
 }
 
 /// The response to a [ControlRequest].
@@ -239,6 +256,18 @@ pub enum ControlResponse {
     },
     KeyRoute(KeyRouteView),
     Subscribed,
+    /// The registration of the name started (see [ControlRequest::RegisterName]).
+    NameRegistered {
+        /// The fully qualified name, e.g., `xyz-service.kira.internal`.
+        name: String,
+        /// The NodeIP registered under the name.
+        node_ip: Ipv6Addr,
+    },
+    /// The name is no longer refreshed (see [ControlRequest::DeregisterName]).
+    NameDeregistered {
+        /// The fully qualified name.
+        name: String,
+    },
     Error {
         message: String,
     },
@@ -303,6 +332,31 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ControlResponse>(&json).unwrap(),
             route
+        );
+    }
+
+    #[test]
+    fn name_registration_is_json_lines() {
+        let request: ControlRequest =
+            serde_json::from_str(r#"{"request":"register_name","name":"xyz-service"}"#).unwrap();
+        assert_eq!(
+            request,
+            ControlRequest::RegisterName {
+                name: "xyz-service".to_string()
+            }
+        );
+        let response = ControlResponse::NameRegistered {
+            name: "xyz-service.kira.internal".to_string(),
+            node_ip: "fc00::1".parse().unwrap(),
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"response":"name_registered","name":"xyz-service.kira.internal","node_ip":"fc00::1"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlResponse>(&json).unwrap(),
+            response
         );
     }
 

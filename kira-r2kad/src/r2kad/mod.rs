@@ -310,6 +310,9 @@ pub type Result<T> = core::result::Result<T, R2KadError>;
 ///             Output::SendProtocolMessage(message, destination) => {
 ///                 todo!("Send data to remote peer.");
 ///             }
+///             Output::SendToNodeIp(message, node) => {
+///                 todo!("Send data to the NodeIP of the node.");
+///             }
 ///             Output::UpdateForwardingTables(update_req) => {
 ///                 todo!("Update the forwarding tables.");
 ///             }

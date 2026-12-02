@@ -24,14 +24,11 @@ use axum::{
 };
 use domain::dht::DHTErr;
 use kira_r2kad::{
-    domain::{
-        ProtocolMessage,
-        protocol_event::DebugEvent,
-    },
+    domain::protocol_event::DebugEvent,
     use_cases::{
         ApiEvent,
-        InjectionMessageData,
-        inject_messages::InjectionResult,
+        FetchInjectData,
+        StoreInjectData,
     },
 };
 use tokio::{
@@ -42,6 +39,8 @@ use tokio::{
 use utoipa::OpenApi;
 #[cfg(feature = "swagger_doc")]
 use utoipa_swagger_ui::SwaggerUi;
+
+use crate::dht::DhtClient;
 
 /// Starts a REST API-server based on the provided [ApiConfig].
 ///
@@ -199,7 +198,6 @@ async fn store_dht_data(
     Query(mut params): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<domain::dht::StoreOK, DHTErr> {
-    // TODO: factor out essentials to reduce code duplication
     let args = crate::api::domain::dht::StoreArgs {
         handle: extract_dht_handle(&mut params)?,
         restore: params
@@ -212,32 +210,19 @@ async fn store_dht_data(
             .map_err(|_| crate::api::domain::dht::ApiFormatErr::BoolFormatError)?,
         data: Arc::from(body.as_ref()),
     };
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    let payload = args
+    let payload: StoreInjectData<_> = args
         .try_into()
         .map_err(|_| crate::api::domain::dht::ApiFormatErr::HexFormatError)?;
-    let event = DebugEvent::InjectMessage(None, InjectionMessageData::Store(payload, tx));
 
-    state
-        .sender
-        .send(event)
-        .await
-        .map_err(|_| DHTErr::SendError)?;
-    let injection_result = timeout(domain::dht::DEFAULT_TIMEOUT, rx.recv())
-        .await
-        .map(|received| received.ok_or(DHTErr::ReceiveError))
-        .map_err(|_| DHTErr::Timeout)??;
-    log::trace!(target: "api_backend", "Received injection result [{injection_result:?}]");
-
-    match injection_result {
-        InjectionResult::Answered(boxedtuple) => match *boxedtuple {
-            ProtocolMessage::StoreRsp(payload) => Ok(payload.data.status?.into()),
-            _ => Err(DHTErr::MessageReceiveMismatch),
-        },
-        InjectionResult::Isolated => Err(DHTErr::Isolated),
-        InjectionResult::Timeout => Err(DHTErr::RPCTimeout),
-    }
+    let status = DhtClient::new(state.sender.clone())
+        .store(
+            payload.handle,
+            payload.data,
+            payload.restore,
+            domain::dht::DEFAULT_TIMEOUT,
+        )
+        .await?;
+    Ok(status.into())
 }
 
 // TODO: dont use JSON for DHTOutput
@@ -265,36 +250,14 @@ async fn fetch_dht_data(
     let args = crate::api::domain::dht::FetchArgs {
         handle: extract_dht_handle(&mut params)?,
     };
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let payload: FetchInjectData = args
+        .try_into()
+        .map_err(|_| domain::dht::ApiFormatErr::HexFormatError)?;
 
-    let event = DebugEvent::InjectMessage(
-        None,
-        InjectionMessageData::Fetch(
-            args.try_into()
-                .map_err(|_| domain::dht::ApiFormatErr::HexFormatError)?,
-            tx,
-        ),
-    );
-
-    state
-        .sender
-        .send(event)
-        .await
-        .map_err(|_| DHTErr::SendError)?;
-    let injection_result = timeout(domain::dht::DEFAULT_TIMEOUT, rx.recv())
-        .await
-        .map(|received| received.ok_or(DHTErr::ReceiveError))
-        .map_err(|_| DHTErr::Timeout)??;
-    log::trace!(target: "api_backend", "Received injection result [{injection_result:?}]");
-
-    match injection_result {
-        InjectionResult::Answered(boxedtuple) => match *boxedtuple {
-            ProtocolMessage::FetchRsp(payload) => Ok(Json(payload.data.data?.into())),
-            _ => Err(DHTErr::MessageReceiveMismatch),
-        },
-        InjectionResult::Isolated => Err(DHTErr::Isolated),
-        InjectionResult::Timeout => Err(DHTErr::Timeout),
-    }
+    let values = DhtClient::new(state.sender.clone())
+        .fetch(payload.handle, domain::dht::DEFAULT_TIMEOUT)
+        .await?;
+    Ok(Json(values.into()))
 }
 
 #[cfg_attr(feature = "swagger_doc", utoipa::path(
