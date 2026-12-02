@@ -69,7 +69,7 @@ pub type OneshotInjectMessageCallback = mpsc::UnboundedSender<InjectionResult>; 
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseCaseEvent {
     Message(ProtocolMessage, UnderlayNeighborSource),
-    /// A message the node with the [NodeId](crate::domain::NodeId) sent to the NodeIP of
+    /// A message the node with the [NodeId] sent to the NodeIP of
     /// this node via the forwarding tier, e.g., a DHT request from the previous overlay hop.
     ///
     /// It didn't come from an underlay neighbor: its source route carries no information

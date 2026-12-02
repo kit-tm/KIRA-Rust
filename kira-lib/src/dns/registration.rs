@@ -33,10 +33,11 @@ const MAX_REFRESH: Duration = Duration::from_secs(10 * 60);
 /// A store right after startup only reaches the few nodes known at that time, which
 /// are usually not the nodes closest to the key, and until the routing of the network
 /// converged, requests may end at nodes that only believe to be closest.
-/// Therefore the value is stored again after successful stores, every [STARTUP_REFRESH]
-/// for the first [STARTUP_REFRESHES] times and then with exponentially growing intervals
-/// up to [MAX_REFRESH]. This also keeps the value from expiring and lets it reach the
-/// closest nodes after the network changed (e.g., partitions merged).
+/// Therefore the value is stored again after successful stores, every 10 s
+/// (`STARTUP_REFRESH`) for the first 12 times (`STARTUP_REFRESHES`) and then with
+/// exponentially growing intervals up to 10 min (`MAX_REFRESH`). This also keeps the
+/// value from expiring and lets it reach the closest nodes after the network changed
+/// (e.g., partitions merged).
 ///
 /// The periodic restore of the DHT injector is not used, since every store with
 /// `restore` set would add another restore timer.

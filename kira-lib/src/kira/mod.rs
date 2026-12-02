@@ -303,7 +303,7 @@ where
 impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
     /// Feeds the data packets the forwarding tier dropped because of an unknown PathIP into
     /// the routing protocol, e.g., from
-    /// [listen_dropped_packets](kira_forwarding::nflog::listen_dropped_packets).
+    /// `kira_forwarding::nflog::listen_dropped_packets` (feature `nft` of kira-forwarding).
     pub fn with_dropped_packets(
         mut self,
         dropped_packets: channels::DroppedPacketReceiver,
