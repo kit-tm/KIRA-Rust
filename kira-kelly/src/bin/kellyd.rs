@@ -54,7 +54,10 @@ use kira_kelly::{
         MonitorStats,
     },
     link_completion::Stage,
-    messages::Envelope,
+    messages::{
+        Envelope,
+        Message,
+    },
     table::TableInfo,
 };
 use kira_r2kad::domain::{
@@ -113,6 +116,9 @@ struct Args {
     /// Maximum number of ID space walks in parallel.
     #[clap(long, default_value_t = 64)]
     max_parallel_walks: usize,
+    /// Maximum number of queries waiting for their answer at a time.
+    #[clap(long, default_value_t = 16)]
+    max_outstanding_queries: usize,
     /// Time to wait for the answer to a query in milliseconds.
     #[clap(long, default_value_t = 1500)]
     query_timeout_ms: u64,
@@ -123,11 +129,143 @@ struct Args {
 
 /// Maximum size of a received datagram.
 const MAX_DATAGRAM: usize = 65536;
-/// Delay to collect changes of the routing state before reading it again.
+/// Receive buffer of the socket.
 ///
-/// kirad answers requests only when no protocol messages are pending, so the routing state
-/// is read at most once per delay to keep the load low while the network converges.
+/// The answers to queries are routing tables of several datagrams each, which arrive in
+/// bursts while a discovery runs. The default buffer of the kernel (208 KiB) dropped
+/// most of them at 3000 nodes. With at most [Config::max_outstanding_queries] answers of
+/// about 25 KiB on the way, 1 MiB takes them up.
+const RECEIVE_BUFFER: usize = 1 << 20;
+
+/// Enlarges the receive buffer of the socket to [RECEIVE_BUFFER]: beyond
+/// `net.core.rmem_max` with `CAP_NET_ADMIN`, otherwise up to it.
+fn enlarge_receive_buffer(socket: &UdpSocket) {
+    use nix::sys::socket::{
+        getsockopt,
+        setsockopt,
+        sockopt,
+    };
+    if setsockopt(socket, sockopt::RcvBufForce, &RECEIVE_BUFFER).is_err() {
+        let _ = setsockopt(socket, sockopt::RcvBuf, &RECEIVE_BUFFER);
+    }
+    // Linux reports twice the size set, the rest is for its bookkeeping
+    match getsockopt(socket, sockopt::RcvBuf) {
+        Ok(size) if size / 2 >= RECEIVE_BUFFER => {
+            tracing::debug!(bytes = size / 2, "receive buffer enlarged");
+        }
+        Ok(size) => tracing::warn!(
+            bytes = size / 2,
+            wanted = RECEIVE_BUFFER,
+            "receive buffer smaller than wanted: answers may be lost (raise net.core.rmem_max)"
+        ),
+        Err(e) => tracing::warn!(error = %e, "reading the size of the receive buffer failed"),
+    }
+}
+/// Delay to collect changes of the routing state before reading it again.
 const REFRESH_DELAY: Duration = Duration::from_secs(1);
+/// Maximum time between two reads of the routing table while it changes.
+///
+/// kirad answers requests in the same event loop as protocol messages, and its routing
+/// table changes all the time while the network converges: reading the whole table
+/// after each change slowed the convergence of 5000 kirads on six hosts down a lot.
+const MAX_TABLE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// The time between two reads of the routing table is at least this multiple of the time
+/// kirad took to answer the last one, up to [MAX_TABLE_REFRESH_INTERVAL].
+///
+/// A kirad that answers at once isn't busy, and changes are read after [REFRESH_DELAY], so
+/// that the link parameters reach new nodes in the discovery range soon. A kirad that lags
+/// behind answers late, and the table is read less often.
+const TABLE_REFRESH_BACKOFF: u32 = 20;
+
+/// When to read the routing table again after a change, given when it was read last and
+/// how long kirad took to answer.
+fn table_refresh_deadline(
+    now: tokio::time::Instant,
+    last_read: Option<(tokio::time::Instant, Duration)>,
+) -> tokio::time::Instant {
+    let at = now + REFRESH_DELAY;
+    last_read.map_or(at, |(read, took)| {
+        at.max(read + (took * TABLE_REFRESH_BACKOFF).min(MAX_TABLE_REFRESH_INTERVAL))
+    })
+}
+
+/// Reads the routing state of kirad into [Kelly] when it changed.
+struct StateReader {
+    control: ControlClient,
+    path: PathBuf,
+    /// When to read the routing table, if it changed.
+    table_at: Option<tokio::time::Instant>,
+    /// When the routing table was read last, and how long kirad took to answer.
+    table_read: Option<(tokio::time::Instant, Duration)>,
+    /// When to read the underlay neighbors, if they changed.
+    neighbors_at: Option<tokio::time::Instant>,
+}
+
+impl StateReader {
+    fn changed(&mut self, event: &ControlEvent) {
+        // collect changes before reading the routing state again
+        let now = tokio::time::Instant::now();
+        let (table, neighbors) = match event {
+            ControlEvent::UnderlayChanged => (false, true),
+            // also sent after (re)subscribing: everything may have changed
+            ControlEvent::BucketsChanged => (true, true),
+            _ => (true, false),
+        };
+        if table {
+            let read = self.table_read;
+            self.table_at
+                .get_or_insert_with(|| table_refresh_deadline(now, read));
+        }
+        if neighbors {
+            self.neighbors_at.get_or_insert(now + REFRESH_DELAY);
+        }
+    }
+
+    async fn read_table(&mut self, kelly: &mut Kelly) {
+        self.table_at = None;
+        let started = tokio::time::Instant::now();
+        match self.control.table().await {
+            Ok(table) => {
+                self.table_read = Some((started, started.elapsed()));
+                kelly.update_table(table, Instant::now());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the routing table failed, reconnecting");
+                // e.g. timed out while kirad is busy: try again, but not soon
+                self.table_read = Some((started, MAX_TABLE_REFRESH_INTERVAL));
+                self.control = ControlClient::connect_retrying(&self.path).await;
+                let now = tokio::time::Instant::now();
+                self.table_at = Some(table_refresh_deadline(now, self.table_read));
+            }
+        }
+    }
+
+    async fn read_neighbors(&mut self, kelly: &mut Kelly) {
+        self.neighbors_at = None;
+        match self.control.neighbors().await {
+            Ok((neighbors, state_seq_nr)) => {
+                kelly.update_neighbors(neighbors, state_seq_nr, Instant::now());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the underlay neighbors failed, reconnecting");
+                self.control = ControlClient::connect_retrying(&self.path).await;
+                self.neighbors_at = Some(tokio::time::Instant::now() + REFRESH_DELAY);
+            }
+        }
+    }
+
+    /// Reads the changes not read yet right away: before answering a query or starting a
+    /// discovery, which mustn't rely on a routing table that is up to
+    /// [MAX_TABLE_REFRESH_INTERVAL] old, as nodes missing from it would be missed.
+    async fn read_changes(&mut self, kelly: &mut Kelly) {
+        if self.table_at.is_some() {
+            self.read_table(kelly).await;
+        }
+        if self.neighbors_at.is_some() {
+            self.read_neighbors(kelly).await;
+        }
+    }
+}
 
 /// Connection to the control interface of kirad.
 struct ControlClient {
@@ -491,10 +629,12 @@ async fn main() {
     let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)))
         .await
         .expect("binding the UDP socket");
+    enlarge_receive_buffer(&socket);
 
     let config = Config {
         query_timeout: Duration::from_millis(args.query_timeout_ms),
         max_parallel_walks: args.max_parallel_walks,
+        max_outstanding_queries: args.max_outstanding_queries,
         rediscovery: (args.rediscovery_secs > 0)
             .then(|| Duration::from_secs(args.rediscovery_secs)),
         ..Default::default()
@@ -528,7 +668,13 @@ async fn main() {
     tracing::info!(api = %args.api, port = args.port, "kellyd running");
 
     let mut buffer = vec![0u8; MAX_DATAGRAM];
-    let mut refresh_at: Option<tokio::time::Instant> = None;
+    let mut reader = StateReader {
+        control,
+        path: args.control_socket.clone(),
+        table_at: None,
+        table_read: None,
+        neighbors_at: None,
+    };
     let mut waiting: Vec<oneshot::Sender<Result<TopologyView, String>>> = Vec::new();
     let far_future = tokio::time::Instant::now() + Duration::from_secs(3600 * 24 * 365);
 
@@ -553,24 +699,28 @@ async fn main() {
         let timer = kelly
             .poll_timeout()
             .map_or(far_future, tokio::time::Instant::from_std);
-        let refresh = refresh_at.unwrap_or(far_future);
+        let table_due = reader.table_at.unwrap_or(far_future);
+        let neighbors_due = reader.neighbors_at.unwrap_or(far_future);
 
         tokio::select! {
             received = socket.recv_from(&mut buffer) => {
                 match received {
                     Ok((length, from)) => match Envelope::decode(&buffer[..length]) {
-                        Ok(envelope) => kelly.handle_message(envelope, Instant::now()),
+                        Ok(envelope) => {
+                            if matches!(envelope.message, Message::QueryReq { .. }) {
+                                reader.read_changes(&mut kelly).await;
+                            }
+                            kelly.handle_message(envelope, Instant::now());
+                        }
                         Err(e) => tracing::debug!(%from, error = %e, "invalid message"),
                     },
                     Err(e) => tracing::warn!(error = %e, "receiving failed"),
                 }
             }
-            Some(_event) = events.recv() => {
-                // collect changes before reading the routing state again
-                refresh_at.get_or_insert(tokio::time::Instant::now() + REFRESH_DELAY);
-            }
+            Some(event) = events.recv() => reader.changed(&event),
             Some(command) = commands.recv() => match command {
                 Command::Discover(options, reply) => {
+                    reader.read_changes(&mut kelly).await;
                     match kelly.start_discovery(options, Instant::now()) {
                         Ok(()) => waiting.push(reply),
                         Err(e) => { let _ = reply.send(Err(e.to_string())); }
@@ -598,21 +748,38 @@ async fn main() {
                 }
             },
             () = sleep_until(timer) => kelly.handle_timeout(Instant::now()),
-            () = sleep_until(refresh) => {
-                refresh_at = None;
-                match (control.table().await, control.neighbors().await) {
-                    (Ok(table), Ok((neighbors, state_seq_nr))) => {
-                        let now = Instant::now();
-                        kelly.update_table(table, now);
-                        kelly.update_neighbors(neighbors, state_seq_nr, now);
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
-                        tracing::warn!(error = %e, "reading the routing state failed, reconnecting");
-                        control = ControlClient::connect_retrying(&args.control_socket).await;
-                        refresh_at = Some(tokio::time::Instant::now() + REFRESH_DELAY);
-                    }
-                }
-            }
+            () = sleep_until(table_due) => reader.read_table(&mut kelly).await,
+            () = sleep_until(neighbors_due) => reader.read_neighbors(&mut kelly).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_are_read_soon_while_kirad_answers_at_once() {
+        let read = tokio::time::Instant::now();
+        assert_eq!(table_refresh_deadline(read, None), read + REFRESH_DELAY);
+        let now = read + Duration::from_millis(100);
+        let quick = Some((read, Duration::from_millis(5)));
+        assert_eq!(table_refresh_deadline(now, quick), now + REFRESH_DELAY);
+    }
+
+    #[test]
+    fn a_busy_kirad_is_asked_less_often() {
+        let read = tokio::time::Instant::now();
+        let now = read + Duration::from_secs(2);
+        let slow = Some((read, Duration::from_millis(300)));
+        assert_eq!(
+            table_refresh_deadline(now, slow),
+            read + Duration::from_secs(6)
+        );
+        let lagging = Some((read, Duration::from_secs(3)));
+        assert_eq!(
+            table_refresh_deadline(now, lagging),
+            read + MAX_TABLE_REFRESH_INTERVAL
+        );
     }
 }

@@ -204,7 +204,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             if start_interval and started and started % (start_batch or 1) == 0:
                 time.sleep(start_interval)
             started += 1
-            args: list[str] = []
+            # all namespaces share the host name, so each node needs its own DNS name
+            args: list[str] = ["--dns-name", node.dns_name]
 
             # kirad inherits the environment, so arguments must override set variables
             if not self.ip_prefixes.is_default() or any(

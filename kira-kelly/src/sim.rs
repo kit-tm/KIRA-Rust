@@ -499,6 +499,29 @@ mod tests {
     }
 
     #[test]
+    fn discovery_finds_everything_with_one_query_at_a_time() {
+        let mut rng = StdRng::seed_from_u64(9);
+        let real = random_graph(&mut rng, 300, 300);
+        let nodes: Vec<NodeId> = real.nodes().copied().collect();
+        let requester = nodes[rng.random_range(0..nodes.len())];
+        let config = Config {
+            max_outstanding_queries: 1,
+            ..Config::default()
+        };
+        let mut network = Network::new(real, 20, config);
+        network.run(Duration::from_secs(1));
+        let now = network.now();
+        network
+            .nodes
+            .get_mut(&requester)
+            .unwrap()
+            .start_discovery(DiscoveryOptions::default(), now)
+            .unwrap();
+        network.run_discovery(requester);
+        check(&network, requester, 20, true);
+    }
+
+    #[test]
     fn link_completion_finds_all_links() {
         for (real, k, seed) in [
             (random_graph(&mut StdRng::seed_from_u64(5), 300, 300), 20, 5),

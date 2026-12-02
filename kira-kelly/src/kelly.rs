@@ -56,6 +56,13 @@ pub struct Config {
     pub query_retries: u32,
     /// Maximum number of ID space walks in parallel.
     pub max_parallel_walks: usize,
+    /// Maximum number of queries waiting for their answer at a time; further queries wait
+    /// until one is answered or given up.
+    ///
+    /// The answers are routing tables of several datagrams each: with all walks starting at
+    /// once, they overflowed the receive buffer of the socket, and the retries, all due at
+    /// the same time, again.
+    pub max_outstanding_queries: usize,
     /// Interval of sending the own link parameters to the nodes in the discovery range.
     pub info_refresh: Duration,
     /// Time to wait for the acknowledgment of the link parameters before sending them again,
@@ -80,6 +87,7 @@ impl Default for Config {
             query_timeout: Duration::from_millis(1500),
             query_retries: 3,
             max_parallel_walks: 64,
+            max_outstanding_queries: 16,
             info_refresh: Duration::from_secs(30),
             info_retry: Duration::from_secs(1),
             info_retries: 4,
@@ -246,6 +254,10 @@ struct Discovery {
     covered: IntervalSet,
     uncovered: IntervalSet,
     queries: HashMap<u64, PendingQuery>,
+    /// The queries sent and waiting for their answer.
+    in_flight: BTreeSet<u64>,
+    /// The queries not sent yet, see [Config::max_outstanding_queries].
+    waiting: VecDeque<u64>,
     topology: Topology,
     params: HashMap<NodeId, LinkParams>,
     queried: BTreeSet<NodeId>,
@@ -827,6 +839,8 @@ impl Kelly {
             covered: IntervalSet::new(),
             uncovered: IntervalSet::new(),
             queries: HashMap::new(),
+            in_flight: BTreeSet::new(),
+            waiting: VecDeque::new(),
             topology: Topology::new(),
             params: HashMap::new(),
             queried: BTreeSet::new(),
@@ -955,9 +969,21 @@ impl Kelly {
     }
 
     fn send_query(&mut self, query: u64) {
+        let limit = self.config.max_outstanding_queries.max(1);
         let Some(discovery) = &mut self.discovery else {
             return;
         };
+        if !discovery.queries.contains_key(&query) {
+            return;
+        }
+        // a retry keeps its place, a new query waits for one
+        if !discovery.in_flight.contains(&query) {
+            if discovery.in_flight.len() >= limit {
+                discovery.waiting.push_back(query);
+                return;
+            }
+            discovery.in_flight.insert(query);
+        }
         let Some(pending) = discovery.queries.get_mut(&query) else {
             return;
         };
@@ -972,7 +998,32 @@ impl Kelly {
             Destination::Key(target),
             Message::QueryReq { query, target },
         );
-        self.schedule(self.config.query_timeout, Timer::Query(query));
+        // up to half the timeout later, so that retries of queries sent together spread out
+        let jitter = self
+            .config
+            .query_timeout
+            .mul_f64(rand::random::<f64>() / 2.0);
+        self.schedule(self.config.query_timeout + jitter, Timer::Query(query));
+    }
+
+    /// Frees the place of a query answered or given up for a waiting one.
+    fn release(&mut self, query: u64) {
+        let limit = self.config.max_outstanding_queries.max(1);
+        if let Some(discovery) = &mut self.discovery {
+            discovery.in_flight.remove(&query);
+        }
+        loop {
+            let Some(discovery) = &mut self.discovery else {
+                return;
+            };
+            if discovery.in_flight.len() >= limit {
+                return;
+            }
+            let Some(next) = discovery.waiting.pop_front() else {
+                return;
+            };
+            self.send_query(next);
+        }
     }
 
     fn on_query_part(&mut self, responder: NodeId, part: Message, size: usize) {
@@ -1011,6 +1062,7 @@ impl Kelly {
             .remove(&query)
             .expect("the query is pending");
         self.cancel(&Timer::Query(query));
+        self.release(query);
         let Some(discovery) = &mut self.discovery else {
             return;
         };
@@ -1075,6 +1127,7 @@ impl Kelly {
         if let Some(section) = pending.section {
             Self::give_up(discovery, section, pending.target);
         }
+        self.release(query);
         self.check_finished();
     }
 

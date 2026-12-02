@@ -6,10 +6,6 @@ use std::{
     },
     fmt::Debug,
     marker::PhantomData,
-    num::{
-        NonZeroU64,
-        NonZeroUsize,
-    },
     ops::Deref,
 };
 
@@ -21,34 +17,23 @@ use tracing::{
 
 use crate::{
     domain::{
-        Contact,
         NodeId,
         Nonce,
-        Path,
         ProtocolMessage,
         ProtocolMessageKind,
         RoutingTable,
-        SourceRoute,
         ULNState,
         ULNTable,
         UnderlayNeighborId,
         dht,
-        dht::{
-            DEFAULT_TIMEOUT,
-            RedundancyFactor,
-        },
-        protocol_message::{
-            FindNodeReqData,
-            ReqRspMessage,
-            dht::{
-                FetchReqData,
-                LHTInput,
-                StoreReqData,
-            },
+        dht::DEFAULT_TIMEOUT,
+        protocol_message::dht::{
+            FetchReqData,
+            LHTInput,
+            StoreReqData,
         },
     },
     use_cases::{
-        BroadcastableUseCaseEvent,
         EventHandler,
         FetchInjectData,
         InjectionMessageData,
@@ -76,21 +61,11 @@ pub struct DistributedHashTableInjectorConfig {
     /// The duration between periodic restore operations.
     pub periodic_restore: Duration,
 
-    /// Timeout duration of FindNodeReqs.
-    ///
-    /// FindNodeReqs are used by StoreReqs to locate
-    /// the nearest neighbors for redundancy.
-    /// The number of nodes depends on the [redundancy_factor](Self::redundancy_factor).
-    pub find_node_timeout: Duration,
-
     /// Timeout duration of StoreReqs
     pub store_timeout: Duration,
 
     /// Timeout duration of FetchReqs
     pub fetch_timeout: Duration,
-
-    /// Determines the number of additional data replications stored in the network.
-    pub redundancy_factor: RedundancyFactor,
 }
 
 impl Default for DistributedHashTableInjectorConfig {
@@ -104,22 +79,17 @@ impl Default for DistributedHashTableInjectorConfig {
     ///     DistributedHashTableInjectorConfig,
     ///     DEFAULT_PERIODIC_RESTORE,
     /// };
-    /// use kira_r2kad::domain::dht::{DEFAULT_TIMEOUT, RedundancyFactor};
-    ///
+    /// use kira_r2kad::domain::dht::DEFAULT_TIMEOUT;
     ///
     /// let config = DistributedHashTableInjectorConfig::default();
     ///
     /// assert_eq!(config.periodic_restore, DEFAULT_PERIODIC_RESTORE);
-    /// assert_eq!(config.redundancy_factor, RedundancyFactor::default());
-    /// assert_eq!(config.find_node_timeout, DEFAULT_TIMEOUT);
     /// assert_eq!(config.store_timeout, DEFAULT_TIMEOUT);
     /// assert_eq!(config.fetch_timeout, DEFAULT_TIMEOUT);
     /// ```
     fn default() -> Self {
         Self {
             periodic_restore: DEFAULT_PERIODIC_RESTORE,
-            redundancy_factor: RedundancyFactor::default(),
-            find_node_timeout: DEFAULT_TIMEOUT,
             store_timeout: DEFAULT_TIMEOUT,
             fetch_timeout: DEFAULT_TIMEOUT,
         }
@@ -135,13 +105,8 @@ pub struct RequestState {
 
 #[derive(Debug, Eq, PartialEq, Clone)]
 enum ResponseHook {
-    SendRedundantStoreReqs {
-        payload: StoreReqData<LHTInput>,
-        restore: bool,
-    },
     RegisterStoreRsp {
         payload: StoreReqData<LHTInput>, // for periodic restore
-        closest: NodeId,                 // only relay StoreRsp of closest Node
         restore: bool,
     },
     RegisterFetchRsp,
@@ -149,10 +114,8 @@ enum ResponseHook {
 
 #[derive(Debug, Display, Eq, PartialEq, Clone)]
 pub enum TimerHook {
-    #[display("Timeout: FindNodeReq")]
-    TimeoutFindNodeReq(Nonce),
     #[display("Timeout: StoreReq")]
-    TimeoutRedundantStoreReq(Nonce),
+    TimeoutStoreReq(Nonce),
     #[display("Timeout: FetchReq")]
     TimeoutFetchReq(Nonce),
     #[display("Periodic Restore")]
@@ -185,9 +148,10 @@ pub enum DHTInjectorState {
 /// 1. **Periodic Restore**:
 ///    Periodically restores key-value pairs to keep them stored in the DHT.
 ///    The duration is configurable: [`periodic_restore`].
-/// 2. **Redundancy**:
-///    Stores the key-value pairs at the *k* closest nodes.
-///    The value is configurable: [`redundancy_factor`].
+/// 2. **Key-based routing**:
+///    Sends [StoreReq] and [FetchReq] for a key to the NodeIP of the contact closest to the key.
+///    The node closest to the key responds and replicates stored key-value pairs
+///    (see [DistributedHashTable]).
 ///
 /// The [DistributedHashTable] is performing the handling of incoming [StoreReq] and [FetchReq].
 ///
@@ -197,7 +161,6 @@ pub enum DHTInjectorState {
 ///
 /// [InjectMessage]: UseCaseEvent::InjectMessage
 /// [`periodic_restore`]: DistributedHashTableInjectorConfig::periodic_restore
-/// [`redundancy_factor`]: DistributedHashTableInjectorConfig::redundancy_factor
 /// [StoreReq]: ProtocolMessage::StoreReq
 /// [FetchReq]: ProtocolMessage::FetchReq
 /// [DistributedHashTable]: super::distributed_hash_table::DistributedHashTable
@@ -344,141 +307,45 @@ where
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
 {
-    fn send_find_node_req(context: &C, destination: NodeId, k: NonZeroUsize, nonce: Nonce) {
-        let neighbors = match k.get().try_into() {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::warn!(
-                    target: "distributed_hash_table",
-                    %err,
-                    "Requested more nodes than FindNodeReq can address. Returning max value.",
-                );
-                u64::MAX
-            }
-        };
-
-        let protocol_message: ProtocolMessage = dht::construct_req_rsp_msg_kbr(
-            context,
-            ProtocolMessageKind::FindNodeReq,
-            nonce,
-            destination,
-            FindNodeReqData {
-                neighborhood: NonZeroU64::new(neighbors).unwrap(),
-            },
-        )
-        .into();
-
-        tracing::debug!(
-            target: "distributed_hash_table",
-            %nonce,
-            ?protocol_message,
-            "Sending FindNodeReq",
-        );
-        if protocol_message.current_hop().unwrap() == context.root_id() {
-            context
-                .runtime()
-                .broadcast_event(BroadcastableUseCaseEvent::Message(protocol_message));
-            return;
-        }
-
-        context.runtime().send_message(
-            protocol_message,
-            context.uln_table().deref(),
-            context.root_id(),
-        );
-    }
-
-    /// **DHT Redundancy**: locate *k* closest nodes to the key to send them store RPCs.
-    ///
-    /// A node usually doesn't know the *k* closest nodes to the key
-    /// because it isn't close to its own [NodeId].
+    /// Sends a store of the key-value pair to the node closest to the key, which responds
+    /// and replicates it.
     #[instrument(
         level = Level::DEBUG,
         target = "distributed_hash_table",
         skip(self, context),
     )]
-    fn init_redundancy_lookup(
+    fn init_store(
         &mut self,
         context: &C,
         handle: NodeId,
         data: LHTInput,
         restore: bool,
         nonce: Nonce,
-    ) -> Result<(), InjectMessageError> {
-        let destination = handle;
-        let redundancy = self.config.redundancy_factor.resolve(BUCKET_SIZE);
-
-        Self::send_find_node_req(context, destination, redundancy, nonce);
-
+    ) {
         let payload = StoreReqData {
             handle,
             data,
             last_accessed_ms: None,
         };
-        self.register_pending_req(
+        let req = dht::construct_dht_msg(
             context,
-            destination,
+            ProtocolMessageKind::StoreReq,
             nonce,
-            ProtocolMessageKind::FindNodeRsp,
-            self.config.find_node_timeout,
-            TimerHook::TimeoutFindNodeReq(nonce),
-            ResponseHook::SendRedundantStoreReqs { payload, restore },
-        );
-
-        Ok(())
-    }
-
-    /// **DHT Redundancy**: Store key-value pair (payload) at redundant *k* destinations.
-    #[instrument(
-        level = Level::DEBUG,
-        target = "distributed_hash_table",
-        skip(self, context),
-    )]
-    fn init_redundant_store(
-        &mut self,
-        context: &C,
-        payload: StoreReqData<LHTInput>,
-        source_route_to_closest: SourceRoute,
-        paths_to_redundant_copies_via_closest: Vec<Path>,
-        nonce: Nonce,
-        restore: bool,
-    ) {
-        let closest = *source_route_to_closest.destination();
-        dht::send_store_req(
-            context,
-            nonce,
+            handle,
             payload.clone(),
-            source_route_to_closest.clone(),
         );
-
-        let paths = paths_to_redundant_copies_via_closest
-            .into_iter()
-            .map(|path_via_closest| {
-                // NOTE: StoreReq to redundancy nodes is routed via the key-wise nearest node.
-                // It remains to be investigated if whether routing the request
-                // via the overlay is favorable.
-                let mut s = source_route_to_closest.clone();
-                s.extend(path_via_closest);
-                s
-            });
-
-        // TODO: Spread messages to mitigate incast storm
-        for contact_path in paths {
-            dht::send_store_req(context, nonce, payload.clone(), contact_path);
-        }
+        let next_hop = dht::next_overlay_hop(context, &handle);
+        tracing::trace!(target: "distributed_hash_table", %next_hop, "Sending StoreReq");
+        dht::send_to_node(context, req, next_hop);
 
         self.register_pending_req(
             context,
-            closest,
+            handle,
             nonce,
             ProtocolMessageKind::StoreRsp,
             self.config.store_timeout,
-            TimerHook::TimeoutRedundantStoreReq(nonce),
-            ResponseHook::RegisterStoreRsp {
-                payload,
-                closest,
-                restore,
-            },
+            TimerHook::TimeoutStoreReq(nonce),
+            ResponseHook::RegisterStoreRsp { payload, restore },
         );
     }
 
@@ -487,26 +354,27 @@ where
         target = "distributed_hash_table",
         skip(self, context),
     )]
-    fn init_fetch_req(
-        &mut self,
-        context: &C,
-        handle: NodeId,
-        nonce: Nonce,
-    ) -> Result<(), InjectMessageError> {
-        let destination = handle;
-        dht::send_fetch_req(context, nonce, FetchReqData { handle }, handle)?;
+    fn init_fetch_req(&mut self, context: &C, handle: NodeId, nonce: Nonce) {
+        let req = dht::construct_dht_msg(
+            context,
+            ProtocolMessageKind::FetchReq,
+            nonce,
+            handle,
+            FetchReqData { handle },
+        );
+        let next_hop = dht::next_overlay_hop(context, &handle);
+        tracing::trace!(target: "distributed_hash_table", %next_hop, "Sending FetchReq");
+        dht::send_to_node(context, req, next_hop);
 
         self.register_pending_req(
             context,
-            destination,
+            handle,
             nonce,
             ProtocolMessageKind::FetchRsp,
             self.config.fetch_timeout,
             TimerHook::TimeoutFetchReq(nonce),
             ResponseHook::RegisterFetchRsp,
         );
-
-        Ok(())
     }
 
     #[instrument(
@@ -526,47 +394,7 @@ where
 
         match (response_hook, answered_message) {
             (
-                ResponseHook::SendRedundantStoreReqs { payload, restore },
-                ProtocolMessage::FindNodeRsp(ReqRspMessage {
-                    data: rtable,
-                    source_route,
-                    ..
-                }),
-            ) => {
-                let redundancy_factor = self.config.redundancy_factor.resolve(BUCKET_SIZE).get();
-                if rtable.contacts.len() != redundancy_factor {
-                    tracing::warn!(
-                        target: "distributed_hash_table",
-                        %nonce,
-                        redundancy_factor,
-                        ?rtable,
-                        "Requested redundancy doesn't match size of rtable object",
-                    );
-                }
-
-                // FIXME: If node with key exists, FindNodeReq(exact=False)
-                // returns a hop before. The actual closest node therefor isn't
-                // the source of the FindNodeRsp.
-                self.init_redundant_store(
-                    context,
-                    payload,
-                    SourceRoute::from_reversed(source_route),
-                    rtable
-                        .contacts
-                        .into_iter()
-                        .filter_map(Contact::into_path)
-                        .collect(),
-                    nonce,
-                    restore,
-                );
-
-                // wait for periodic restore after we confirmed the key-value pair
-                // was successfully stored at the closest node
-            }
-            (
-                ResponseHook::RegisterStoreRsp {
-                    payload, restore, ..
-                },
+                ResponseHook::RegisterStoreRsp { payload, restore },
                 answered_message @ ProtocolMessage::StoreRsp(_),
             ) => {
                 // no callback on periodic restore
@@ -652,7 +480,7 @@ where
                 let nonce = nonce.unwrap_or_else(|| self.generate_distinct_nonce());
 
                 self.callbacks.insert(nonce, callback);
-                self.init_redundancy_lookup(context, handle, data, restore, nonce)?;
+                self.init_store(context, handle, data, restore, nonce);
             }
             // ========== InjectMessage - Fetch ==========
             (
@@ -665,15 +493,18 @@ where
                 let nonce = nonce.unwrap_or_else(|| self.generate_distinct_nonce());
 
                 self.callbacks.insert(nonce, callback);
-                self.init_fetch_req(context, handle, nonce)?;
+                self.init_fetch_req(context, handle, nonce);
             }
             // ========== Handle Responses ==========
             (
-                UseCaseEvent::Message(
+                // from the responding node or this node
+                UseCaseEvent::NodeIpMessage(
                     // for efficiency and to prohibit nonce colliding
-                    message @ (ProtocolMessage::FindNodeRsp(_)
-                    | ProtocolMessage::StoreRsp(_)
-                    | ProtocolMessage::FetchRsp(_)),
+                    message @ (ProtocolMessage::StoreRsp(_) | ProtocolMessage::FetchRsp(_)),
+                    _,
+                )
+                | UseCaseEvent::Message(
+                    message @ (ProtocolMessage::StoreRsp(_) | ProtocolMessage::FetchRsp(_)),
                     _,
                 ),
                 DHTInjectorState::Running { pending_reqs, .. },
@@ -703,23 +534,6 @@ where
                     return Ok(());
                 }
 
-                // CHECK RESPONSE
-                let completes_request = match &req_state_entry.get().response_hook {
-                    ResponseHook::SendRedundantStoreReqs { .. } => true,
-                    ResponseHook::RegisterStoreRsp { closest, .. } => closest == message.source(),
-                    ResponseHook::RegisterFetchRsp => true,
-                };
-                // return early to not mark unhandled responses as complete
-                if !completes_request {
-                    tracing::trace!(
-                        target: "distributed_hash_table",
-                        %nonce,
-                        response_hook = ?req_state_entry.get().response_hook,
-                        "Received message doesn't complete RPC",
-                    );
-                    return Ok(());
-                }
-
                 // HANDLE RESPONSE
                 let state = req_state_entry.remove();
                 self.handle_response(context, state.response_hook, message)?;
@@ -735,8 +549,7 @@ where
             ) => {
                 match timer_hooks.remove(id) {
                     Some(
-                        timeout_hook @ (TimerHook::TimeoutFindNodeReq(nonce)
-                        | TimerHook::TimeoutRedundantStoreReq(nonce)
+                        timeout_hook @ (TimerHook::TimeoutStoreReq(nonce)
                         | TimerHook::TimeoutFetchReq(nonce)),
                     ) => {
                         // timeout timer still fires if successfully completed request
@@ -765,7 +578,7 @@ where
                             handle, ref data, ..
                         } = payload;
                         let nonce = self.generate_distinct_nonce();
-                        self.init_redundancy_lookup(context, handle, data.clone(), false, nonce)?;
+                        self.init_store(context, handle, data.clone(), false, nonce);
                         // schedule restore immediately to restore the value if the request timed out
                         self.register_periodic_restore(context, payload);
                     }
@@ -826,7 +639,6 @@ mod tests {
             protocol_message::{
                 CommonHeader,
                 ProtocolMessageKind,
-                RTableData,
                 ReqRspMessage,
                 dht::{
                     FetchRspData,
@@ -902,53 +714,20 @@ mod tests {
 
         injector.handle_event(&sync_context, inject_event).unwrap();
 
-        // 1. Should have sent FindNodeReq
+        // 1. Should have sent the StoreReq to the NodeIP of the contact closest to the key
         let output: Vec<_> = sync_context.runtime().output().collect();
-        assert_eq!(output.len(), 1);
-        let nonce =
-            if let Output::SendProtocolMessage(ProtocolMessage::FindNodeReq(req), _) = &output[0] {
-                assert_eq!(req.target(), &handle);
-                req.msg_id()
-            } else {
-                panic!("Expected FindNodeReq, got {:?}", output[0]);
-            };
-
-        // 2. Respond with FindNodeRsp
-        let rtable = RTableData { contacts: vec![] };
-        let rsp = ReqRspMessage {
-            common_header: CommonHeader::new(
-                ProtocolMessageKind::FindNodeRsp,
-                neighbor_id,
-                root_id,
-                Some(nonce),
-                StateSeqNr::Invalid,
-                0,
-            ),
-            data: rtable,
-            not_via: None,
-            source_route: SourceRoute::new(neighbor_id, root_id),
+        let [Output::SendToNodeIp(ProtocolMessage::StoreReq(req), node)] = &output[..] else {
+            panic!("Expected one StoreReq to a NodeIP, got {output:?}");
         };
-
-        injector
-            .handle_event(
-                &sync_context,
-                UseCaseEvent::Message(
-                    ProtocolMessage::FindNodeRsp(rsp),
-                    UnderlayNeighborSource::Local,
-                ),
-            )
-            .unwrap();
-
-        // 3. Should have sent StoreReq
-        let output: Vec<_> = sync_context.runtime().output().collect();
-        assert_eq!(output.len(), 1);
-        if let Output::SendProtocolMessage(ProtocolMessage::StoreReq(req), _) = &output[0] {
-            assert_eq!(req.data.handle, handle);
-            assert_eq!(req.data.data, data);
-            assert_eq!(*req.destination(), handle);
-        } else {
-            panic!("Expected StoreReq, got {:?}", output[0]);
-        }
+        assert_eq!(*node, neighbor_id);
+        assert_eq!(*req.dest_id(), handle);
+        assert_eq!(req.data.handle, handle);
+        assert_eq!(req.data.data, data);
+        assert_eq!(
+            req.data.last_accessed_ms, None,
+            "the publisher expects a response"
+        );
+        let nonce = req.msg_id();
 
         // 4. Respond with StoreRsp
         let store_rsp = ReqRspMessage {
@@ -964,16 +743,14 @@ mod tests {
                 status: Ok(StoreOk::Created),
             },
             not_via: None,
-            source_route: SourceRoute::new(neighbor_id, handle),
+            source_route: SourceRoute::new(neighbor_id, root_id),
         };
 
+        // from the NodeIP of the closest node
         injector
             .handle_event(
                 &sync_context,
-                UseCaseEvent::Message(
-                    ProtocolMessage::StoreRsp(store_rsp),
-                    UnderlayNeighborSource::Local,
-                ),
+                UseCaseEvent::NodeIpMessage(ProtocolMessage::StoreRsp(store_rsp), neighbor_id),
             )
             .unwrap();
 

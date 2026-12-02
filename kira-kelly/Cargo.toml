@@ -19,6 +19,7 @@ path = "src/bin/kellyd.rs"
 kira-r2kad = { path = "../kira-r2kad", default-features = false, features = ["serde"] }
 derive_more = { workspace = true }
 log = { workspace = true }
+nix = { version = "0.32", features = ["socket"] }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_cbor = { workspace = true }

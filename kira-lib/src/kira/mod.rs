@@ -68,6 +68,7 @@ use tracing::{
 #[cfg(feature = "api")]
 use crate::api;
 use crate::{
+    dht::DhtClient,
     io::{
         receiver::{
             AsyncProtocolMessageReceiver,
@@ -75,6 +76,7 @@ use crate::{
         },
         sender::{
             AsyncProtocolMessageSender,
+            MessageDestination,
             error::SenderError,
         },
     },
@@ -90,10 +92,11 @@ pub type ControlSocket = std::convert::Infallible;
 
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
-    /// Buffer size of API requests.
+    /// Buffer size of API requests and of requests of internal services
+    /// like the DNS resolver.
     ///
     /// Kept small to induce back pressure if daemon is busy with other things.
-    pub const API: usize = 3;
+    pub const API: usize = 16;
 
     /// Buffer size of received messages.
     pub const RECV_MESSAGE: usize = 16;
@@ -129,6 +132,8 @@ pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
 
     rx_channels: R2KadInputChannels,
     tx_channels: R2KadOutputChannels,
+
+    dht: Option<DhtClient>,
 }
 
 impl<C, const BUCKET_SIZE: usize, FT, FTE> Kira<C, BUCKET_SIZE, FT>
@@ -218,6 +223,7 @@ where
         }
         #[cfg(not(feature = "control-socket"))]
         let _: Option<ControlSocket> = control;
+        let dht = DhtClient::new(api_tx.clone());
         #[cfg(feature = "api")]
         let api_config = api::ApiConfig::new(
             "[::]:8080".parse().unwrap(),
@@ -252,7 +258,15 @@ where
         let (pm_sender_tx, mut pm_sender_rx) = mpsc::channel(buffer_size::SEND_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Sender channel").spawn(async move {
             while let Some((msg, dest, kira_span)) = pm_sender_rx.recv().await {
-                match pm_sender.send_message(msg, dest).instrument(kira_span).await {
+                let sent = match dest {
+                    MessageDestination::Underlay(dest) => {
+                        pm_sender.send_message(msg, dest).instrument(kira_span).await
+                    }
+                    MessageDestination::NodeIp(node) => {
+                        pm_sender.send_to_node_ip(msg, node).instrument(kira_span).await
+                    }
+                };
+                match sent {
                     Ok(()) => {}
                     Err(SenderError::Closed) => {
                         log::debug!(target: "kira", "Protocol message sender closed: {}", SenderError::Closed);
@@ -281,13 +295,15 @@ where
             forwarding: Some(fwtables_tx),
         };
 
-        Self::with_channels(r2kad, rx_channels, tx_channels)
+        let mut kira = Self::with_channels(r2kad, rx_channels, tx_channels);
+        kira.dht = Some(dht);
+        kira
     }
 }
 impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
     /// Feeds the data packets the forwarding tier dropped because of an unknown PathIP into
     /// the routing protocol, e.g., from
-    /// [listen_dropped_packets](kira_forwarding::nflog::listen_dropped_packets).
+    /// `kira_forwarding::nflog::listen_dropped_packets` (feature `nft` of kira-forwarding).
     pub fn with_dropped_packets(
         mut self,
         dropped_packets: channels::DroppedPacketReceiver,
@@ -309,7 +325,15 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
             _forwarding_tables: Default::default(),
             rx_channels,
             tx_channels,
+            dht: None,
         }
+    }
+
+    /// Returns a client to store and fetch values in the DHT.
+    ///
+    /// Only available for instances created by [Kira::with_components].
+    pub fn dht_client(&self) -> Option<DhtClient> {
+        self.dht.clone()
     }
 }
 
