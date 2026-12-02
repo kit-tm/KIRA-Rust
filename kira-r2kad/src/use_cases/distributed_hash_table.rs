@@ -195,9 +195,12 @@ pub enum DHTState {
 /// 5. **Key Re-Publishing**:
 ///    Ensures availability under node churn.
 ///    - _Actively republishes_ key-value pairs to newly joined nodes
-///      if the node is key-wise closer to the key-value pair.
+///      if the node is key-wise closer to the key-value pair and this node was the
+///      closest node to the key before. Nodes holding a pair only as a replica don't
+///      hand it over, so it isn't spread to every closer node learned during convergence.
 ///    - _Periodically republishes_ key-value pairs to its closest contacts to the key
-///      to account for node churn.
+///      to account for node churn, if this node is one of the [`redundancy_factor`]
+///      closest nodes to the key. Other nodes let the pair expire.
 ///
 /// For injecting new requests into the network see the [DistributedHashTableInjector] use case.
 ///
@@ -553,15 +556,46 @@ where
         }
     }
 
+    /// The number of contacts closer (XOR distance) to the key than this node, counted
+    /// among the `n` contacts closest to the key, except the contact with the `except` id.
+    fn contacts_closer_than_root(
+        context: &C,
+        key: &NodeId,
+        n: usize,
+        except: Option<&NodeId>,
+    ) -> usize {
+        let root_distance = context.root_id() ^ key;
+        context
+            .routing_table()
+            .closest(key, n + usize::from(except.is_some()))
+            .iter()
+            .filter(|(_, contact)| Some(contact.id()) != except)
+            .filter(|(_, contact)| (contact.id() ^ key) < root_distance)
+            .take(n)
+            .count()
+    }
+
+    /// Whether this node is one of the [`redundancy_factor`] closest nodes to the key
+    /// according to its routing table, i.e., stores one of the intended replicas.
+    ///
+    /// [`redundancy_factor`]: DistributedHashTableConfig::redundancy_factor
+    fn is_replica_node(&self, context: &C, key: &NodeId) -> bool {
+        let redundancy = self.config.redundancy_factor.resolve(BUCKET_SIZE).get();
+        Self::contacts_closer_than_root(context, key, redundancy, None) < redundancy
+    }
+
     fn republish_to_contact_if_closer(&mut self, context: &C, contact: Contact) {
         let now = context.runtime().current_time();
 
         for (key, values) in self.hash_table.fetch_all() {
             // only replicate at contacts closer (XOR distance) to the key than this node
-            //
-            // FIXME: Don't republish to closer node if key-value pair is only kept
-            // at the node for redundancy <=> node is not closest to key
             if (contact.id() ^ key) >= (context.root_id() ^ key) {
+                continue;
+            }
+            // Only the node that was closest to the key hands it over: a node holding the
+            // key as a replica would spread it to every closer node it learns, e.g., while
+            // the routing converges, and all of these would republish it.
+            if Self::contacts_closer_than_root(context, key, 1, Some(contact.id())) > 0 {
                 continue;
             }
             log::debug!(target: "distributed_hash_table", "Replicate local hash entry at nearer node: [{}] at [{}]", key, contact.id());
@@ -685,7 +719,17 @@ where
                 continue;
             }
 
-            // 2. Republish key
+            // 2. Republish key, only at the intended replica nodes: other nodes got it as
+            // a replica from a node that was closest before the routing converged, or
+            // aren't among the closest nodes anymore, and let it expire.
+            if !self.is_replica_node(context, &key) {
+                tracing::trace!(
+                    target: "distributed_hash_table",
+                    %key,
+                    "Not republishing key: not a replica node",
+                );
+                continue;
+            }
             if self.key_republish_needed(context, &key) {
                 self.republish_key(context, &key);
             }
@@ -1237,6 +1281,104 @@ mod tests {
                     output.is_empty(),
                     "replicated at farther contact: {output:?}"
                 );
+            }
+        }
+    }
+
+    fn context_with_contacts<const K: usize>(
+        root_id: NodeId,
+        contacts: &[NodeId],
+    ) -> SyncContext<SingleBucketRT<K>, TestingUseCaseRuntime, (), InMemoryULNTable, ()> {
+        let mut routing_table = SingleBucketRT::<K>::new(root_id);
+        for contact in contacts {
+            routing_table
+                .insert(Contact::new(
+                    Path::from(*contact),
+                    SafeStateSeqNr::try_from(1).unwrap(),
+                ))
+                .unwrap();
+        }
+        SyncContext::new(ContextConfig {
+            root_id,
+            routing_table,
+            uln_table: InMemoryULNTable::new(),
+            insertion_strategy: (),
+            runtime: TestingUseCaseRuntime::default(),
+            vicinity_graph: (),
+        })
+    }
+
+    #[test]
+    fn replicas_are_not_handed_over_to_closer_contacts() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        // the root holds a replica: a contact is closer to the key than the root
+        let root_id = NodeId::with_lsb(0x01);
+        let closest_id = NodeId::with_lsb(0x21);
+        let new_id = NodeId::with_lsb(0x22);
+        let key = NodeId::with_lsb(0x20);
+        let sync_context = context_with_contacts::<20>(root_id, &[closest_id, new_id]);
+        let mut dht = DistributedHashTable::<_, SingleValueHashTable, 20>::default();
+        dht.start(&sync_context).unwrap();
+        dht.hash_table
+            .store(key, LHTInput::from(vec![1, 2, 3]))
+            .unwrap();
+
+        let contact = Contact::new(Path::from(new_id), SafeStateSeqNr::try_from(1).unwrap());
+        dht.handle_event(
+            &sync_context,
+            UseCaseEvent::Contact(Box::new(ContactEvent::New(contact))),
+        )
+        .unwrap();
+
+        let output: Vec<_> = sync_context.runtime().output().collect();
+        assert!(output.is_empty(), "replica handed over: {output:?}");
+    }
+
+    #[test]
+    fn only_replica_nodes_republish() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+
+        // with k = 6, the 4 closest nodes to the key store it
+        let root_id = NodeId::with_lsb(0x28);
+        let key = NodeId::with_lsb(0x20);
+        let closer = [0x21, 0x22, 0x23, 0x24].map(NodeId::with_lsb);
+
+        for (closer_contacts, republished) in [(3, true), (4, false)] {
+            let sync_context = context_with_contacts::<6>(root_id, &closer[..closer_contacts]);
+            let mut dht = DistributedHashTable::<_, SingleValueHashTable, 6>::default();
+            dht.start(&sync_context).unwrap();
+            dht.hash_table
+                .store(key, LHTInput::from(vec![1, 2, 3]))
+                .unwrap();
+            let now = sync_context.runtime().current_time();
+            dht.hash_table.meta_mut(&key).unwrap().access(now);
+
+            dht.garbage_collection(&sync_context);
+
+            let republishes = sync_context
+                .runtime()
+                .output()
+                .filter(|output| {
+                    matches!(
+                        output,
+                        Output::SendToNodeIp(ProtocolMessage::StoreReq(_), _)
+                    )
+                })
+                .count();
+            if republished {
+                assert_eq!(
+                    republishes, closer_contacts,
+                    "republish to the other replicas"
+                );
+            } else {
+                assert_eq!(
+                    republishes, 0,
+                    "republished by a node that is no replica node"
+                );
+                assert!(dht.hash_table.fetch(&key).is_ok(), "kept until it expires");
             }
         }
     }
