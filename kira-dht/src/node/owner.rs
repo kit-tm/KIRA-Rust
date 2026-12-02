@@ -378,9 +378,13 @@ impl Inner {
                 key: *key,
                 entry_type: entry.entry_type(),
                 role: match overlay.as_ref() {
-                    Some(overlay) if !overlay.is_root(key) => Role::Replica,
                     // without kirad, this node is the root of every key (DHT-21)
-                    _ => Role::Root,
+                    None => Role::Root,
+                    Some(overlay) if overlay.is_root(key) => Role::Root,
+                    Some(overlay) if overlay.is_replica(key, self.config.redundancy) => {
+                        Role::Replica
+                    }
+                    Some(_) => Role::Dislodged,
                 },
                 elements: store.local_elements(key, now),
             })

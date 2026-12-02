@@ -279,16 +279,20 @@ impl Inner {
             Body::Fetch(request) => (request.key, request.hops),
             _ => return Routed::Answer(Body::Error(RpcError::Invalid)),
         };
-        // every node on the path answers a Fetch or Stat if it holds a live entry
-        if let Body::Fetch(request) = &body
-            && self.store.borrow().get(&key, Instant::now()).is_some()
-        {
-            return Routed::Answer(self.fetched(request));
-        }
-
-        let next_hop = match self.overlay.borrow().as_ref() {
-            None => return Routed::Drop,
-            Some(overlay) => overlay.next_hop(&key).map(|contact| contact.address),
+        let next_hop = {
+            let overlay = self.overlay.borrow();
+            let Some(overlay) = overlay.as_ref() else {
+                return Routed::Drop;
+            };
+            // every node on the path answers a Fetch or Stat if it holds a live entry as
+            // replica (DHT-6); a dislodged entry may be outdated, so it isn't used (DHT-17)
+            if let Body::Fetch(request) = &body
+                && overlay.is_replica(&key, self.config.redundancy)
+                && self.store.borrow().get(&key, Instant::now()).is_some()
+            {
+                return Routed::Answer(self.fetched(request));
+            }
+            overlay.next_hop(&key).map(|contact| contact.address)
         };
         match next_hop {
             Some(_) if hops >= self.config.max_hops => {

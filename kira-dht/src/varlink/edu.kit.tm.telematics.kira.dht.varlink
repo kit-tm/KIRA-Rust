@@ -46,7 +46,7 @@ type ElementStat (
 )
 
 # Role of this node for an entry stored locally.
-type Role (root, replica, cache)
+type Role (root, replica, dislodged, cache)
 
 # An element of an entry stored locally.
 # Single and array entries share one set of metadata among their elements.

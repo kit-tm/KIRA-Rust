@@ -1,11 +1,11 @@
-//! Keeping the entries at the *k* closest nodes. The following tasks are done:
+//! Keeping the entries at their replicas. The following tasks are done:
 //! * __Restores on churn__
 //! * __Periodic restores
 //! * __Expiry__: Every node deletes entries after the end of their lifetime,
 //!   including tombstones.
-//! * __Dislodgement__: A node deletes an entry once it knows at least *k*
-//!   valid contacts closer to the key than itself. The check runs with the
-//!   periodic expiry, not on every contact event, to avoid flapping.
+//! * __Dislodgement__: A node deletes an entry once it is no replica of the
+//!   key anymore (DHT-17). The check runs with the periodic expiry, not on
+//!   every contact event, to avoid flapping.
 
 use std::rc::Rc;
 
@@ -90,8 +90,8 @@ impl Inner {
         }
     }
 
-    /// Removes expired entries (including tombstones), and entries this node knows
-    /// at least *k* valid contacts closer to the key than itself for (dislodgement).
+    /// Removes expired entries (including tombstones) (DHT-16), and entries this node is
+    /// no replica of anymore (dislodgement, DHT-17).
     pub(super) fn collect(&self) {
         let now = Instant::now();
         let mut store = self.store.borrow_mut();
@@ -99,11 +99,10 @@ impl Inner {
 
         let mut dislodged = 0;
         if let Some(overlay) = self.overlay.borrow().as_ref() {
-            let local = overlay.local().id;
             let keys: Vec<KeyId> = store
                 .entries(now)
                 .map(|(key, _)| *key)
-                .filter(|key| overlay.closer_than(key, &local) >= self.config.redundancy)
+                .filter(|key| !overlay.is_replica(key, self.config.redundancy))
                 .collect();
             dislodged = keys.len();
             for key in keys {

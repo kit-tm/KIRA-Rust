@@ -26,7 +26,7 @@ pub struct Config {
     pub keepalive_interval: Duration,
     /// Interval of periodic restores.
     pub restore_interval: Duration,
-    /// Interval of the expiry and dislodgement check.
+    /// Interval of removing expired and dislodged entries.
     ///
     /// The interval is jittered by 0.5–1.5x.
     pub collect_interval: Duration,

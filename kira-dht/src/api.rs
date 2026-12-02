@@ -209,8 +209,13 @@ pub struct Metadata {
 pub enum Role {
     /// No known valid contact is closer to the key.
     Root,
-    /// One of the *k* closest nodes to the key.
+    /// One of the replicas of the key ([Overlay::is_replica](crate::overlay::Overlay::is_replica)).
     Replica,
+    /// No longer a replica of the key.
+    ///
+    /// Deleted by the next periodic collect; until then never restored or used to answer
+    /// a Fetch or Stat (DHT-17).
+    Dislodged,
     /// Cached the entry (OFR-4).
     Cache,
 }

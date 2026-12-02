@@ -765,11 +765,99 @@ async fn entries_stored_while_disconnected_reach_the_root() {
         settle().await;
         settle().await;
         assert_eq!(nodes[4].values(KEY).await, Ok(vec![b"a".to_vec()]));
+        // 1 is among the 3 closest contacts of 9 (1, 3 and 2), so 9 is a replica
+        assert_eq!(late.dump().await[0].role, api::Role::Replica);
+    })
+    .await;
+}
 
-        // knowing k closer contacts, the late node drops its copy (DHT-17)
-        tokio::time::sleep(Duration::from_secs(120)).await;
-        assert!(late.dump().await.is_empty());
-        assert_eq!(nodes[4].values(KEY).await, Ok(vec![b"a".to_vec()]));
+/// A node that isn't a replica of a key anymore never restores its entry and deletes it
+/// with the next collect (DHT-17).
+#[tokio::test(start_paused = true)]
+async fn dislodged_entries_are_collected_without_restores() {
+    local(async {
+        let network = Network::default();
+        let config = Config {
+            redundancy: 3,
+            restore_interval: Duration::from_secs(20),
+            // the first collect runs after 120 s at the earliest
+            collect_interval: Duration::from_secs(240),
+            ..Config::default()
+        };
+        let neighbors = mesh(&network, &[129, 130, 131], &config);
+        let node = TestNode::spawn(&network, 128, config.clone());
+        node.event(KiraEvent::Disconnected);
+        settle().await;
+        node.put(KEY, EntryType::Single, None, b"a").await.unwrap();
+
+        node.event(KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+        }));
+        // 1 is the closest node to the key; it isn't attached, so the restore to it
+        // (DHT-13) gets lost and this node stays the only holder
+        node.knows(&[1, 129, 130, 131]);
+        // the restore to 1 gives up
+        advance(Duration::from_secs(30)).await;
+        // 1 isn't among the 3 closest contacts of this node (129, 130 and 131)
+        assert_eq!(node.dump().await[0].role, api::Role::Dislodged);
+
+        let sent = network.sent_by(address(128));
+        advance(config.restore_interval * 3).await;
+        assert_eq!(network.sent_by(address(128)), sent);
+        for neighbor in &neighbors {
+            assert!(!neighbor.holds(KEY).await);
+        }
+        // kept until the next collect, which deletes it before it expires after 600 s
+        assert!(node.holds(KEY).await);
+        advance(Duration::from_secs(400)).await;
+        assert!(!node.holds(KEY).await);
+    })
+    .await;
+}
+
+/// A dislodged entry may be outdated, so the node forwards Fetches instead of answering
+/// them with it (DHT-6, DHT-17).
+#[tokio::test(start_paused = true)]
+async fn dislodged_entries_answer_no_fetches() {
+    local(async {
+        let network = Network::default();
+        let config = Config {
+            redundancy: 3,
+            ..Config::default()
+        };
+        let nodes = mesh(&network, &[1, 2, 3, 129, 130, 131], &config);
+        settle().await;
+        nodes[2]
+            .put(KEY, EntryType::Single, None, b"net")
+            .await
+            .unwrap();
+
+        // another owner stores the key while disconnected
+        let node = TestNode::spawn(&network, 128, config.clone());
+        node.event(KiraEvent::Disconnected);
+        settle().await;
+        node.put(KEY, EntryType::Single, None, b"own")
+            .await
+            .unwrap();
+
+        node.event(KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+        }));
+        // the replicas 1, 2 and 3 reject its restore: the entry has another owner
+        node.knows(&[1, 2, 3, 129, 130, 131]);
+        // 200 reaches the key via 128
+        let far = TestNode::spawn(&network, 200, config);
+        far.knows(&[128]);
+        settle().await;
+        settle().await;
+
+        // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131)
+        assert_eq!(node.dump().await[0].role, api::Role::Dislodged);
+        assert!(node.holds(KEY).await);
+        assert_eq!(node.values(KEY).await, Ok(vec![b"net".to_vec()]));
+        assert_eq!(far.values(KEY).await, Ok(vec![b"net".to_vec()]));
     })
     .await;
 }
@@ -827,10 +915,10 @@ async fn entries_move_to_a_closer_new_node() {
         assert!(new.holds(KEY).await);
         assert_eq!(new.dump().await[0].role, api::Role::Root);
 
-        // 4 knows 3 closer nodes now and drops the entry (DHT-17)
-        assert!(nodes[2].holds(KEY).await);
+        // 4 knows 3 nodes closer to the key now, but stays a replica: 1, the closest node
+        // to the key, is among its 3 closest contacts (5, 6 and 1)
         advance(config.collect_interval * 2).await;
-        assert!(!nodes[2].holds(KEY).await);
+        assert_eq!(nodes[2].dump().await[0].role, api::Role::Replica);
         assert!(nodes[0].holds(KEY).await && nodes[1].holds(KEY).await);
         assert_eq!(nodes[4].values(KEY).await, Ok(vec![b"v".to_vec()]));
     })

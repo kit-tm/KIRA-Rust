@@ -196,6 +196,7 @@ pub struct ElementStat {
 pub enum Role {
     Root,
     Replica,
+    Dislodged,
     Cache,
 }
 
@@ -370,6 +371,7 @@ fn local_entry(entry: api::LocalEntry) -> LocalEntry {
         role: match entry.role {
             api::Role::Root => Role::Root,
             api::Role::Replica => Role::Replica,
+            api::Role::Dislodged => Role::Dislodged,
             api::Role::Cache => Role::Cache,
         },
         elements: entry

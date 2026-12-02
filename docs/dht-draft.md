@@ -62,6 +62,10 @@ is one if its *k* closest contacts:
 `closest(key, 1) ∈ closest(node, k)`.
 The root node is always a replica.
 
+### Dislodged Node
+
+A node that holds an entry but is no replica of its key ([DHT-17](#dht-17-dislodgement)).
+
 ### Cache Node
 
 A node that cached an entry ([OFR-4](#ofr-4-caching)).
@@ -339,6 +343,7 @@ Only the token holder can replace it.
 
 Every overlay node on the path first checks its local state.
 If it holds a live entry (as root, replica or cache), it answers the `Fetch` or `Stat`.
+A dislodged entry is not used ([DHT-17](#dht-17-dislodgement)).
 Otherwise, it forwards to the next overlay hop.
 The root answers `NotFound` as the final verdict.
 
@@ -410,8 +415,11 @@ Cleanup runs periodically with jitter.
 
 ### DHT-17 (Dislodgement)
 
-A node deletes an entry once it knows at least *k* valid contacts closer to the key than itself.
-The check runs with the periodic expiry, not on every contact event, to avoid flapping.
+A node deletes an entry once it is no replica of its key anymore (dislodged).
+The check runs with the periodic expiry ([DHT-16](#dht-16-expiry)), not on every contact event, to avoid flapping.
+Until then, it MUST NOT restore a dislodged entry ([DHT-14](#dht-14-periodic-restore)).
+As nothing keeps it up to date, it MUST NOT answer a `Fetch` or `Stat` with it
+([DHT-6](#dht-6-per-hop-entry-lookup)); it forwards them instead.
 
 ## Data Owner Behaviour
 

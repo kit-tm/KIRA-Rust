@@ -42,7 +42,7 @@ _Trickle algorithm for periodic restore [RFC6206](https://datatracker.ietf.org/d
 _Should the trickle algorithm be used on proactive restore?_
 
 _Does the Dislodgement rule make sense?_
-* Keeping key till the periodic cleanup could result in outdated values persisting.
+* Deleting a dislodged entry races with restores still in flight, e.g. after an isolation.
 * Flapping prevention?
 
 ## Revision Reset
