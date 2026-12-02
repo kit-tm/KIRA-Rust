@@ -8,6 +8,11 @@
 //! Requests carry their [Origin], the response goes straight to its address.
 //! Key-based routed requests (Store, Fetch) also count their overlay hops.
 //! The root relays accepted writes and deletes directly to the replicas ([Body::StoreDirect]).
+//!
+//! Replicas restore entries with a digest ([Body::Restore]), which is only answered
+//! ([Body::Restored]) if it asks for an acknowledgement. The receiver pulls the values
+//! it lacks or holds in an older revision from the sender ([Body::Pull], answered by
+//! [Body::Pulled]).
 
 use std::{
     io::{
@@ -132,14 +137,14 @@ pub enum Body {
     /// Metadata of an entry, the response to a Stat.
     #[brw(magic = 5u8)]
     Stat(StatRsp),
-    /// Restore a value.
+    /// Digest of an entry.
     ///
-    /// Sent between replica (dr).
+    /// Sent between replicas (dr). Only answered if it asks for an acknowledgement.
     #[brw(magic = 6u8)]
     Restore(RestoreReq),
-    /// Units needed after a digest restore.
+    /// Values needed after a [Body::Restore], requested from its sender (dr).
     #[brw(magic = 7u8)]
-    RestoreRsp(RestoreRsp),
+    Pull(PullReq),
     /// The request failed.
     #[brw(magic = 8u8)]
     Error(RpcError),
@@ -149,19 +154,28 @@ pub enum Body {
     /// The origin is the root. Not answered.
     #[brw(magic = 9u8)]
     StoreDirect(StoreReq),
+    /// The pulled values, the response to a [Body::Pull].
+    #[brw(magic = 10u8)]
+    Pulled(PulledRsp),
+    /// Acknowledges a [Body::Restore] that asked for it.
+    #[brw(magic = 11u8)]
+    Restored,
 }
 
 impl Body {
     /// Whether this is a request rather than a response.
     pub fn is_request(&self) -> bool {
         match self {
-            Self::Store(_) | Self::StoreDirect(_) | Self::Fetch(_) => true,
-            // a digest restore is answered, a full restore is fire-and-forget
-            Self::Restore(_) => true,
+            Self::Store(_)
+            | Self::StoreDirect(_)
+            | Self::Fetch(_)
+            | Self::Restore(_)
+            | Self::Pull(_) => true,
             Self::Stored(_)
             | Self::Values(_)
             | Self::Stat(_)
-            | Self::RestoreRsp(_)
+            | Self::Pulled(_)
+            | Self::Restored
             | Self::Error(_) => false,
         }
     }
@@ -381,7 +395,7 @@ impl From<WireUnitStat> for UnitStat {
     }
 }
 
-/// Restore.
+/// Digest of an entry: The metadata of its units without values.
 ///
 /// Whether the restore is authoritative is decided by the receiver.
 #[binrw]
@@ -396,20 +410,17 @@ pub struct RestoreReq {
     pub key: NodeId,
     /// Type of the entry.
     pub entry_type: WireEntryType,
-    /// The units, each `Full` or a digest.
+    /// Whether the receiver answers with [Body::Restored].
+    ///
+    /// Otherwise the restore is one-way.
+    #[br(map = |acknowledge: u8| acknowledge != 0)]
+    #[bw(map = |acknowledge: &bool| u8::from(*acknowledge))]
+    pub acknowledge: bool,
+    /// The units without their values.
     pub units: List<WireUnit>,
 }
 
-impl RestoreReq {
-    /// Whether the receiver answers with a [RestoreRsp].
-    ///
-    /// Only digests are answered.
-    pub fn is_digest(&self) -> bool {
-        self.units.0.iter().any(|unit| unit.value.0.is_none())
-    }
-}
-
-/// State of a unit in a [RestoreReq].
+/// State of a unit in a [RestoreReq] or [PulledRsp].
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,7 +445,7 @@ pub struct WireUnit {
     pub value: WireOption<WireUnitValue>,
 }
 
-/// The units of `entry` for a [RestoreReq].
+/// The units of `entry` for a [RestoreReq] or [PulledRsp].
 pub fn wire_units(entry: RestoreEntry) -> (WireEntryType, Vec<WireUnit>) {
     let bytes = |value: Vec<u8>| WireUnitValue::Bytes(Bytes(value));
     let array = |elements: Elements| {
@@ -481,7 +492,7 @@ fn wire_unit<V: Default>(
     }
 }
 
-/// The entry carried by the `units` of a [RestoreReq] of `entry_type`.
+/// The entry carried by the `units` of a [RestoreReq] or [PulledRsp] of `entry_type`.
 ///
 /// Units that don't fit the type are left out.
 /// [`None`] if a Single entry or an Array has no unit left.
@@ -569,12 +580,12 @@ pub struct WireIndexed {
     pub value: Bytes,
 }
 
-/// Units needed after a digest [RestoreReq].
+/// Values needed after a [RestoreReq], requested from its sender.
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreRsp {
-    /// The answering replica.
+pub struct PullReq {
+    /// The pulling replica.
     pub origin: Origin,
     /// The entry.
     #[br(map = |bytes: [u8; NodeId::SIZE]| NodeId::from(bytes))]
@@ -584,13 +595,12 @@ pub struct RestoreRsp {
     pub needed: List<WireOption<Text>>,
 }
 
-impl RestoreRsp {
+impl PullReq {
     /// The `needed` units on the wire.
-    pub fn wire_needed(needed: Option<Units>) -> List<WireOption<Text>> {
+    pub fn wire_needed(needed: Units) -> List<WireOption<Text>> {
         List(match needed {
-            None => Vec::new(),
-            Some(Units::All) => vec![WireOption(None)],
-            Some(Units::Pairs(ids)) => ids
+            Units::All => vec![WireOption(None)],
+            Units::Pairs(ids) => ids
                 .into_iter()
                 .map(|id| WireOption(Some(Text(id))))
                 .collect(),
@@ -613,6 +623,20 @@ impl RestoreRsp {
             ))
         }
     }
+}
+
+/// The pulled values, the response to a [PullReq].
+///
+/// Holds as many of the needed units as fit into one datagram; the others are pulled
+/// again.
+#[binrw]
+#[brw(big)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledRsp {
+    /// Type of the entry.
+    pub entry_type: WireEntryType,
+    /// The units with their values.
+    pub units: List<WireUnit>,
 }
 
 /// Errors of RPCs.
@@ -941,6 +965,7 @@ mod tests {
             origin: origin(),
             key: NodeId::from(42),
             entry_type: WireEntryType::Array,
+            acknowledge: true,
             units: List(vec![
                 WireUnit {
                     key: WireOption(None),
@@ -967,6 +992,14 @@ mod tests {
                     token,
                     value: WireOption(None),
                 },
+            ]),
+        }));
+        roundtrip(Body::Pull(PullReq {
+            origin: origin(),
+            key: NodeId::from(1),
+            needed: List(vec![
+                WireOption(None),
+                WireOption(Some(Text("a".to_string()))),
             ]),
         }));
     }
@@ -1012,18 +1045,20 @@ mod tests {
             Some(RestoreEntry::Dictionary(Default::default()))
         );
 
-        for needed in [
-            None,
-            Some(Units::All),
-            Some(Units::Pairs(["a".to_string()].into())),
-        ] {
-            let response = RestoreRsp {
+        for needed in [Units::All, Units::Pairs(["a".to_string()].into())] {
+            let request = PullReq {
                 origin: origin(),
                 key: NodeId::from(42),
-                needed: RestoreRsp::wire_needed(needed.clone()),
+                needed: PullReq::wire_needed(needed.clone()),
             };
-            assert_eq!(response.needed(), needed);
+            assert_eq!(request.needed(), Some(needed));
         }
+        let nothing = PullReq {
+            origin: origin(),
+            key: NodeId::from(42),
+            needed: List(Vec::new()),
+        };
+        assert_eq!(nothing.needed(), None);
     }
 
     #[test]
@@ -1052,14 +1087,18 @@ mod tests {
                 lifetime: Millis(4),
             })),
         }));
-        roundtrip(Body::RestoreRsp(RestoreRsp {
-            origin: origin(),
-            key: NodeId::from(1),
-            needed: List(vec![
-                WireOption(None),
-                WireOption(Some(Text("a".to_string()))),
-            ]),
+        roundtrip(Body::Pulled(PulledRsp {
+            entry_type: WireEntryType::Single,
+            units: List(vec![WireUnit {
+                key: WireOption(None),
+                revision: 1,
+                exists: true,
+                remaining: Millis(1000),
+                token: Token([3; 32]),
+                value: WireOption(Some(WireUnitValue::Bytes(Bytes(b"v".to_vec())))),
+            }]),
         }));
+        roundtrip(Body::Restored);
         roundtrip(Body::Error(RpcError::Outdated { revision: 17 }));
         roundtrip(Body::Error(RpcError::HopLimit));
         roundtrip(Body::StoreDirect(StoreReq {
@@ -1091,7 +1130,7 @@ mod tests {
 
         let invalid_utf8 = Message::new(
             1,
-            Body::RestoreRsp(RestoreRsp {
+            Body::Pull(PullReq {
                 origin: origin(),
                 key: NodeId::from(1),
                 needed: List(vec![WireOption(Some(Text("é".to_string())))]),

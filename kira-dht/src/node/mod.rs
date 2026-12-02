@@ -7,6 +7,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     net::Ipv6Addr,
     pin::Pin,
     rc::Rc,
@@ -21,6 +22,7 @@ use kira_northbound::client::{
     ContactEvent,
     Node,
 };
+use kira_r2kad::domain::NodeId;
 use tokio::time::Instant;
 
 use crate::{
@@ -41,8 +43,9 @@ use crate::{
         List,
         Message,
         Origin,
+        PullReq,
+        PulledRsp,
         RestoreReq,
-        RestoreRsp,
         RpcError,
         StatRsp,
         StoreReq,
@@ -96,10 +99,11 @@ pub enum KiraEvent {
 /// A task of the core, e.g. an operation waiting for responses.
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
-/// Attempts of a digest restore without a response.
-const RESTORE_ATTEMPTS: usize = 3;
+/// Attempts of a Pull or an acknowledged Restore without a response.
+const REQUEST_ATTEMPTS: usize = 3;
 
-/// Budget for the units of one restore datagram, below [MAX_DATAGRAM](crate::rpc::MAX_DATAGRAM).
+/// Budget for the units of one Restore or Pulled datagram, below
+/// [MAX_DATAGRAM](crate::rpc::MAX_DATAGRAM).
 const RESTORE_BUDGET: usize = 48 * 1024;
 
 /// The DHT core of this node.
@@ -260,11 +264,21 @@ impl Inner {
             }
             Body::StoreDirect(request) => self.stored_direct(request),
             Body::Restore(request) => {
-                if let Some(response) = self.restored(request) {
-                    let (to, body) = response;
-                    if let Err(e) = self.transport.send(to, &Message::new(nonce, body)) {
-                        tracing::debug!(error = %e, "Sending failed");
-                    }
+                let acknowledge = request.acknowledge.then_some(request.origin.address);
+                self.restored(request);
+                if let Some(to) = acknowledge
+                    && let Err(e) = self
+                        .transport
+                        .send(to, &Message::new(nonce, Body::Restored))
+                {
+                    tracing::debug!(error = %e, "Sending failed");
+                }
+            }
+            Body::Pull(request) => {
+                let to = request.origin.address;
+                let body = self.pulled(request);
+                if let Err(e) = self.transport.send(to, &Message::new(nonce, body)) {
+                    tracing::debug!(error = %e, "Sending failed");
                 }
             }
             // responses are taken by the transport
@@ -397,31 +411,46 @@ impl Inner {
         result.unwrap_or_else(|e| Body::Error(e.into()))
     }
 
-    /// Merges a Restore.
-    ///
-    /// Returns the response to a digest.
-    fn restored(&self, request: RestoreReq) -> Option<(Ipv6Addr, Body)> {
-        let digest = request.is_digest();
-        let authoritative = self
-            .overlay
+    /// Whether `sender` is authoritative for `key` from this node's view (DHT-2).
+    fn is_authoritative(&self, key: &KeyId, sender: &NodeId) -> bool {
+        self.overlay
             .borrow()
             .as_ref()
-            .is_some_and(|overlay| overlay.is_authoritative(&request.key, &request.origin.id));
+            .is_some_and(|overlay| overlay.is_authoritative(key, sender))
+    }
+
+    /// Merges the digest of a Restore and pulls the values this node needs from its
+    /// sender (DHT-15).
+    fn restored(self: &Rc<Self>, request: RestoreReq) {
+        let authoritative = self.is_authoritative(&request.key, &request.origin.id);
         let needed = restore_entry(request.entry_type, request.units.0).and_then(|entry| {
             self.store
                 .borrow_mut()
                 .restore(request.key, entry, authoritative, Instant::now())
         });
-        let origin = self.origin()?;
-        digest.then(|| {
-            (
-                request.origin.address,
-                Body::RestoreRsp(RestoreRsp {
-                    origin,
-                    key: request.key,
-                    needed: RestoreRsp::wire_needed(needed),
-                }),
-            )
+        if let Some(needed) = needed {
+            self.spawn(self.clone().pull(request.origin, request.key, needed));
+        }
+    }
+
+    /// Answers a Pull with the needed units of the entry, as many as fit into one
+    /// datagram.
+    fn pulled(&self, request: PullReq) -> Body {
+        let key = request.key;
+        let Some(needed) = request.needed() else {
+            return Body::Error(RpcError::Invalid);
+        };
+        let Some(entry) = self
+            .store
+            .borrow()
+            .restore_entry(&key, &needed, false, Instant::now())
+        else {
+            return Body::Error(RpcError::NotFound);
+        };
+        let (entry_type, units) = wire_units(entry);
+        Body::Pulled(PulledRsp {
+            entry_type,
+            units: List(chunks(units).into_iter().next().unwrap_or_default()),
         })
     }
 
@@ -462,14 +491,14 @@ impl Inner {
 
     /// Restores the refreshed `units` of `key` at the *k* closest contacts to it with a
     /// digest: replicas with the current revision only take the new lifetime (DHT-15).
-    fn replicate_refresh(self: &Rc<Self>, key: KeyId, units: Units) {
+    fn replicate_refresh(&self, key: KeyId, units: Units) {
         let replicas = self.other_replicas(&key);
         if replicas.is_empty() {
             return;
         }
         self.store.borrow_mut().mark_restored(&key, Instant::now());
         for replica in replicas {
-            self.spawn(self.clone().restore(replica, key, units.clone(), true));
+            self.restore(replica, key, &units);
         }
     }
 
@@ -513,80 +542,130 @@ impl Inner {
         }
     }
 
-    /// Restores the `units` of `key` at the replica `to`.
+    /// Sends a one-way digest of the `units` of `key` to the replica `to` (DHT-15).
     ///
-    /// A digest is answered with the units the replica needs, which are then sent in full.
-    async fn restore(self: Rc<Self>, to: Ipv6Addr, key: KeyId, units: Units, digest: bool) {
-        let Some(origin) = self.origin() else {
-            return;
-        };
-        let restore_entry = |units: &Units, digest| {
-            self.store
-                .borrow()
-                .restore_entry(&key, units, digest, Instant::now())
-        };
-        let Some(entry) = restore_entry(&units, digest) else {
-            return;
-        };
-        if !digest {
-            self.send_full(to, origin, key, entry);
-            return;
+    /// The replica pulls the values it needs ([Inner::pull]).
+    fn restore(&self, to: Ipv6Addr, key: KeyId, units: &Units) {
+        for request in self.restores(key, units, false) {
+            if let Err(e) = self.transport.notify(to, request) {
+                tracing::warn!(%to, %key, error = %e, "Restore failed");
+            }
         }
+    }
 
-        let (entry_type, units) = wire_units(entry);
-        for chunk in chunks(units) {
-            let request = Body::Restore(RestoreReq {
-                origin,
-                key,
-                entry_type,
-                units: List(chunk),
-            });
-            let needed = match self.request_retrying(to, request).await {
-                Ok(Body::RestoreRsp(response)) => response.needed(),
+    /// Sends a digest of `key` to `to` and waits for its acknowledgement, repeating it
+    /// after timeouts (DHT-13).
+    ///
+    /// The replica pulls the values it needs ([Inner::pull]).
+    async fn restore_acknowledged(self: Rc<Self>, to: Ipv6Addr, key: KeyId) {
+        for request in self.restores(key, &Units::All, true) {
+            match self.request_retrying(to, request).await {
+                Ok(Body::Restored) => {}
                 Ok(other) => {
-                    tracing::debug!(?other, "Unexpected response to a restore");
-                    continue;
+                    tracing::debug!(%to, %key, ?other, "Unexpected response to a restore");
+                    return;
                 }
                 Err(e) => {
-                    tracing::debug!(%to, error = %e, "Restore failed");
+                    tracing::debug!(%to, %key, error = %e, "Restore failed");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The Restores carrying a digest of the `units` of `key`, one per datagram.
+    ///
+    /// Empty without kirad or without a live entry.
+    fn restores(&self, key: KeyId, units: &Units, acknowledge: bool) -> Vec<Body> {
+        let Some(origin) = self.origin() else {
+            return Vec::new();
+        };
+        let Some(entry) = self
+            .store
+            .borrow()
+            .restore_entry(&key, units, true, Instant::now())
+        else {
+            return Vec::new();
+        };
+        let (entry_type, units) = wire_units(entry);
+        chunks(units)
+            .into_iter()
+            .map(|chunk| {
+                Body::Restore(RestoreReq {
+                    origin,
+                    key,
+                    entry_type,
+                    acknowledge,
+                    units: List(chunk),
+                })
+            })
+            .collect()
+    }
+
+    /// Pulls the `needed` units of `key` from `from`, the sender of a Restore, and merges
+    /// them (DHT-15).
+    ///
+    /// A response holds as many units as fit into one datagram, so the remaining pairs are
+    /// pulled again as long as some arrive.
+    async fn pull(self: Rc<Self>, from: Origin, key: KeyId, mut needed: Units) {
+        loop {
+            let Some(origin) = self.origin() else {
+                return;
+            };
+            let request = Body::Pull(PullReq {
+                origin,
+                key,
+                needed: PullReq::wire_needed(needed.clone()),
+            });
+            let response = match self.request_retrying(from.address, request).await {
+                Ok(Body::Pulled(response)) => response,
+                Ok(other) => {
+                    tracing::debug!(%key, ?other, "Pull not answered with values");
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!(to = %from.address, %key, error = %e, "Pull failed");
                     return;
                 }
             };
-            if let Some(full) = needed.and_then(|needed| restore_entry(&needed, false)) {
-                self.send_full(to, origin, key, full);
-            }
+            let Some(entry) = restore_entry(response.entry_type, response.units.0) else {
+                return;
+            };
+            let received: BTreeSet<String> = match &entry {
+                RestoreEntry::Dictionary(pairs) => pairs.keys().cloned().collect(),
+                RestoreEntry::Single(_) | RestoreEntry::Array(_) => BTreeSet::new(),
+            };
+            let authoritative = self.is_authoritative(&key, &from.id);
+            self.store
+                .borrow_mut()
+                .restore(key, entry, authoritative, Instant::now());
+            needed = match needed {
+                Units::Pairs(ids) if !received.is_empty() => {
+                    let remaining: BTreeSet<String> = ids.difference(&received).cloned().collect();
+                    if remaining.is_empty() {
+                        return;
+                    }
+                    Units::Pairs(remaining)
+                }
+                // Single and Array entries are one unit; no progress ends the pull
+                _ => return,
+            };
         }
     }
 
     /// Sends a request, repeating it after timeouts.
     ///
-    /// A contact may be valid before its DHT module or its path is up, e.g. right after it
-    /// (re)started, so restores to it are retried for a while.
+    /// Datagrams may get lost on the way, and a new contact may be valid before its DHT
+    /// module or its path is up, e.g. right after it (re)started.
     async fn request_retrying(&self, to: Ipv6Addr, request: Body) -> Result<Body, RpcFailure> {
         let mut attempt = 1;
         loop {
             match self.transport.request(to, request.clone()).await {
-                Err(RpcFailure::Timeout) if attempt < RESTORE_ATTEMPTS => {
+                Err(RpcFailure::Timeout) if attempt < REQUEST_ATTEMPTS => {
                     tokio::time::sleep(jitter(self.config.rpc_timeout)).await;
                     attempt += 1;
                 }
                 result => return result,
-            }
-        }
-    }
-
-    /// Sends full restores of `entry`, fire-and-forget.
-    fn send_full(&self, to: Ipv6Addr, origin: Origin, key: KeyId, entry: RestoreEntry) {
-        let (entry_type, units) = wire_units(entry);
-        for chunk in chunks(units) {
-            let request = Body::Restore(RestoreReq {
-                origin,
-                key,
-                entry_type,
-                units: List(chunk),
-            });
-            if let Err(e) = self.transport.notify(to, request) {
-                tracing::warn!(%to, %key, error = %e, "Restore failed");
             }
         }
     }

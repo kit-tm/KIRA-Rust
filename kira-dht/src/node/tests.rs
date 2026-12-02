@@ -500,6 +500,7 @@ fn restores_are_chunked() {
                 },
                 key: NodeId::from(1),
                 entry_type: WireEntryType::Single,
+                acknowledge: true,
                 units: List(chunk),
             }),
         );
@@ -1091,6 +1092,49 @@ async fn keep_alive_stops_when_another_node_owns_the_key() {
     .await;
 }
 
+/// The values of a large Dictionary don't fit into one Pulled response: the receiver of
+/// the Restore pulls the remaining pairs again (DHT-15).
+#[tokio::test(start_paused = true)]
+async fn large_entries_are_pulled_in_rounds() {
+    local(async {
+        let network = Network::default();
+        let config = Config {
+            redundancy: 3,
+            ..Config::default()
+        };
+        let nodes = mesh(&network, &[2, 3, 4, 5], &config);
+        settle().await;
+        // two pairs of the largest value fit into one response
+        let value = vec![7; config.max_value_size];
+        for id in 0..8 {
+            nodes[3]
+                .put(
+                    KEY,
+                    EntryType::Dictionary,
+                    identifier(&id.to_string()),
+                    &value,
+                )
+                .await
+                .unwrap();
+        }
+
+        let sent = network.sent_by(address(1));
+        let new = TestNode::spawn(&network, 1, config.clone());
+        new.knows(&[2, 3, 4, 5]);
+        for node in &nodes {
+            node.knows(&[1]);
+        }
+        settle().await;
+        settle().await;
+        assert_eq!(new.dump().await[0].elements.len(), 8);
+        // the acknowledgement of the proactive restore and one Pull per round
+        assert_eq!(network.sent_by(address(1)) - sent, 1 + 4);
+    })
+    .await;
+}
+
+/// The proactive restore (DHT-13) is acknowledged and repeated until the new contact's
+/// DHT module answers.
 #[tokio::test(start_paused = true)]
 async fn restores_reach_a_contact_whose_dht_starts_late() {
     local(async {

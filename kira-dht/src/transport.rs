@@ -318,6 +318,7 @@ mod tests {
             },
             key: 1.into(),
             entry_type: crate::rpc::WireEntryType::Single,
+            acknowledge: true,
             units: crate::rpc::List(Vec::new()),
         })
     }

@@ -23,6 +23,9 @@ impl Inner {
     /// A valid contact appeared: the root of an entry restores it at the contact if the
     /// contact is among the *k* closest contacts to the key (DHT-13).
     ///
+    /// The restore is acknowledged and repeated, as the contact's DHT module may not be up
+    /// yet.
+    ///
     /// Nodes that weren't root don't push entries to closer nodes. If the contact is
     /// closer, it becomes root.
     pub(super) fn contact_appeared(self: &Rc<Self>, contact: &Contact) {
@@ -51,7 +54,7 @@ impl Inner {
             tracing::debug!(contact = %contact.id, entries = keys.len(), "Restoring at new contact");
         }
         for key in keys {
-            self.spawn(self.clone().restore(contact.address, key, Units::All, true));
+            self.spawn(self.clone().restore_acknowledged(contact.address, key));
         }
     }
 
@@ -85,7 +88,7 @@ impl Inner {
         for (key, replicas) in restores {
             self.store.borrow_mut().mark_restored(&key, now);
             for replica in replicas {
-                self.spawn(self.clone().restore(replica, key, Units::All, true));
+                self.restore(replica, key, &Units::All);
             }
         }
     }

@@ -287,6 +287,7 @@ Supported RPCs:
 - `Fetch`
 - `Stat`
 - `Restore`
+- `Pull`
 
 ### DHT-1 (Store)
 
@@ -375,7 +376,7 @@ A data owner whose entry reached `u64::MAX` recovers by letting it expire.
 After each accepted `Store`, the root relays the `Store` directly ([DHT-2](#dht-2-authoritative-store))
 to the *k* closest valid contacts to the key ([ADR-0002](adr/0002-root-driven-replication.md)).
 It carries the granted lifetime. No digest precedes it.
-A `Refresh` is relayed as a `Refresh` ([DHT-3](#dht-3-refresh)).
+A `Refresh` is replicated by a `Restore` ([DHT-15](#dht-15-digest-restore)).
 The root SHOULD take them from its local routing table ([KIRA-2](#kira-2-closest)).
 
 ### DHT-12 (Merge)
@@ -386,8 +387,9 @@ Dictionaries are merged per pair, each pair by revision.
 ### DHT-13 (Proactive Restore)
 
 On a contact event that makes a valid contact C appear, the root of an entry sends
-a `Restore` to C with the current revision number
+an acknowledged `Restore` ([RPC-7](#rpc-7-restore-pull)) to C with the current revision number
 if C is among the *k* closest valid contacts to the key.
+It repeats the `Restore` until C acknowledges it, as the DHT module of C may not be up yet.
 If C is closer than the node, C becomes root and the node becomes
 a replica if it remains within the *k* closest.
 Nodes that are not root MUST NOT push entries to closer nodes on contact events.
@@ -403,8 +405,11 @@ The timer MUST include random jitter (±50 %) to avoid synchronization and traff
 
 ### DHT-15 (Digest Restore)
 
-Restores SHOULD first send a digest (per element: selector, revision, remaining lifetime).
-Values are then sent only for elements the receiver reports as needed ([RPC-7](#rpc-7-restore)).
+A `Restore` carries a digest only (per element: selector, revision, existence, remaining lifetime, token).
+It is only answered if it asks for an acknowledgement ([DHT-13](#dht-13-proactive-restore)).
+The receiver pulls the values of the elements it lacks or holds in an older revision
+from the sender of the `Restore` ([RPC-7](#rpc-7-restore-pull)).
+A lost one-way `Restore` is repaired by the next periodic restore ([DHT-14](#dht-14-periodic-restore)).
 
 ## Cleanup
 
@@ -528,15 +533,23 @@ Common request fields are:
     + `Value`: Response: `{ existence, remaining_lifetime, value(s) }`.
 * Errors: `NotFound`
 
-### RPC-7 (Restore)
+### RPC-7 (Restore, Pull)
 
-* Direction: replica -> replica (dr) [includes root].
-* Triggered by: [DHT-13](#dht-13-proactive-restore), [DHT-14](#dht-14-periodic-restore).
-* Request: list of elements `{ selector, revision, existence, remaining_lifetime, token, body }` with `body = Full(value) | Digest`.
-* `Full` is fire-and-forget.
-* `Digest` is answered by `RestoreRsp`, which lists element needed (receiver has no or an older revision).
-  The sender then sends the needed elements as `Full`.
-* Whether a restore is authoritative is decided by the receiver ([DHT-2](#dht-2-authoritative-store));
+* Direction: replica -> replica (dr).
+* Triggered by: [DHT-11](#dht-11-root-driven-state-replication) (refresh), [DHT-13](#dht-13-proactive-restore), [DHT-14](#dht-14-periodic-restore).
+* `Restore`: `acknowledge` flag and list of elements `{ selector, revision, existence, remaining_lifetime, token }`.
+  With `acknowledge`, the receiver answers `Restored` once it merged the `Restore`;
+  the sender may retry until then ([DHT-13](#dht-13-proactive-restore)).
+  Otherwise, it is fire-and-forget ([DHT-11](#dht-11-root-driven-state-replication), [DHT-14](#dht-14-periodic-restore)).
+* The receiver merges the `Restore` ([DHT-12](#dht-12-merge)).
+  For the elements it lacks or holds in an older revision, it sends a `Pull` with their selectors
+  to the sender of the `Restore`.
+* Response `Pulled`:
+    + The elements with their values, as many as fit into one datagram.
+    + The receiver pulls the remaining elements again.
+* `Pull` MAY be retried.
+* Errors: `NotFound` (the sender no longer holds the entry).
+* Whether a `Restore` is authoritative is decided by the receiver ([DHT-2](#dht-2-authoritative-store));
   the message carries no such flag.
 
 # Optional Features
