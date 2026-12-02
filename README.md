@@ -1,4 +1,13 @@
-# KIRA Implementation
+# KIRA – Kademlia-directed ID-based Routing Architecture
+ - The [routing daemon](kirad) provides scalable zero-touch IPv6 connectivity,
+ i.e., there is no manual configuration required to get connectivity between
+ all nodes that run kirad (if the link layer of the nodes is connected).
+ - The protocol specification is available at 
+   https://datatracker.ietf.org/doc/draft-bless-rtgwg-kira/
+ - This implementation also provides supporting services like a [distributed hash table],
+ registering and resolving DNS names using the DHT and scalable topology discovery [KeLLy].
+
+## KIRA Implementation
 
 This repository collects the different components used for the implementation of
 the scalable zero-touch routing architecture [KIRA] in Rust started by Moritz
@@ -8,12 +17,97 @@ configuration as well as a [distributed hash table] that can be used to provide
 a simple key-value store to map names to IPv6 addresses. The IPv6 addresses are
 currently randomly generated from the [ULA] address realm and are as such _not
 routable_ on the Internet. As [KIRA] is designed to be a routing solution for
-control planes it deliberately uses [ULA]s for now (they are not routable on the Internet).
+control planes it deliberately uses [ULA]s for now (they are not routable on the
+Internet).
 
 ## Implementation Status
 **This implementation is in version 0.1.0 and therefore is still work-in-progress in many parts.**
 
-For a working example see [DNS-DHT-Example](./examples/dns-4in6-tunnel-example/).
+
+## What You Can Do With It
+
+### 1. Run KIRA on your own hosts
+
+Install `kirad` on a few Linux machines that are connected by Ethernet links,
+and they form a routed IPv6 network on their own: no addresses, routes or names
+to configure. Every node gets an IPv6 address from `fc00::/16` (sometimes called
+NodeIP internally; it is constructed out of the 112-bit NodeID) and can reach
+every other node by name, e.g. `ping k12.kira.internal` (see
+[docs/dns.md](docs/dns.md)). The IPv6 address is meant to address the node and
+thus assigned to every network interface (unless excluded by configuration).
+
+```sh
+make build-release
+sudo make install                     # or the Debian package, see below
+sudo systemctl enable --now kirad.service
+```
+
+See [Running on physical hosts](#running-on-physical-hosts) to exclude
+interfaces, and [Control Interface](#control-interface) to look at the routing table.
+
+### 2. Emulate large networks
+
+#### a) In your own container or VM environment
+
+The container image runs `kirad` and `kellyd` in one container per node:
+
+```sh
+make build-image-supervisord          # image kirad:latest
+```
+
+Connect the containers by point-to-point links (veth pairs, bridges, …) in
+whatever tool you use: Containernet, Docker or Podman networks, Kubernetes,
+your own scripts. Each container needs:
+
+- IPv6 enabled and forwarding on (`net.ipv6.conf.default.disable_ipv6=0`,
+  `net.ipv6.conf.all.forwarding=1`),
+- `CAP_NET_ADMIN`, as `kirad` installs routes and forwarding state,
+- no other IPv6 configuration: `kirad` assigns the addresses itself.
+
+`examples/kira-only.py` shows this with [Containernet]. With `KIRA_DNS_RESOLV=1`,
+the container image sends all name lookups to `kirad`, so `*.kira.internal`
+names work in the containers too.
+
+#### b) With kiratest
+
+[`tests/kira-test`](tests/kira-test) emulates a topology from a GML file with one
+network namespace per node, on one host or spread over several hosts. It needs
+root and [uv]. `kiratest` is an interactive shell for looking around, failing
+links, tracing paths:
+
+```sh
+cargo build --release
+sudo uv --project=tests/kira-test run kiratest -b target/release/kirad tests/topos/large-100.gml
+```
+
+`kirabench` measures convergence, recovery from link failures and node crashes, path
+stretch and message overhead. One host with 64 cores runs about 1000 nodes that start
+at the same time. Several hosts together emulate one larger topology over VXLAN
+tunnels (`--cluster`); 4000 nodes on five or six such hosts converge in a few minutes.
+The convergence will be faster if the load per host is less.
+See [Large topologies](tests/kira-test/README.md#large-topologies) and
+[Scale benchmark](tests/kira-test/README.md#scale-benchmark).
+
+### 3. Discover the topology with KeLLy
+
+[KeLLy](kira-kelly) discovers the link-layer topology of a whole KIRA network
+from any single node, querying only a few percent of the nodes. `kellyd` runs
+next to `kirad` and serves a GUI that draws the discovered topology live.
+
+In the emulation, start it on all nodes and open the GUI of one of them:
+
+```sh
+cargo build --release
+sudo uv --project=tests/kira-test run kiratest -b target/release/kirad \
+    --kellyd target/release/kellyd tests/topos/large-100.gml
+kiratest@host $ kelly_gui k0          # then open http://127.0.0.1:8081/
+```
+
+The GUI also shows the nodes and links missing or false compared with the
+emulated topology. In the container image, `kellyd` runs already: open port
+8081 of any container. On installed hosts, start `target/release/kellyd` next to
+`kirad` and open `http://[::1]:8081/`.
+
 
 ## Repo Structure
 
@@ -41,10 +135,6 @@ To generate and view the documentation for the respective packages, run:
 ```sh
 make doc
 ```
-
-Further documents:
-
-- [Node names (`*.kira.internal`)](docs/dns.md): resolving the names of KIRA nodes via the DHT
 
 ## Fast Forwarding
 
@@ -132,9 +222,6 @@ echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
 Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
 paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
 notifications about changed contacts and underlay neighbors.
-`register_name` and `deregister_name` (`"name": "xyz-service"`) register the node's NodeIP
-under a DNS name while the connection is open, e.g. for a service several nodes offer
-(see [docs/dns.md](docs/dns.md#service-names)).
 See `kira_r2kad::domain::control` for the message definitions.
 
 ## Cloning the repository
@@ -201,12 +288,6 @@ systemctl enable --now kirad@$(systemd-escape 4,2).service
 This will exclude the interface `4` and `2` interface from being managed by the routing daemon.
 You can obtain a list of all your interfaces by running `ip link`.
 
-#### Node Names
-
-Each node registers its host name in the DHT, so applications on KIRA nodes can reach
-other nodes by name, e.g. `ssh k12.kira.internal`.
-The installation configures systemd-resolved accordingly; see [docs/dns.md](docs/dns.md).
-
 ## Message Statistics
 
 To measure the overhead of KIRA, `kirad` counts the sent and received R²/KAD messages
@@ -258,7 +339,7 @@ cargo test --workspace
 ```
 
 Additionally, you can test the `kirad` in network emulation scenarios
-interactively using the _kiratest_ [REPL] or run automatic tests on the provided topology:
+interactively using the _kiratest_ or run automatic tests on the provided topology:
 ```sh
 uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 KIRA_TOPOS="tests/topos/minimal.gml" uv --project=tests/kira-test run pytest
@@ -284,7 +365,7 @@ More information on the Python-based emulation can be found at [`kira-test`](tes
 [cargo-cross]: https://github.com/cross-rs/cross
 [Docker]: https://www.docker.com/
 [Podman]: https://podman.io/
-[REPL]: https://en.wikipedia.org/wiki/Read%E2%80%93eval%E2%80%93print_loop
+[uv]: https://docs.astral.sh/uv/
 
 [^prod_executable_path]: The executable can be found at `target/release/kirad`
 [^arch]: `<TARGET>-unknown-linux-musl`, cross compilation is done using [cargo-cross] and requires [Docker] or [Podman].
