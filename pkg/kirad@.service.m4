@@ -5,15 +5,17 @@ Before=network-online.target
 
 [Service]
 Environment=RUST_LOG="info"
+Environment="KIRAD_CONTROL_SOCKET=/run/kirad/%i/kirad.sock"
 ExecStart=BIN_DIR/kirad -e "%I"
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
 ProtectSystem=full
 ProtectHome=yes
+RuntimeDirectory=kirad/%i
 PrivateTmp=yes
 PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 
