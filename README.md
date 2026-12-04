@@ -212,8 +212,10 @@ a node without it; kiratest ignores `--no-key-routing` together with `--kellyd`.
 ## Control Interface
 
 `kirad` serves a local control interface on a Unix domain socket (`--control-socket`,
-default `/run/kirad/kirad.sock`; `--no-control-socket` to disable it). It uses one JSON
-object per line, e.g.:
+default `/run/kirad/kirad.sock`; `--no-control-socket` to disable it). An instance of the
+templated systemd unit `kirad@<interface>.service` uses `/run/kirad/<interface>/kirad.sock`
+instead, so clients like `kellyd` need `--control-socket` set accordingly.
+It uses one JSON object per line, e.g.:
 
 ```sh
 echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
