@@ -7,7 +7,7 @@ Before=network-online.target
 Environment=RUST_LOG="info"
 Environment="KIRAD_CONTROL_SOCKET=/run/kirad/%i/kirad.sock"
 ExecStart=BIN_DIR/kirad -e "%I"
-ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=kill -HUP $MAINPID
 Restart=on-failure
 
 ProtectSystem=full
