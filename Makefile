@@ -3,16 +3,13 @@ INSTALL ?= install
 BIN_NAME = kirad
 BIN_PATH = target/release/$(BIN_NAME)
 
-PKGNAME=kira
 PKG_PREFIX = pkg
-DATA_PREFIX = kirad/conf
 
 PREFIX ?= /usr/local
 SYSTEMD_DIR = $(PREFIX)/lib/systemd/system
 # drop-in forwarding *.kira.internal lookups to kirad
 RESOLVED_DIR = /etc/systemd/resolved.conf.d
 BIN_DIR = $(PREFIX)/bin
-SHARE_DIR = $(PREFIX)/share/$(PKGNAME)
 
 
 default: build
@@ -43,8 +40,8 @@ doc: lib-doc r2kad-doc forwarding-doc
 
 # Compile m4 files
 $(PKG_PREFIX)/%: $(PKG_PREFIX)/%.m4 FORCE
-	m4 -D BIN_DIR=$(BIN_DIR) -D SHARE_DIR=$(SHARE_DIR) $< > $@
-# Always compile m4 files to ensure propagation of current BIN_DIR and SHARE_DIR
+	m4 -D BIN_DIR=$(BIN_DIR) $< > $@
+# Always compile m4 files to ensure propagation of current BIN_DIR
 # Workaround as GNU Make doesn't support wildcard patterns in .PHONY
 .PHONY: FORCE
 FORCE:
@@ -73,8 +70,6 @@ uninstall:
 
 	rm -f $(RESOLVED_DIR)/kira.conf
 	-systemctl try-reload-or-restart systemd-resolved.service
-
-	rm -r $(SHARE_DIR)/
 
 
 .PHONY: build-image-supervisord build-image-small-k build-image-dns-dht
