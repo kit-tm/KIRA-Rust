@@ -5,9 +5,10 @@ members = [
   "kira-forwarding",
   "kirad",
   "kira-dht",
+  "kira-dht-core",
   "kira-northbound",
 ]
-default-members = ["kirad", "kira-lib", "kira-dht", "kira-northbound"]
+default-members = ["kirad", "kira-lib", "kira-dht", "kira-dht-core", "kira-northbound"]
 resolver = "2"
 
 # Profile which optimizes the compiled binary for performance

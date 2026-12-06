@@ -1,9 +1,9 @@
 //! [Varlink](https://varlink.org) service `edu.kit.tm.telematics.kira.dht` exposing the
-//! [application interface](crate::api) of the DHT to locally running applications (APP-8).
+//! [application interface](kira_dht_core::api) of the DHT to locally running applications (APP-8).
 //!
 //! See `edu.kit.tm.telematics.kira.dht.varlink` for the definition of the interface.
 //! The service validates and converts the arguments and forwards each call as a
-//! [DhtRequest] to the DHT core. Operations the core doesn't implement fail with
+//! [Request] to the [driver](crate::driver) of the DHT core. Operations the core doesn't implement fail with
 //! `org.varlink.service.MethodNotImplemented`.
 //!
 //! The service runs on the calling task; all connections are served concurrently.
@@ -31,6 +31,12 @@ use base64::{
     Engine as _,
     engine::general_purpose::STANDARD as BASE64,
 };
+use kira_dht_core::api::{
+    self,
+    Answer,
+    KeyId,
+    Request,
+};
 use kira_northbound::Address;
 use serde::{
     Deserialize,
@@ -40,14 +46,9 @@ use tokio::sync::oneshot;
 use zlink::introspect;
 
 use crate::{
-    api::{
-        self,
-        DhtRequest,
-        DhtSender,
-    },
-    key::{
-        self,
-        KeyId,
+    driver::{
+        Call,
+        CallSender,
     },
     socket,
 };
@@ -82,7 +83,7 @@ impl Key {
 
     fn key_id(&self) -> Result<KeyId, api::Error> {
         match (&self.name, &self.id) {
-            (Some(name), None) if !name.is_empty() => Ok(key::key_id(name)),
+            (Some(name), None) if !name.is_empty() => Ok(api::key_id(name)),
             (None, Some(id)) => {
                 KeyId::from_str(id).map_err(|_| api::Error::invalid_argument("key.id"))
             }
@@ -345,7 +346,7 @@ pub fn bind(address: &str) -> io::Result<zlink::tokio::unix::Listener> {
 /// Runs until the listener fails. The returned future isn't `Send`.
 pub async fn serve(
     listener: zlink::tokio::unix::Listener,
-    requests: DhtSender,
+    requests: CallSender,
 ) -> zlink::Result<()> {
     zlink::Server::new(listener, service::DhtVarlinkService::new(requests))
         .run()
@@ -405,25 +406,26 @@ mod service {
     pub(super) struct DhtVarlinkService(DhtVarlink);
 
     impl DhtVarlinkService {
-        pub(super) fn new(requests: DhtSender) -> Self {
+        pub(super) fn new(requests: CallSender) -> Self {
             Self(DhtVarlink { requests })
         }
     }
 
     /// Implementation of the varlink interface forwarding calls to the DHT core.
     struct DhtVarlink {
-        requests: DhtSender,
+        requests: CallSender,
     }
 
     impl DhtVarlink {
         /// Sends a request to the DHT core and waits for its answer.
-        async fn request<T>(
-            &self,
-            method: &str,
-            request: impl FnOnce(api::Responder<T>) -> DhtRequest,
-        ) -> Result<T, ServiceError> {
+        async fn request(&self, method: &str, request: Request) -> Result<Answer, ServiceError> {
             let (responder, response) = oneshot::channel();
-            if self.requests.send(request(responder)).await.is_err() {
+            if self
+                .requests
+                .send(Call { request, responder })
+                .await
+                .is_err()
+            {
                 tracing::error!(method, "DHT core stopped");
                 return Err(ServiceError::Dht(DhtError::Timeout));
             }
@@ -433,6 +435,12 @@ mod service {
                 Err(_) => Err(ServiceError::Dht(DhtError::Timeout)),
             }
         }
+    }
+
+    /// The core answered with the [Answer] of another request.
+    fn mismatch(method: &str, answer: &Answer) -> ServiceError {
+        tracing::error!(method, ?answer, "Answer doesn't fit the request");
+        ServiceError::Dht(DhtError::Timeout)
     }
 
     #[zlink::interface(
@@ -475,9 +483,10 @@ mod service {
             })()
             .map_err(|e| ServiceError::new("Put", e))?;
 
-            let granted = self
-                .request("Put", |responder| DhtRequest::Put { put, responder })
-                .await?;
+            let granted = match self.request("Put", Request::Put(put)).await? {
+                Answer::Put(granted) => granted,
+                other => return Err(mismatch("Put", &other)),
+            };
             Ok(PutReply {
                 lifetime_secs: secs(granted),
             })
@@ -499,9 +508,10 @@ mod service {
                 entry_type,
                 selector,
             };
-            let entry = self
-                .request("Get", |responder| DhtRequest::Get { get, responder })
-                .await?;
+            let entry = match self.request("Get", Request::Get(get)).await? {
+                Answer::Get(entry) => entry,
+                other => return Err(mismatch("Get", &other)),
+            };
             Ok(GetReply {
                 entry_type: entry.entry_type.into(),
                 elements: entry.elements.into_iter().map(element).collect(),
@@ -525,9 +535,10 @@ mod service {
                 entry_type,
                 selector,
             };
-            let stat = self
-                .request("Stat", |responder| DhtRequest::Stat { stat, responder })
-                .await?;
+            let stat = match self.request("Stat", Request::Stat(stat)).await? {
+                Answer::Stat(stat) => stat,
+                other => return Err(mismatch("Stat", &other)),
+            };
             Ok(StatReply {
                 entry_type: stat.entry_type.into(),
                 exists: stat.exists,
@@ -560,19 +571,18 @@ mod service {
             })()
             .map_err(|e| ServiceError::new("Delete", e))?;
             // the interface doesn't return the lifetime of the tombstone (APP-OP-4)
-            self.request("Delete", |responder| DhtRequest::Delete {
-                delete,
-                responder,
-            })
-            .await
-            .map(drop)
+            match self.request("Delete", Request::Delete(delete)).await? {
+                Answer::Delete(_) => Ok(()),
+                other => Err(mismatch("Delete", &other)),
+            }
         }
 
         /// The entries stored locally on this node for diagnostics (APP-7).
         async fn dump_local(&self) -> Result<DumpLocalReply, ServiceError> {
-            let entries = self
-                .request("DumpLocal", |responder| DhtRequest::DumpLocal { responder })
-                .await?;
+            let entries = match self.request("DumpLocal", Request::DumpLocal).await? {
+                Answer::DumpLocal(entries) => entries,
+                other => return Err(mismatch("DumpLocal", &other)),
+            };
             Ok(DumpLocalReply {
                 entries: entries.into_iter().map(local_entry).collect(),
             })
@@ -627,7 +637,7 @@ mod tests {
     }
 
     /// Serves the interface on a unique abstract socket within `local`.
-    fn serve_test(local: &LocalSet, name: &str, requests: DhtSender) -> String {
+    fn serve_test(local: &LocalSet, name: &str, requests: CallSender) -> String {
         let address = format!("unix:@kira-dht-test-{name}-{}", std::process::id());
         let listener = bind(&address).unwrap();
         local.spawn_local(serve(listener, requests));
@@ -645,8 +655,8 @@ mod tests {
     #[tokio::test]
     async fn interface_description_matches_idl() {
         let local = LocalSet::new();
-        let (sender, receiver) = api::channel();
-        local.spawn_local(api::unimplemented(receiver));
+        let (sender, receiver) = crate::driver::channel();
+        local.spawn_local(crate::driver::unimplemented(receiver));
         let address = serve_test(&local, "idl", sender);
         local
             .run_until(async {
@@ -687,39 +697,35 @@ mod tests {
     #[tokio::test]
     async fn forwards_validated_requests() {
         let local = LocalSet::new();
-        let (sender, mut receiver) = api::channel();
+        let (sender, mut receiver) = crate::driver::channel();
         // fake core: grants at most an hour, returns what was put last
         local.spawn_local(async move {
             let mut stored = None;
-            while let Some(request) = receiver.recv().await {
-                match request {
-                    DhtRequest::Put { put, responder } => {
+            while let Some(Call { request, responder }) = receiver.recv().await {
+                let response = match request {
+                    Request::Put(put) => {
                         let granted = put
                             .lifetime
                             .unwrap_or(Duration::from_secs(4 * 3600))
                             .min(Duration::from_secs(3600));
                         stored = Some((put, granted));
-                        responder.send(Ok(granted)).unwrap();
+                        Ok(Answer::Put(granted))
                     }
-                    DhtRequest::Get { get, responder } => {
-                        let result = match &stored {
-                            Some((put, granted)) if put.key == get.key => Ok(api::Entry {
-                                entry_type: put.entry_type,
-                                elements: vec![api::Element {
-                                    selector: put.selector.clone(),
-                                    value: put.value.clone(),
-                                    lifetime: *granted,
-                                }],
-                            }),
-                            _ => Err(api::Error::NotFound),
-                        };
-                        responder.send(result).unwrap();
-                    }
-                    DhtRequest::Delete { responder, .. } => {
-                        responder.send(Err(api::Error::NotImplemented)).unwrap();
-                    }
-                    DhtRequest::Stat { .. } | DhtRequest::DumpLocal { .. } => unreachable!(),
-                }
+                    Request::Get(get) => match &stored {
+                        Some((put, granted)) if put.key == get.key => Ok(Answer::Get(api::Entry {
+                            entry_type: put.entry_type,
+                            elements: vec![api::Element {
+                                selector: put.selector.clone(),
+                                value: put.value.clone(),
+                                lifetime: *granted,
+                            }],
+                        })),
+                        _ => Err(api::Error::NotFound),
+                    },
+                    Request::Delete(_) => Err(api::Error::NotImplemented),
+                    Request::Stat(_) | Request::DumpLocal => unreachable!(),
+                };
+                responder.send(response).unwrap();
             }
         });
         let address = serve_test(&local, "forward", sender);
@@ -754,7 +760,7 @@ mod tests {
                 // by key ID
                 let by_id = Key {
                     name: None,
-                    id: Some(key::key_id("hello").to_string()),
+                    id: Some(api::key_id("hello").to_string()),
                 };
                 let get = conn.get(&by_id, None, None).await.unwrap().unwrap();
                 assert_eq!(get.entry_type, EntryType::Dictionary);
@@ -845,7 +851,7 @@ mod tests {
             .build()
             .unwrap();
         let local = LocalSet::new();
-        let (sender, _receiver) = api::channel();
+        let (sender, _receiver) = crate::driver::channel();
         let address = rt.block_on(async { serve_test(&local, "live", sender) });
         rt.block_on(local.run_until(async {
             assert_eq!(bind(&address).unwrap_err().kind(), io::ErrorKind::AddrInUse);

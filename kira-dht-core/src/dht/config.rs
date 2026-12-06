@@ -4,13 +4,6 @@
 
 use std::time::Duration;
 
-use rand::RngExt as _;
-
-/// UDP port the DHT modules talk to each other on.
-///
-/// kirad uses 19219 for the KIRA protocol.
-pub const DEFAULT_PORT: u16 = 19220;
-
 /// Configuration of the DHT module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -45,6 +38,13 @@ pub struct Config {
     pub max_hops: u8,
 }
 
+impl Config {
+    /// UDP port the DHT modules talk to each other on.
+    ///
+    /// kirad uses 19219 for the KIRA protocol.
+    pub const DEFAULT_PORT: u16 = 19220;
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -56,33 +56,9 @@ impl Default for Config {
             restore_interval: Duration::from_secs(5 * 60),
             collect_interval: Duration::from_secs(60),
             rpc_timeout: Duration::from_secs(5),
-            port: DEFAULT_PORT,
+            port: Self::DEFAULT_PORT,
             max_value_size: 16 * 1024,
             max_hops: 64,
-        }
-    }
-}
-
-/// Randomizes `interval` by a factor in `0.5..1.5` (±50 %)-
-///
-/// Avoids synchronized timers and traffic spikes between nodes.
-pub fn jitter(interval: Duration) -> Duration {
-    let mut rng = rand::rng();
-    let factor = rng.random_range(0.5..1.5);
-    interval.mul_f64(factor)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn jitter_within_half_and_one_and_a_half() {
-        let interval = Duration::from_secs(60);
-        for _ in 0..1000 {
-            let jittered = jitter(interval);
-            assert!(jittered >= interval / 2, "{jittered:?}");
-            assert!(jittered < interval * 3 / 2, "{jittered:?}");
         }
     }
 }

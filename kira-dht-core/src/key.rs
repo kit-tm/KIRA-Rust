@@ -6,7 +6,7 @@ use sha2::{
     Sha256,
 };
 
-/// NodeID-sized identifier of an entry (DHT-STATE-1).
+/// NodeID-sized identifier of an entry.
 ///
 /// Entries are stored at the nodes whose NodeIDs are closest to the key ID.
 pub type KeyId = NodeId;

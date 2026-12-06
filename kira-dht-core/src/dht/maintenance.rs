@@ -7,19 +7,17 @@
 //!   key anymore (DHT-17). The check runs with the periodic expiry, not on
 //!   every contact event, to avoid flapping.
 
-use std::rc::Rc;
-
-use kira_northbound::client::Contact;
-use tokio::time::Instant;
-
-use super::Inner;
+use super::Dht;
 use crate::{
     key::KeyId,
-    overlay::distance,
+    overlay::{
+        Contact,
+        distance,
+    },
     store::Units,
 };
 
-impl Inner {
+impl Dht {
     /// A valid contact appeared: the root of an entry restores it at the contact if the
     /// contact is among the *k* closest contacts to the key (DHT-13).
     ///
@@ -28,18 +26,15 @@ impl Inner {
     ///
     /// Nodes that weren't root don't push entries to closer nodes. If the contact is
     /// closer, it becomes root.
-    pub(super) fn contact_appeared(self: &Rc<Self>, contact: &Contact) {
-        let now = Instant::now();
+    pub(super) fn contact_appeared(&mut self, contact: &Contact) {
         let k = self.config.redundancy;
         let keys: Vec<KeyId> = {
-            let overlay = self.overlay.borrow();
-            let Some(overlay) = overlay.as_ref() else {
+            let Some(overlay) = self.overlay.as_ref() else {
                 return;
             };
             let local = overlay.local().id;
             self.store
-                .borrow()
-                .entries(now)
+                .entries(self.now)
                 .map(|(key, _)| *key)
                 .filter(|key| {
                     let contact_closer = distance(&contact.id, key) < distance(&local, key);
@@ -54,23 +49,22 @@ impl Inner {
             tracing::debug!(contact = %contact.id, entries = keys.len(), "Restoring at new contact");
         }
         for key in keys {
-            self.spawn(self.clone().restore_acknowledged(contact.address, key));
+            self.restore_acknowledged(contact.address, key);
         }
     }
 
     /// Restores every entry this node is a replica of at the other *k*−1 replicas, unless a
     /// restore with the current revision was sent or received within the restore interval
     /// (DHT-14). Digests first; values only as needed (DHT-15).
-    pub(super) fn periodic_restore(self: &Rc<Self>) {
-        let now = Instant::now();
+    pub(super) fn periodic_restore(&mut self) {
+        let now = self.now;
         let interval = self.config.restore_interval;
         let k = self.config.redundancy;
         let restores: Vec<(KeyId, Vec<std::net::Ipv6Addr>)> = {
-            let overlay = self.overlay.borrow();
-            let Some(overlay) = overlay.as_ref() else {
+            let Some(overlay) = self.overlay.as_ref() else {
                 return;
             };
-            let store = self.store.borrow();
+            let store = &self.store;
             store
                 .entries(now)
                 .filter(|(key, _)| !store.restored_within(key, interval, now))
@@ -86,7 +80,7 @@ impl Inner {
                 .collect()
         };
         for (key, replicas) in restores {
-            self.store.borrow_mut().mark_restored(&key, now);
+            self.store.mark_restored(&key, now);
             for replica in replicas {
                 self.restore(replica, key, &Units::All);
             }
@@ -95,13 +89,13 @@ impl Inner {
 
     /// Removes expired entries (including tombstones) (DHT-16), and entries this node is
     /// no replica of anymore (dislodgement, DHT-17).
-    pub(super) fn collect(&self) {
-        let now = Instant::now();
-        let mut store = self.store.borrow_mut();
+    pub(super) fn collect(&mut self) {
+        let now = self.now;
+        let store = &mut self.store;
         let expired = store.collect(now);
 
         let mut dislodged = 0;
-        if let Some(overlay) = self.overlay.borrow().as_ref() {
+        if let Some(overlay) = self.overlay.as_ref() {
             let keys: Vec<KeyId> = store
                 .entries(now)
                 .map(|(key, _)| *key)

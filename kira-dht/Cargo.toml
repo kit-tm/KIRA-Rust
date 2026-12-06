@@ -18,16 +18,15 @@ path = "src/main.rs"
 
 
 [dependencies]
+kira-dht-core = { path = "../kira-dht-core" }
 kira-northbound = { path = "../kira-northbound" }
 kira-r2kad = { path = "../kira-r2kad", default-features = false }
 
 base64 = "0.23.0"
-# Encoding of the RPCs between DHT modules
-binrw = { workspace = true }
 clap = { version = "4.6.5", features = ["derive", "env"] }
 derive_more = { workspace = true }
 futures = { workspace = true }
-# Token secret, RPC nonces and timer jitter
+# Token secret and the seed of the core
 rand = { workspace = true }
 # Taking the socket passed by systemd socket activation
 rustix = { version = "1.1.6", default-features = false, features = [
@@ -35,8 +34,6 @@ rustix = { version = "1.1.6", default-features = false, features = [
   "net",
 ] }
 serde = { workspace = true, features = ["derive"] }
-sha2 = { workspace = true }
-hmac = "0.13.0"
 tokio = { workspace = true, features = [
   "macros",
   "net",
@@ -57,8 +54,6 @@ zlink = { version = "0.9.0", default-features = false, features = [
 
 
 [dev-dependencies]
-# Paused time in tests of timeouts and periodic jobs
-tokio = { workspace = true, features = ["test-util"] }
 # The northbound varlink service, to test the client against
 kira-lib = { path = "../kira-lib", default-features = false, features = [
   "format-binrw",

@@ -1,55 +1,48 @@
 use std::time::Duration;
 
-use crate::{
-    api::{
-        Entry,
-        EntryType,
-        LocalEntry,
-        Metadata,
-        Responder,
-        Selector,
-    },
-    key::KeyId,
+use derive_more::Display;
+
+use super::{
+    EntryType,
+    KeyId,
+    Selector,
 };
+
+/// Identifies a [Request] until the core answers it.
+///
+/// Chosen by the driver: unique among the requests the core hasn't answered yet.
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(pub u64);
 
 /// An application operation handed to the [DHT core](crate::node::Dht).
 ///
 /// Front ends validate the arguments before (e.g. with [Selector::check]).
-#[derive(Debug)]
-pub enum DhtRequest {
+/// The core answers with the [Answer](crate::api::Answer) of the same variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
     /// Store data at the DHT.
-    Put {
-        /// The arguments.
-        put: Put,
-        /// Receives the granted lifetime.
-        responder: Responder<Duration>,
-    },
+    Put(Put),
     /// Obtain an entry of the DHT.
-    Get {
-        /// The arguments.
-        get: Get,
-        /// Receives the values.
-        responder: Responder<Entry>,
-    },
+    Get(Get),
     /// Query metadata of an entry of the DHT.
-    Stat {
-        /// The arguments.
-        stat: Stat,
-        /// Receives the metadata.
-        responder: Responder<Metadata>,
-    },
+    Stat(Stat),
     /// Delete an entry of the DHT.
-    Delete {
-        /// The arguments.
-        delete: Delete,
-        /// Receives the remaining lifetime of the tombstone.
-        responder: Responder<Duration>,
-    },
+    Delete(Delete),
     /// List all locally stored entries of the DHT.
-    DumpLocal {
-        /// Receives the locally stored entries.
-        responder: Responder<Vec<LocalEntry>>,
-    },
+    DumpLocal,
+}
+
+impl Request {
+    /// The key the request operates on; [`None`] for [Request::DumpLocal].
+    pub fn key(&self) -> Option<KeyId> {
+        match self {
+            Self::Put(put) => Some(put.key),
+            Self::Get(get) => Some(get.key),
+            Self::Stat(stat) => Some(stat.key),
+            Self::Delete(delete) => Some(delete.key),
+            Self::DumpLocal => None,
+        }
+    }
 }
 
 /// Arguments of a request to store a value in the DHT.

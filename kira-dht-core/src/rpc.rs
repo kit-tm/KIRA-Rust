@@ -2,8 +2,9 @@
 //!
 //! Every message is one UDP datagram sent via the fast-forwarding tier to the IPv6
 //! address of a node. It starts with the magic `KDHT`, the version and a nonce that the
-//! response echoes. Integers are big-endian; byte strings and lists carry a
-//! 16 bit length.
+//! response echoes.
+//!
+//! Integers are big-endian. Byte strings and lists carry a 16 bit length.
 //!
 //! Requests carry their [Origin], the response goes straight to its address.
 //! Key-based routed requests (Store, Fetch) also count their overlay hops.
@@ -36,7 +37,7 @@ use derive_more::From;
 use kira_r2kad::domain::NodeId;
 
 use crate::{
-    api::{
+    entry::{
         EntryType,
         Selector,
     },

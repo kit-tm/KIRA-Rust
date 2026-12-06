@@ -7,24 +7,29 @@
 use std::{
     path::PathBuf,
     process::ExitCode,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use clap::Parser;
 use futures::TryStreamExt;
 use kira_dht::{
-    api,
-    config::{
+    driver::{
         self,
-        Config,
+        UdpLink,
     },
-    node::{
-        Dht,
+    secret,
+    varlink,
+};
+use kira_dht_core::{
+    self as dht,
+    Dht,
+    dht::{
+        Config,
         KiraEvent,
     },
-    token::Secret,
-    transport::UdpLink,
-    varlink,
 };
 use kira_northbound::client::{
     self as kira,
@@ -48,7 +53,7 @@ struct Args {
     varlink: String,
 
     /// UDP port of the DHT modules; must be the same on all nodes.
-    #[arg(long, env = "KIRA_DHT_PORT", default_value_t = config::DEFAULT_PORT)]
+    #[arg(long, env = "KIRA_DHT_PORT", default_value_t = Config::DEFAULT_PORT)]
     port: u16,
 
     /// File holding the secret the ownership tokens are derived from; created if missing.
@@ -140,7 +145,7 @@ async fn main() -> ExitCode {
 
     let config = args.config();
     let secret = match &args.secret_file {
-        Some(path) => match Secret::load_or_create(path) {
+        Some(path) => match secret::load_or_create(path) {
             Ok(secret) => secret,
             Err(e) => {
                 tracing::error!(error = %e, path = %path.display(), "Reading the secret failed");
@@ -151,7 +156,7 @@ async fn main() -> ExitCode {
             tracing::warn!(
                 "No --secret-file: entries can't be changed after a restart until they expire"
             );
-            Secret::random()
+            secret::random()
         }
     };
     let link = match UdpLink::bind(config.port) {
@@ -167,25 +172,13 @@ async fn main() -> ExitCode {
         "Talking to other DHT modules"
     );
 
-    let (requests, core) = api::channel();
+    let (calls, receiver) = driver::channel();
     let (kira_events, kira) = mpsc::unbounded_channel();
-    let datagrams = futures::stream::unfold(link.clone(), |link| async move {
-        loop {
-            match link.receive().await {
-                Ok(datagram) => return Some((datagram, link)),
-                Err(e) => tracing::warn!(error = %e, "Receiving a datagram failed"),
-            }
-        }
-    });
-    let mut kira = kira;
-    let dht = Dht::new(config, secret, link).run(
-        core,
-        datagrams,
-        futures::stream::poll_fn(move |cx| kira.poll_recv(cx)),
-    );
+    let dht = Dht::new(config, secret, rand::random(), Instant::now());
+    let dht = driver::run(dht, link, receiver, kira);
 
     tokio::select! {
-        result = varlink::serve(listener, requests) => {
+        result = varlink::serve(listener, calls) => {
             if let Err(e) = result {
                 tracing::error!(error = %e, "Varlink service failed");
             }
@@ -212,7 +205,7 @@ async fn follow_kirad(address: &str, core: mpsc::UnboundedSender<KiraEvent>) {
             Ok((node, mut monitor)) => {
                 tracing::info!(node_id = %node.id, address = %node.address, "Connected to kirad");
                 delay = MIN_RECONNECT_DELAY;
-                let _ = core.send(KiraEvent::Connected(node));
+                let _ = core.send(KiraEvent::Connected(self::node(node)));
                 match watch_overlay(&mut monitor, &core).await {
                     Ok(()) => tracing::warn!(address, "Connection to kirad closed"),
                     Err(e) => tracing::warn!(address, error = %e, "Lost kirad"),
@@ -242,7 +235,35 @@ async fn watch_overlay(
     let mut events = std::pin::pin!(monitor.monitor_contacts(true).await?);
     while let Some(event) = events.try_next().await? {
         tracing::trace!(?event, "Contact event");
-        let _ = core.send(KiraEvent::Contact(event));
+        let _ = core.send(KiraEvent::Contact(contact_event(event)));
     }
     Ok(())
+}
+
+/// This node in the types of the DHT core.
+fn node(node: kira::Node) -> dht::Node {
+    dht::Node {
+        id: node.id,
+        address: node.address,
+    }
+}
+
+/// A contact notification in the types of the DHT core.
+fn contact_event(event: kira::ContactEvent) -> dht::ContactEvent {
+    fn contact(contact: kira::Contact) -> dht::Contact {
+        dht::Contact {
+            id: contact.id,
+            address: contact.address,
+            valid: contact.valid,
+        }
+    }
+    match event {
+        kira::ContactEvent::Valid(c) => dht::ContactEvent::Valid(contact(c)),
+        kira::ContactEvent::Invalid(c) => dht::ContactEvent::Invalid(contact(c)),
+        kira::ContactEvent::Removed(c) => dht::ContactEvent::Removed(contact(c)),
+        kira::ContactEvent::Replaced { old, new } => dht::ContactEvent::Replaced {
+            old: contact(old),
+            new: contact(new),
+        },
+    }
 }

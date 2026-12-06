@@ -13,15 +13,15 @@ use std::{
     collections::{
         BTreeMap,
         BTreeSet,
-        HashMap,
     },
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
-use tokio::time::Instant;
-
 use crate::{
-    api::{
+    entry::{
         Element,
         ElementStat,
         Entry,
@@ -419,7 +419,7 @@ impl RestoreEntry {
 /// The entries stored on this node.
 #[derive(Debug, Default)]
 pub struct Store {
-    entries: HashMap<KeyId, StoredEntry>,
+    entries: BTreeMap<KeyId, StoredEntry>,
     max_value_size: usize,
 }
 
@@ -427,7 +427,7 @@ impl Store {
     /// An empty store accepting units of up to `max_value_size` bytes.
     pub fn new(max_value_size: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             max_value_size,
         }
     }
@@ -455,6 +455,7 @@ impl Store {
     }
 
     /// Whether no entries are stored.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1196,7 +1197,7 @@ mod tests {
     impl Owner {
         fn new() -> Self {
             Self {
-                token: Secret::random().token(&KEY),
+                token: Secret::from(rand::random::<[u8; crate::token::SIZE]>()).token(&KEY),
             }
         }
 

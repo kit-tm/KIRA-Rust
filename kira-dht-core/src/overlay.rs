@@ -3,15 +3,54 @@
 //! Mirrors the routing table of kirad from its contact notifications.
 //! The questions of the DHT - closest nodes, next hop, root and authority -
 //! are answered locally without a call to kirad per message.
+//!
+//! [Node], [Contact] and [ContactEvent] hold what the DHT needs of kirad's notifications;
+//! the driver converts those of kirad's northbound interface.
 
-use std::collections::HashMap;
-
-use kira_northbound::client::{
-    Contact,
-    ContactEvent,
-    Node,
+use std::{
+    collections::BTreeMap,
+    net::Ipv6Addr,
 };
+
 use kira_r2kad::domain::NodeId;
+
+/// This node as reported by kirad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    /// NodeID of this node.
+    pub id: NodeId,
+    /// IPv6 address of this node.
+    pub address: Ipv6Addr,
+}
+
+/// An overlay contact of the routing table of kirad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    /// NodeID of the contact.
+    pub id: NodeId,
+    /// IPv6 address of the contact, reachable via the fast-forwarding tier.
+    pub address: Ipv6Addr,
+    /// Whether the contact is currently valid (reachable).
+    pub valid: bool,
+}
+
+/// A contact notification of kirad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContactEvent {
+    /// The contact became valid, or is valid (initial events).
+    Valid(Contact),
+    /// The contact became invalid.
+    Invalid(Contact),
+    /// The contact was removed from the routing table.
+    Removed(Contact),
+    /// The contact `old` was replaced by `new`.
+    Replaced {
+        /// The replaced contact.
+        old: Contact,
+        /// The new contact.
+        new: Contact,
+    },
+}
 
 /// XOR distance of `id` to `key`.
 pub fn distance(id: &NodeId, key: &NodeId) -> u128 {
@@ -22,7 +61,7 @@ pub fn distance(id: &NodeId, key: &NodeId) -> u128 {
 #[derive(Debug, Clone)]
 pub struct Overlay {
     local: Node,
-    contacts: HashMap<NodeId, Contact>,
+    contacts: BTreeMap<NodeId, Contact>,
 }
 
 impl Overlay {
@@ -30,23 +69,13 @@ impl Overlay {
     pub fn new(local: Node) -> Self {
         Self {
             local,
-            contacts: HashMap::new(),
+            contacts: BTreeMap::new(),
         }
     }
 
     /// This node.
     pub fn local(&self) -> &Node {
         &self.local
-    }
-
-    /// The valid contact `id`.
-    pub fn contact(&self, id: &NodeId) -> Option<&Contact> {
-        self.contacts.get(id)
-    }
-
-    /// Whether this node has no valid contacts.
-    pub fn isolated(&self) -> bool {
-        self.contacts.is_empty()
     }
 
     /// Applies a contact notification
@@ -140,8 +169,6 @@ impl Overlay {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv6Addr;
-
     use super::*;
 
     fn node(id: u128) -> Node {
@@ -156,7 +183,6 @@ mod tests {
             id: NodeId::from(id),
             address: Ipv6Addr::from_bits(id),
             valid: true,
-            path: vec![NodeId::from(id)],
         }
     }
 
@@ -178,7 +204,7 @@ mod tests {
     #[test]
     fn follows_contact_events() {
         let mut overlay = Overlay::new(node(0b1000));
-        assert!(overlay.isolated());
+        assert!(overlay.contacts.is_empty());
         assert!(overlay.apply(ContactEvent::Valid(contact(1))).is_some());
         // already known
         assert!(overlay.apply(ContactEvent::Valid(contact(1))).is_none());
@@ -191,14 +217,14 @@ mod tests {
         assert_eq!(overlay.contacts.len(), 1);
 
         assert!(overlay.apply(ContactEvent::Invalid(contact(1))).is_none());
-        assert!(overlay.isolated());
+        assert!(overlay.contacts.is_empty());
         overlay.apply(ContactEvent::Valid(contact(1)));
         let replaced = overlay.apply(ContactEvent::Replaced {
             old: contact(1),
             new: contact(2),
         });
         assert_eq!(replaced.map(|contact| contact.id), Some(NodeId::from(2)));
-        assert!(overlay.contact(&NodeId::from(1)).is_none());
+        assert!(!overlay.contacts.contains_key(&NodeId::from(1)));
         let mut invalid = contact(3);
         invalid.valid = false;
         assert!(
@@ -209,10 +235,10 @@ mod tests {
                 })
                 .is_none()
         );
-        assert!(overlay.isolated());
+        assert!(overlay.contacts.is_empty());
         overlay.apply(ContactEvent::Valid(contact(4)));
         overlay.apply(ContactEvent::Removed(contact(4)));
-        assert!(overlay.isolated());
+        assert!(overlay.contacts.is_empty());
     }
 
     #[test]
