@@ -305,7 +305,7 @@ impl UnderlayObserverConnection {
                                         tracing::trace!(
                                             target: "underlay_observer::connection",
                                             reason="Interface is already up",
-                                            "Supressing InterfaceUp event"
+                                            "Suppressing InterfaceUp event"
                                         );
                                         continue;
                                     }
