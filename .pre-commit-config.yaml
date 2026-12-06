@@ -13,6 +13,11 @@ repos:
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
       - id: check-added-large-files
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.53.0
+    hooks:
+      - id: typos
+        args: []       # default `--write-changes` rewrites files => report only
 
   # Rust (cargo managed)
   - repo: local
