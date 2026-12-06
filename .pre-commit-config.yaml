@@ -11,6 +11,7 @@ repos:
       - id: no-commit-to-branch
         args: [--branch, main]
       - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
       - id: check-added-large-files
 
   # Rust (cargo managed)
