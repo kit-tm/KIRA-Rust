@@ -1424,6 +1424,7 @@ class DebugShell[T](Cmd):
         # to make sure everything is cleaned up
 
         for node in self.test.topology.nodes:
+            node.dht.close()
             netns_name = node.id
             p = Popen(["ip", "netns", "pids", netns_name], stdout=PIPE)
             stdout, _ = p.communicate()

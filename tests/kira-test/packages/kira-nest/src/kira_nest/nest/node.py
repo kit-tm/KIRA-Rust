@@ -12,10 +12,11 @@ import shutil
 import signal
 import socket
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, cached_property, singledispatchmethod
 from ipaddress import (
     AddressValueError,
@@ -24,7 +25,7 @@ from ipaddress import (
 )
 from itertools import chain
 from subprocess import PIPE, Popen
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlencode
 
 import networkx as nx
@@ -161,7 +162,7 @@ def connect_in_netns(netns: str, address: str) -> socket.socket:
     """Connects to the unix socket `address` in the network namespace.
 
     Abstract sockets are scoped per network namespace, so the socket is created
-    by a new thread that entered it: the socket stays in it, the thread terminates.
+    by a new thread that entered it: The socket stays in it, the thread terminates.
     """
 
     def connect() -> socket.socket:
@@ -179,30 +180,91 @@ def connect_in_netns(netns: str, address: str) -> socket.socket:
         return executor.submit(connect).result()
 
 
-@dataclass(frozen=True)
+@dataclass(eq=False)
 class KIRANodeDht:
     """
     Access to the DHT module (kira-dht) of the node via its varlink interface.
 
     Keys are application keys (names), values are UTF-8 strings.
+    The connection is kept open for all calls and reopened after it failed,
+    e.g. after kira-dht restarted. Calls are serialized.
     """
 
     INTERFACE = "edu.kit.tm.telematics.kira.dht"
     # Fetches may wait for several timeouts of the DHT modules in a row
     TIMEOUT = 30.0
+    # Answering `is_up` takes no time of the DHT
+    UP_TIMEOUT = 1.0
+    # Shared by all nodes: caches the parsed description of the interface
+    _client: ClassVar[varlink.Client] = varlink.Client()
 
     node: KIRANode
+    _socket: socket.socket | None = field(default=None, init=False, repr=False)
+    # Handlers of the DHT interface and `org.varlink.service`, sharing the socket
+    _dht: Any = field(default=None, init=False, repr=False)
+    _service: Any = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
 
-    @contextlib.contextmanager
-    def _interface(self) -> Iterator[Any]:
-        """A connection to the DHT module with the methods of its interface."""
-        sock = connect_in_netns(
-            self.node.id,
-            KIRANode.DHT_VARLINK.removeprefix("unix:").replace("@", "\0", 1),
-        )
-        sock.settimeout(self.TIMEOUT)
-        with varlink.Client().open(self.INTERFACE, connection=sock) as interface:
-            yield interface
+    def _connect(self) -> socket.socket:
+        """The socket connected to the DHT module; opened if there is none."""
+        if self._socket is None:
+            sock = connect_in_netns(
+                self.node.id,
+                KIRANode.DHT_VARLINK.removeprefix("unix:").replace("@", "\0", 1),
+            )
+            try:
+                sock.settimeout(self.UP_TIMEOUT)
+                self._dht = self._client.open(self.INTERFACE, connection=sock)
+                self._service = self._client.open(
+                    "org.varlink.service", connection=sock
+                )
+            except BaseException:
+                sock.close()
+                raise
+            self._socket = sock
+        return self._socket
+
+    def close(self) -> None:
+        """Closes the connection to the DHT module
+
+        The next call reopens it.
+        """
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.shutdown(socket.SHUT_RDWR)
+            self._socket.close()
+            self._socket = self._dht = self._service = None
+
+    def _call(
+        self, method: str, timeout: float, /, *, service: bool = False, **params: Any
+    ) -> dict[str, Any]:
+        """Calls a method of the DHT interface, or of `org.varlink.service`."""
+        with self._lock:  # parallel socket calls to varlink are bad
+            reused = self._socket is not None
+            while True:
+                try:
+                    self._connect().settimeout(timeout)
+                    handler = self._service if service else self._dht
+                    return getattr(handler, method)(**params)
+                except varlink.VarlinkError:
+                    # Error reply of the called method
+                    # The reply has been read completely: Connection can be reused
+                    raise
+                except OSError as e:
+                    # Close connection as reply may still be in-flight
+                    self.close()
+
+                    # Fresh connection failed, only try connecting once
+                    if not reused or isinstance(e, TimeoutError):
+                        raise
+
+                    # Try reconnecting to failed connection
+                    reused = False
+                except BaseException:
+                    self.close()
+                    raise
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         """Calls a method of the DHT interface and returns the parameters of the reply.
@@ -210,8 +272,7 @@ class KIRANodeDht:
         Raises `DhtError` if the call fails.
         """
         try:
-            with self._interface() as interface:
-                return getattr(interface, method)(**params)
+            return self._call(method, self.TIMEOUT, **params)
         except varlink.VarlinkError as e:
             error = e.error()
             message = f"{method} failed: {error.removeprefix(self.INTERFACE + '.')}"
@@ -224,10 +285,10 @@ class KIRANodeDht:
     def is_up(self) -> bool:
         """Returns if the DHT module serves its varlink interface."""
         try:
-            with self._interface():
-                return True
+            self._call("GetInfo", self.UP_TIMEOUT, service=True)
         except (OSError, varlink.VarlinkError):
             return False
+        return True
 
     def store(  # noqa: PLR0913, PLR0917
         self,
