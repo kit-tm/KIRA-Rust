@@ -24,7 +24,7 @@ from ipaddress import (
 )
 from itertools import chain
 from subprocess import PIPE, Popen
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlencode
 
 import networkx as nx
@@ -113,6 +113,29 @@ class KIRANodeApi:
             return None
         res = json.loads(res)
         return NodeID.fromhex(res.get("node-id"))
+
+
+type EntryType = Literal["single", "array", "dictionary"]
+# Index of an element of a list or identifier of an element of a dictionary
+type Selector = int | str | None
+
+
+def varlink_selector(selector: Selector) -> dict[str, int | str] | None:
+    """The selector as parameter of the DHT interface."""
+    match selector:
+        case None:
+            return None
+        case int():
+            return {"index": selector}
+        case str():
+            return {"identifier": selector}
+
+
+def python_selector(selector: dict[str, Any] | None) -> Selector:
+    """The selector of a reply of the DHT interface."""
+    if selector is None:
+        return None
+    return selector.get("index", selector.get("identifier"))
 
 
 class DhtError(Exception):
@@ -206,37 +229,76 @@ class KIRANodeDht:
         except (OSError, varlink.VarlinkError):
             return False
 
-    def store(
+    def store(  # noqa: PLR0913, PLR0917
         self,
         key: str,
         value: str,
+        entry_type: EntryType = "single",
+        selector: Selector = None,
         lifetime: int | None = None,
         keep_alive: bool = False,
     ) -> int:
-        """Stores the value as single entry; returns the granted lifetime in seconds."""
+        """Stores the value; returns the granted lifetime in seconds.
+
+        Elements of lists and dictionaries need a selector.
+        """
         reply = self.call(
             "Put",
             key={"name": key},
-            entry_type="single",
-            selector=None,
+            entry_type=entry_type,
+            selector=varlink_selector(selector),
             value=base64.b64encode(value.encode("utf-8")).decode("ascii"),
             lifetime_secs=lifetime,
             keep_alive=keep_alive,
         )
         return reply["lifetime_secs"]
 
-    def fetch(self, key: str) -> list[str]:
-        """Returns the values of the entry; empty if there is none."""
+    def get(
+        self,
+        key: str,
+        entry_type: EntryType | None = None,
+        selector: Selector = None,
+    ) -> tuple[EntryType, list[tuple[Selector, str]]]:
+        """Returns the type of the entry and its elements with their selectors.
+
+        Without a selector, all elements are returned. If `entry_type` is given,
+        the entry must be of that type. Raises `DhtError`, also if there is no entry.
+        """
+        reply = self.call(
+            "Get",
+            key={"name": key},
+            entry_type=entry_type,
+            selector=varlink_selector(selector),
+        )
+        return reply["entry_type"], [
+            (
+                python_selector(element.get("selector")),
+                base64.b64decode(element["value"]).decode("utf-8", "backslashreplace"),
+            )
+            for element in reply["elements"]
+        ]
+
+    def entry_type(self, key: str) -> EntryType | None:
+        """Returns the type of the entry
+
+        `None` if there is none.
+        """
         try:
-            reply = self.call("Get", key={"name": key}, entry_type=None, selector=None)
+            return self.call("Stat", key={"name": key})["entry_type"]
+        except DhtError as e:
+            if e.not_found:
+                return None
+            raise
+
+    def fetch(self, key: str) -> list[str]:
+        """Returns the values of the entry"""
+        try:
+            _, elements = self.get(key)
         except DhtError as e:
             if e.not_found:
                 return []
             raise
-        return [
-            base64.b64decode(element["value"]).decode("utf-8", "backslashreplace")
-            for element in reply["elements"]
-        ]
+        return [value for _, value in elements]
 
     def local_entries(self) -> list[dict[str, Any]]:
         """Returns the entries stored locally on the node."""
