@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -299,6 +299,7 @@ dependencies = [
     { name = "networkx" },
     { name = "scipy" },
     { name = "term-image" },
+    { name = "varlink" },
 ]
 
 [package.dev-dependencies]
@@ -317,6 +318,7 @@ requires-dist = [
     { name = "networkx", specifier = "==3.6.1" },
     { name = "scipy", specifier = "==1.18.0" },
     { name = "term-image", specifier = "==0.7.2" },
+    { name = "varlink", specifier = "==31.0.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -904,4 +906,13 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/53/0c/06f8b233b8fd13b9e5ee11424ef85419ba0d8ba0b3138bf360be2ff56953/urllib3-2.7.0.tar.gz", hash = "sha256:231e0ec3b63ceb14667c67be60f2f2c40a518cb38b03af60abc813da26505f4c", size = 433602, upload-time = "2026-05-07T16:13:18.596Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7f/3e/5db95bcf282c52709639744ca2a8b149baccf648e39c8cc87553df9eae0c/urllib3-2.7.0-py3-none-any.whl", hash = "sha256:9fb4c81ebbb1ce9531cce37674bbc6f1360472bc18ca9a553ede278ef7276897", size = 131087, upload-time = "2026-05-07T16:13:17.151Z" },
+]
+
+[[package]]
+name = "varlink"
+version = "31.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/90/172069117da79f1b62a29417dac7c7e544dda82bfb28af18167d1fb3aaaf/varlink-31.0.0.tar.gz", hash = "sha256:4070cb2c250f459bcea88c99bb08203d65e4f41241a4f68942969f25123b0a31", size = 44613, upload-time = "2021-12-06T12:58:09.987Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e6/ce/7dade08126c0599865d1f955b21dad2b11df604b7678a37689559ac56d20/varlink-31.0.0-py2.py3-none-any.whl", hash = "sha256:0d0629e5ca7e629f79ed84dc5a4f29e04f3cc83b24641528e91a41fa158e58e9", size = 39780, upload-time = "2021-12-06T12:58:08.898Z" },
 ]

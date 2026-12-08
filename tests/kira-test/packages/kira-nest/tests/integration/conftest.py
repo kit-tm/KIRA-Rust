@@ -23,54 +23,68 @@ def built_kirad_binary(
 ) -> Path:
     """
     Ensure we have the daemon with the given features built.
-    Prefer prebuilt artifact via KIRAD_BIN_<id_suffix>; otherwise build with cargo.
+    """
+    return built_binary(tmp_path_factory, "kirad", "KIRAD_BIN", id, features)
+
+
+def built_binary(
+    tmp_path_factory: pytest.TempPathFactory,
+    binary: str,
+    env_var: str,
+    id: str = "",
+    features: list[str] | None = None,
+) -> Path:
+    """
+    Ensure we have the binary with the given features built.
+
+    Prefer prebuilt artifact via <env_var>_<id_suffix>. Otherwise build with cargo.
     """
 
     id_suffix = f"_{id}" if id else ""  # append _ to suffix if set
-    daemon_bin = os.environ.get(f"KIRAD_BIN{id_suffix.upper()}")
-    if daemon_bin is not None:
-        daemon_bin = Path(daemon_bin)
-        if daemon_bin.exists():
-            return daemon_bin
+    env_var = f"{env_var}{id_suffix.upper()}"
+    bin = os.environ.get(env_var)
+    if bin is not None:
+        bin = Path(bin)
+        if bin.exists():
+            return bin
         else:
             logger.warning(
-                f"KIRA_BIN='{daemon_bin}' doesn't exist. Fallback: Building binary."
+                f"{env_var}='{bin}' doesn't exist. Fallback: Building binary."
             )
 
-    # Fallback: build the Rust daemon
-    target_kirad = REPO_ROOT / "target" / "debug" / "kirad"
+    # Fallback: build the binary (debug)
+    target_bin = REPO_ROOT / "target" / "debug" / binary
     tmp_bin_dir = tmp_path_factory.mktemp("bin")
 
     # copy preexisting debug binary to restore it later on
-    if target_kirad.exists():
-        orig_kirad_dest = tmp_bin_dir / "kirad.orig"
-        shutil.copy2(target_kirad, orig_kirad_dest)
+    if target_bin.exists():
+        orig_kirad_dest = tmp_bin_dir / f"{binary}.orig"
+        shutil.copy2(target_bin, orig_kirad_dest)
         # don't remove binary to avoid builds
     else:
         orig_kirad_dest = None
 
-    # build Rust daemon used in testing
-    # even if it exists to avoid outdated binary
+    # build binary even if it exists to avoid outdated binary
     feature_args = ["--features", ",".join(features)] if features else []
     env = os.environ.copy()
     subprocess.run(
-        ["cargo", "build", "--locked", "--bin", "kirad"] + feature_args,
+        ["cargo", "build", "--locked", "--bin", binary] + feature_args,
         cwd=REPO_ROOT,
         check=True,  # propagate failure
         # preexec_fn=_drop_caps,
         env=env,
     )
-    assert target_kirad.exists(), "kirad not build"
+    assert target_bin.exists(), f"{binary} not built"
 
     # copy file to temporary destination to avoid overwrites by successive cargo builds
-    kirad_dest = tmp_bin_dir / f"kirad{id_suffix}"
-    shutil.copy2(target_kirad, kirad_dest)
+    built_binary_dest = tmp_bin_dir / f"{binary}{id_suffix}"
+    shutil.copy2(target_bin, built_binary_dest)
 
     # Restore preexisting debug binary
     if orig_kirad_dest is not None:
-        shutil.copy2(orig_kirad_dest, target_kirad)
+        shutil.copy2(orig_kirad_dest, target_bin)
 
-    return kirad_dest
+    return built_binary_dest
 
 
 def _topo_files():
@@ -95,6 +109,11 @@ def kirad(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="session")
 def kirad_small_k(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return built_kirad_binary(tmp_path_factory, "small-k", ["small_buckets"])
+
+
+@pytest.fixture(scope="session")
+def kira_dht(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return built_binary(tmp_path_factory, "kira-dht", "KIRA_DHT_BIN")
 
 
 @pytest.fixture(scope="session", params=_topo_files(), ids=lambda p: p.name)
@@ -186,14 +205,19 @@ class ConnectivityHelpers:
     def checkup_timeout(self, test, timeout=1, gate=True):
         failed = False
         up_timeout = time.time() + timeout
+
+        def is_up(n) -> bool:
+            # with a DHT, its module has to be up, too
+            return n.is_up() and (test.dht_binary is None or n.dht.is_up())
+
         for n in test.topology.nodes:
             with self.subtests.test(msg="checkup", n=str(n)):
-                while not n.is_up():
+                while not is_up(n):
                     if time.time() > up_timeout:
                         failed = True
                         break
                     time.sleep(0.05)
-                assert n.is_up(), f"Node {n} failed to come up within {timeout} second"
+                assert is_up(n), f"Node {n} failed to come up within {timeout} second"
 
         if gate:
             assert not failed, "All nodes have to be up"

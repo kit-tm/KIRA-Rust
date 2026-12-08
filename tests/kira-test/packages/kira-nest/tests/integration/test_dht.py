@@ -6,8 +6,8 @@ VALUE = "Psssst... This is a secret!"
 KEYS = ["top", "abc", "_key_", "hello world"]
 
 
-def test_dht_store_fetch(kirad_small_k, kira_topo, conn_helpers, subtests):
-    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
+def test_dht_store_fetch(kirad_small_k, kira_dht, kira_topo, conn_helpers, subtests):
+    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht)
     node_list = list(test.topology.nodes)
 
     # Network appears functional
@@ -24,12 +24,11 @@ def test_dht_store_fetch(kirad_small_k, kira_topo, conn_helpers, subtests):
         ns_fetch = filter(lambda n_fetch: comps[n_fetch] == comps[n_store], ns_fetch)
 
         with subtests.test(msg="store", src=str(n_store), key=key, value=VALUE):
-            store_res = n_store.api.store(key, VALUE)
-            assert store_res is not None, "Store failed"
+            n_store.dht.store(key, VALUE)
 
         for n_fetch in ns_fetch:
             with subtests.test(msg="fetch", src=str(n_fetch), key=key, value=VALUE):
-                fetch_res = n_fetch.api.fetch(key)
+                fetch_res = n_fetch.dht.fetch(key)
                 assert len(fetch_res) == 1, "Fetch failed"
                 assert fetch_res[0] == VALUE, (
                     f"Unexpected return: Fetch '{key}'={VALUE} != res('{fetch_res[0]}')"

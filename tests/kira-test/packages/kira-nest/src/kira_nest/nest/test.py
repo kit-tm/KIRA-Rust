@@ -47,6 +47,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
     ip_prefixes : IPPrefixes, optional
         Prefixes of NodeIPs and PathIPs used by all nodes.
         Defaults to the prefixes from the environment variables also used by kirad.
+    dht_binary : path to kira-dht, optional
+        The DHT module started next to kirad on every node.
+        Without it, the nodes have no DHT.
     """
 
     processes = []
@@ -60,6 +63,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         perf: set[T] | None = None,
         otel_ip: IPv4Network | None = None,
         ip_prefixes: IPPrefixes | None = None,
+        *,
+        dht_binary: pathlib.Path | None = None,
     ) -> None:
         self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
@@ -80,6 +85,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             self.topology = KIRATopology(config)
 
         self.kirad_binary = kirad_binary
+        self.dht_binary = dht_binary
         self._daemons = {}
         self._otel_ips = iter(self._otel_ip.hosts())
         next(self._otel_ips)  # skip IP for host
@@ -130,6 +136,12 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             self.processes.append(kira_process)
             self._daemons[tid] = (args, wrapper)
 
+        # after kirad, so the DHT modules find it without waiting for a retry
+        if dht_binary is not None:
+            logger.info("Starting DHT modules ...")
+            for node in self.topology.nodes:
+                self.processes.append(node.start_dht(dht_binary))
+
     def stop_daemon(self, node: KIRANode, kill: bool = False) -> bool:
         """Stops kirad of the node, with `kill` like on a crash.
 
@@ -144,7 +156,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """
         tid = self.topology.tid(node)
         args, wrapper = self._daemons[tid]
-        kira_process = node.start(self.kirad_binary, *args, wrapper=wrapper, append=True)
+        kira_process = node.start(
+            self.kirad_binary, *args, wrapper=wrapper, append=True
+        )
         self.processes.append(kira_process)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

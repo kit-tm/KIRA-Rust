@@ -29,7 +29,7 @@ from term_image.image import AutoImage
 
 from kira_nest.nest.imager import KIRAImager
 from kira_nest.nest.link import KIRALink
-from kira_nest.nest.node import KIRANode
+from kira_nest.nest.node import DhtError, KIRANode
 from kira_nest.nest.shell.util import (
     StoreKIRAIP,
     StoreNode,
@@ -275,13 +275,32 @@ class DebugShell[T](Cmd):
             "value",
             help="Value",
         )
+        parser.add_argument(
+            "-l",
+            "--lifetime",
+            type=int,
+            help="requested lifetime in seconds (default: of the DHT module)",
+        )
+        parser.add_argument(
+            "-k",
+            "--keep-alive",
+            action="store_true",
+            help="the node refreshes the entry before it expires",
+        )
         return parser
 
     @with_argparser("_store_parser")
     def do_store(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
-        # TODO: parse result of store to catch failure
-        print(node.api.store(args.key, args.value))
+        try:
+            lifetime = node.dht.store(
+                args.key, args.value, args.lifetime, args.keep_alive
+            )
+        except DhtError as e:
+            print(f"ERR: {e}")
+            self._cmd_failed()
+            return
+        print(f"Stored {args.key} for {lifetime} s")
 
     @property
     def _fetch_parser(self) -> argparse.ArgumentParser:
@@ -305,7 +324,12 @@ class DebugShell[T](Cmd):
         node: KIRANode = args.node
         key = args.key
 
-        res = node.api.fetch(key)
+        try:
+            res = node.dht.fetch(key)
+        except DhtError as e:
+            print(f"ERR: {e}")
+            self._cmd_failed()
+            return
         if len(res) == 0:
             print(f"No value with key {key} found!")
             self._cmd_failed()
@@ -418,7 +442,7 @@ class DebugShell[T](Cmd):
     @property
     def _local_hashtable_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description="Dumps the local hashtable (part of the DHT) of a node."
+            description="Dumps the entries of the DHT stored locally on a node."
         )
         parser.add_argument(
             "node",
@@ -432,12 +456,28 @@ class DebugShell[T](Cmd):
     def do_local_hashtable(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.local_hashtable()
-        if res is None:
-            print("ERR: API call failed")
+        try:
+            entries = node.dht.local_entries()
+        except DhtError as e:
+            print(f"ERR: {e}")
             self._cmd_failed()
             return
-        print(res)
+        if not entries:
+            print("No entries stored locally.")
+        for entry in entries:
+            print(f"{entry['key_id']} {entry['entry_type']} ({entry['role']})")
+            for element in entry["elements"]:
+                selector = element.get("selector") or {}
+                name = selector.get("index", selector.get("identifier"))
+
+                prefix = f"[{name}] " if name is not None else ""
+                state = "" if element["exists"] else ", deleted"
+                revision = element["revision"]
+
+                print(
+                    f"    {prefix}revision {revision},"
+                    f" {element['size']} B, {element['lifetime_secs']} s left{state}"
+                )
 
     @property
     def _checkup_parser(self) -> argparse.ArgumentParser:
@@ -461,17 +501,28 @@ class DebugShell[T](Cmd):
                     print(f"Node {n} is down.")
                     all_up = False
                     self._cmd_failed()
+                elif self._dht_down(n):
+                    print(f"DHT module of node {n} is down.")
+                    all_up = False
+                    self._cmd_failed()
             if all_up:
                 print("All nodes are up!")
 
             return
 
         node: KIRANode = args.node
-        if node.is_up():
-            print(f"Node {node} is up")
-        else:
+        if node.is_down():
             print(f"Node {node} is not up")
             self._cmd_failed()
+        elif self._dht_down(node):
+            print(f"Node {node} is up, but not its DHT module")
+            self._cmd_failed()
+        else:
+            print(f"Node {node} is up")
+
+    def _dht_down(self, node: KIRANode) -> bool:
+        """Returns if the DHT module of the node is down although it was started."""
+        return self.test.dht_binary is not None and not node.dht.is_up()
 
     @property
     def _next_ip_parser(self) -> argparse.ArgumentParser:
@@ -1167,6 +1218,7 @@ class DebugShell[T](Cmd):
             print("p = Paths inside the vicinity radius setup (nftables, known)")
             print("r = Paths of Contacts inside the Routing Table setup (known)")
             print("a = Additional nodes in Vicinity Graph")
+            print("d = DHT module (kira-dht) serves its varlink interface")
 
         if fail:
             if not self.quiet:
@@ -1262,6 +1314,8 @@ class DebugShell[T](Cmd):
 
             if self.post_process_log_files:
                 self.process_log_file(node.logfile)
+                if node.dht_logfile.exists():
+                    self.process_log_file(node.dht_logfile)
 
         # TODO: still partially broken, python processes are not killed for some reason
 
