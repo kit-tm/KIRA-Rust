@@ -8,7 +8,9 @@ members = [
   "kira-dht-core",
   "kira-northbound",
 ]
-default-members = ["kirad", "kira-lib", "kira-dht", "kira-dht-core", "kira-northbound"]
+# Excludes crates with infrequent changes, but include all binary crates.
+# Use --workspace to target all workspace members
+default-members = ["kirad", "kira-dht", "kira-r2kad"]
 resolver = "2"
 
 # Profile which optimizes the compiled binary for performance
