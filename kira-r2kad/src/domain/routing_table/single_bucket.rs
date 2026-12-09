@@ -53,7 +53,7 @@ impl<'a, const BUCKET_SIZE: usize> RoutingTable<'a, BUCKET_SIZE> for SingleBucke
     }
 
     fn len(&self) -> usize {
-        1
+        self.bucket.len()
     }
 
     fn is_empty(&self) -> bool {
