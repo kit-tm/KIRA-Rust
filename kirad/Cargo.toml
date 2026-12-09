@@ -1,6 +1,6 @@
 [package]
 name = "kirad"
-version = "0.1.0"
+version.workspace = true
 description = "A KIRA routing daemon"
 license.workspace = true
 authors.workspace = true
@@ -10,8 +10,19 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["api", "swagger_doc", "format-binrw", "varlink"]
+default = [
+  "api",
+  "swagger_doc",
+  "format-binrw",
+  "control-socket",
+  "dns",
+  "varlink",
+]
 api = ["kira-lib/api"]
+# local control interface on a Unix domain socket, e.g., for KeLLy (kellyd)
+control-socket = ["kira-lib/control-socket"]
+# DNS resolver for the names of KIRA nodes registered in the DHT
+dns = ["kira-lib/dns"]
 swagger_doc = ["kira-lib/swagger_doc"]
 # varlink service exposing the northbound interface (service edu.kit.tm.telematics.kira)
 varlink = ["kira-lib/varlink"]
@@ -36,6 +47,9 @@ format-cbor = ["kira-lib/format-cbor"]
 format-mp = ["kira-lib/format-mp"]
 # json (de)serialization support [debug]
 format-json = ["kira-lib/format-json"]
+# SRv6-based fast forwarding using an eBPF program.
+# Building requires a nightly toolchain with the `rust-src` component and `bpf-linker`.
+srv6 = ["kira-forwarding/srv6"]
 
 [lib]
 name = "kirad_lib"
@@ -58,6 +72,7 @@ kira-forwarding = { path = "../kira-forwarding", default-features = false, featu
 kira-r2kad = { path = "../kira-r2kad", default-features = false }
 
 futures = { workspace = true }
+serde_json = { workspace = true }
 signal-hook = "0.4.4"
 signal-hook-tokio = { version = "0.4", features = ["futures-v0_3"] }
 tokio = { workspace = true, default-features = true, features = [
@@ -92,6 +107,18 @@ license-file = ["../LICENSE", "4"]
 depends = "$auto"
 extended-description = ""
 section = "net"
-assets = [["target/release/kirad", "/usr/bin/kirad", "755"]]
+assets = [
+  [
+    "target/release/kirad",
+    "/usr/bin/kirad",
+    "755",
+  ],
+  # forwards *.kira.internal lookups of systemd-resolved to the DNS resolver of kirad
+  [
+    "../pkg/kira-resolved.conf",
+    "/etc/systemd/resolved.conf.d/kira.conf",
+    "644",
+  ],
+]
 maintainer-scripts = "../pkg/"
-systemd-units = { enable = false }                                             #, enable = false, start = false }
+systemd-units = { enable = false } #, enable = false, start = false }

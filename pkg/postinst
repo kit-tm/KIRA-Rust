@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# apply /etc/systemd/resolved.conf.d/kira.conf
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl try-reload-or-restart systemd-resolved.service || true
+fi
+
+#DEBHELPER#

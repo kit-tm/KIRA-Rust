@@ -7,9 +7,11 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     sync::Arc,
+    time::Instant,
 };
 
 use kira_r2kad::domain::{
+    IpPrefixes,
     NodeId,
     ProtocolMessageKind,
 };
@@ -19,6 +21,7 @@ use super::*;
 use crate::{
     domain::underlay::UnderlayNeighbor,
     format::ProtocolMessageFormat,
+    io::stats::MessageStats,
     underlay::{
         UnderlayObserverHandle,
         handle::UnderlayObserverHandleError,
@@ -45,6 +48,8 @@ pub struct UdpReceiver {
     underlay_handle: UnderlayObserverHandle,
     excluded_interfaces: HashSet<InterfaceId>,
     root_id: NodeId,
+    stats: Arc<MessageStats>,
+    ip_prefixes: IpPrefixes,
 }
 
 impl Clone for UdpReceiver {
@@ -57,6 +62,8 @@ impl Clone for UdpReceiver {
             underlay_handle: self.underlay_handle.clone(),
             excluded_interfaces: self.excluded_interfaces.clone(),
             root_id: self.root_id,
+            stats: Arc::clone(&self.stats),
+            ip_prefixes: self.ip_prefixes,
         }
     }
 }
@@ -69,7 +76,13 @@ impl UdpReceiver {
         underlay_handle: UnderlayObserverHandle,
         excluded_interfaces: HashSet<InterfaceId>,
         root_id: NodeId,
+        stats: Arc<MessageStats>,
+        ip_prefixes: IpPrefixes,
     ) -> Self {
+        // processing may lag behind receiving under load
+        if let Err(err) = super::timestamp::enable(&socket) {
+            tracing::warn!(%err, "Failed to enable kernel timestamps of received messages");
+        }
         // Don't receive multicast ULNHello the node sent itself.
         if let Err(err) = socket.set_multicast_loop_v6(false) {
             tracing::warn!(%err, "Failed to disable multicast IPv6 loopback");
@@ -83,12 +96,32 @@ impl UdpReceiver {
             underlay_handle,
             excluded_interfaces,
             root_id,
+            stats,
+            ip_prefixes,
         }
     }
 
-    fn deserialize(&self, buffer: &[u8]) -> Option<ProtocolMessage> {
+    /// Accepts a DHT message another node sent to the NodeIP of this node via the forwarding
+    /// tier, returning the sender.
+    fn node_ip_message(
+        &self,
+        source: &std::net::Ipv6Addr,
+        message: &ProtocolMessage,
+    ) -> Option<NodeId> {
+        let sender = self.ip_prefixes.node_id(source)?;
+        let dht_message = matches!(
+            message.kind(),
+            ProtocolMessageKind::StoreReq
+                | ProtocolMessageKind::StoreRsp
+                | ProtocolMessageKind::FetchReq
+                | ProtocolMessageKind::FetchRsp
+        );
+        (dht_message && sender != self.root_id).then_some(sender)
+    }
+
+    fn deserialize(&self, buffer: &[u8], received_at: Instant) -> Option<ProtocolMessage> {
         // decoded information is dated by its reported age relative to the time of receipt
-        let _clock = kira_r2kad::domain::Timestamp::set_clock(std::time::Instant::now());
+        let _clock = kira_r2kad::domain::Timestamp::set_clock(received_at);
         let deserialized = match self.format.deserialize(buffer) {
             Ok(message) => message,
             Err(e) => {
@@ -114,11 +147,11 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
             message = tracing::field::Empty
         )
     )]
-    async fn recv(&mut self) -> Option<Result<(ProtocolMessage, UnderlayNeighborId), RecvError>> {
+    async fn recv(&mut self) -> Option<Result<ReceivedMessage, RecvError>> {
         let socket = Arc::clone(&self.socket);
         loop {
-            let (received_bytes, received_from) =
-                match socket.recv_from(self.buffer.as_mut_slice()).await {
+            let (received_bytes, received_from, received_at) =
+                match super::timestamp::recv_from(&socket, self.buffer.as_mut_slice()).await {
                     Ok(received) => received,
                     Err(e) => {
                         tracing::error!(
@@ -134,10 +167,19 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
             };
 
             let Some(interface_id) = NonZeroU32::new(received_from.scope_id()) else {
-                // non-link-local or loopback interface
+                // not from a link-local address: only DHT messages to the NodeIP of this node
+                if self.ip_prefixes.node_id(received_from.ip()).is_some()
+                    && let Some(message) =
+                        self.deserialize(&self.buffer[..received_bytes], received_at)
+                    && let Some(sender) = self.node_ip_message(received_from.ip(), &message)
+                {
+                    self.stats.record_rx(message.kind(), received_bytes);
+                    return Some(Ok((message, MessageSource::NodeIp(sender), received_at)));
+                }
                 tracing::trace!(
                     target: "message_receiver",
-                    reason = "Ignoring message with scope_id 0",
+                    source = %received_from,
+                    reason = "Ignoring message from a non-link-local address that isn't a DHT message from a NodeIP",
                     "Dropping message",
                 );
                 continue;
@@ -156,7 +198,9 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
                 continue;
             }
 
-            let Some(message) = self.deserialize(&self.buffer[..received_bytes]) else {
+            let Some(message) = self.deserialize(&self.buffer[..received_bytes], received_at)
+            else {
+                self.stats.record_rx_invalid(received_bytes);
                 continue;
             };
             let span = tracing::Span::current();
@@ -176,6 +220,8 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
                 );
                 continue;
             }
+
+            self.stats.record_rx(message.kind(), received_bytes);
 
             let neighbor = UnderlayNeighbor::new(*received_from.ip(), interface_id);
             let ulnid = match self.underlay_handle.register_neighbor(neighbor).await {
@@ -200,7 +246,11 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
                 }
             };
 
-            return Some(Ok((message, ulnid)));
+            return Some(Ok((
+                message,
+                MessageSource::UnderlayNeighbor(ulnid),
+                received_at,
+            )));
         }
     }
 }

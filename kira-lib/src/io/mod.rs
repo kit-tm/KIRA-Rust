@@ -15,6 +15,7 @@ use derive_more::{
 
 pub mod receiver;
 pub mod sender;
+pub mod stats;
 
 /// Well-known link-local multicast address `ALL-KIRA-NODES`.
 ///
@@ -27,9 +28,6 @@ pub enum SocketCreationErr {
     /// Failed to bind socket to address.
     #[display("Failed to bind socket to address {_1}")]
     BindFailed(io::Error, SocketAddr),
-    /// Failed to join [`ALL_KIRA_NODES`] multicast address.
-    #[display("Error joining ALL-KIRA-NODES multicast group")]
-    MulticastJoinFailed(io::Error),
 }
 
 /// Utilities for sending and receiving [ProtocolMessages](kira_r2kad::domain::ProtocolMessage)
@@ -44,6 +42,7 @@ pub mod udp {
 
     use kira_r2kad::domain::{
         InterfaceId,
+        IpPrefixes,
         NodeId,
     };
     use tokio::net::UdpSocket;
@@ -51,10 +50,10 @@ pub mod udp {
     use crate::{
         format::ProtocolMessageFormat,
         io::{
-            ALL_KIRA_NODES,
             SocketCreationErr,
             receiver::udp_tokio::UdpReceiver,
             sender::udp_tokio::UdpSender,
+            stats::MessageStats,
         },
         underlay::UnderlayObserverHandle,
     };
@@ -68,28 +67,42 @@ pub mod udp {
     /// same [tokio::net::UdpSocket].
     /// But all [ProtocolMessages](kira_r2kad::domain::ProtocolMessage) will only arrive
     /// *at one receiver* at the time.
+    ///
+    /// Both count their traffic in the same [MessageStats], see [UdpSender::stats].
+    ///
+    /// The socket joins the [ALL_KIRA_NODES](crate::io::ALL_KIRA_NODES) multicast group
+    /// on no interface yet: call [UdpSender::join_all_kira_nodes] for every interface that
+    /// comes up. So the node can start before any interface is up.
     pub async fn async_channel(
         port: u16,
         format: ProtocolMessageFormat,
         underlay_handle: UnderlayObserverHandle,
         excluded_interfaces: HashSet<InterfaceId>,
         root_id: NodeId,
+        ip_prefixes: IpPrefixes,
     ) -> Result<(UdpSender, UdpReceiver), SocketCreationErr> {
         let socket_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port));
         let udp_socket = UdpSocket::bind(socket_addr)
             .await
             .map_err(|e| SocketCreationErr::BindFailed(e, socket_addr))?;
-        udp_socket
-            .join_multicast_v6(&ALL_KIRA_NODES, 0)
-            .map_err(SocketCreationErr::MulticastJoinFailed)?;
         let socket = Arc::new(udp_socket);
-        let sender = UdpSender::from_socket(socket.clone(), port, format, underlay_handle.clone());
+        let stats = Arc::new(MessageStats::new());
+        let sender = UdpSender::from_socket(
+            socket.clone(),
+            port,
+            format,
+            underlay_handle.clone(),
+            stats.clone(),
+            ip_prefixes,
+        );
         let receiver = UdpReceiver::from_socket(
             socket,
             format,
             underlay_handle,
             excluded_interfaces,
             root_id,
+            stats,
+            ip_prefixes,
         );
         Ok((sender, receiver))
     }

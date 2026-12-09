@@ -140,6 +140,16 @@ impl UseCaseRuntime for TestingUseCaseRuntime {
         ));
     }
 
+    fn send_message_to_node_ip<P: Into<ProtocolMessage>>(
+        &self,
+        protocol_message: P,
+        node: crate::domain::NodeId,
+    ) {
+        self.output
+            .borrow_mut()
+            .push(Output::SendToNodeIp(protocol_message.into(), node));
+    }
+
     fn update_fwd_tables<U: Into<ForwardingTablesUpdate>>(&self, update: U) {
         self.output
             .borrow_mut()

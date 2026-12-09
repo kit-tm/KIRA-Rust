@@ -25,10 +25,14 @@ use channels::{
 };
 use futures::StreamExt;
 pub use kira_forwarding::AsyncForwardingTables;
-use kira_forwarding::tables::{
-    AsyncNodeIdTable,
-    AsyncPathIdTable,
-    handle_r2kad_request,
+use kira_forwarding::{
+    domain::r2kad::ForwardingTablesUpdate,
+    tables::{
+        AsyncKeyTable,
+        AsyncNodeIdTable,
+        AsyncPathIdTable,
+        handle_r2kad_request,
+    },
 };
 pub use kira_r2kad::r2kad::R2Kad;
 use kira_r2kad::{
@@ -58,11 +62,13 @@ use tracing::{
     debug_span,
     info_span,
     instrument,
+    trace_span,
 };
 
 #[cfg(feature = "api")]
 use crate::api;
 use crate::{
+    dht::DhtClient,
     io::{
         receiver::{
             AsyncProtocolMessageReceiver,
@@ -70,18 +76,27 @@ use crate::{
         },
         sender::{
             AsyncProtocolMessageSender,
+            MessageDestination,
             error::SenderError,
         },
     },
     underlay::UnderlayNeighborUpdatesRx,
 };
 
+/// A bound socket of the [local control interface](crate::control) and its configuration.
+#[cfg(feature = "control-socket")]
+pub type ControlSocket = (tokio::net::UnixListener, crate::control::ControlConfig);
+/// The [local control interface](crate) is not available without the `control-socket` feature.
+#[cfg(not(feature = "control-socket"))]
+pub type ControlSocket = std::convert::Infallible;
+
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
-    /// Buffer size of API requests.
+    /// Buffer size of API requests and of requests of internal services
+    /// like the DNS resolver.
     ///
     /// Kept small to induce back pressure if daemon is busy with other things.
-    pub const API: usize = 3;
+    pub const API: usize = 16;
 
     /// Buffer size of received messages.
     pub const RECV_MESSAGE: usize = 16;
@@ -117,6 +132,8 @@ pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
 
     rx_channels: R2KadInputChannels,
     tx_channels: R2KadOutputChannels,
+
+    dht: Option<DhtClient>,
 }
 
 impl<C, const BUCKET_SIZE: usize, FT, FTE> Kira<C, BUCKET_SIZE, FT>
@@ -124,6 +141,7 @@ where
     FT: AsyncForwardingTables + 'static,
     FT: AsyncNodeIdTable<Error = FTE>,
     FT: AsyncPathIdTable<Error = FTE>,
+    FT: AsyncKeyTable<Error = FTE>,
     FTE: std::error::Error,
     C: UseCaseContext, // root-id for API -- should probably be queried explicitly by API
 {
@@ -137,21 +155,44 @@ where
     /// If you want to connect custom components for debugging use [Self::with_channels]
     pub fn with_components(
         r2kad: R2Kad<C, BUCKET_SIZE>,
+        forwarding_tables: FT,
+        underlay_updates: UnderlayNeighborUpdatesRx,
+        pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
+        pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
+    ) -> Self {
+        Self::with_components_and_control(
+            r2kad,
+            forwarding_tables,
+            underlay_updates,
+            pm_receiver,
+            pm_sender,
+            None,
+        )
+    }
+
+    /// Like [with_components](Self::with_components), but also serves the
+    /// [local control interface](crate::control) on the bound socket, if given.
+    pub fn with_components_and_control(
+        r2kad: R2Kad<C, BUCKET_SIZE>,
         mut forwarding_tables: FT,
         mut underlay_updates: UnderlayNeighborUpdatesRx,
         mut pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
         mut pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
+        control: Option<ControlSocket>,
     ) -> Self {
         // forwarding tables
         let (fwtables_tx, mut fwtables_rx) = mpsc::channel(buffer_size::FORWARDING);
         tokio::task::Builder::new()
             .name("KIRA: Forwarding Tables Channel").spawn(async move {
             loop {
-                let Some((req, kira_span)) = fwtables_rx.recv().await else {
+                let Some((req, kira_span)): Option<(ForwardingTablesUpdate, tracing::Span)> =
+                    fwtables_rx.recv().await
+                else {
                     break;
                 };
+                let update = req.to_string();
                 if let Err(e) = handle_r2kad_request(&mut forwarding_tables, req).instrument(kira_span).await {
-                    log::error!(target: "forwarding_tables", "Handling a ForwardingTablesUpdate failed: {e}");
+                    log::error!(target: "forwarding_tables", "Handling a ForwardingTablesUpdate failed: {e} [{update}]");
                 }
             }
         }).unwrap();
@@ -173,6 +214,16 @@ where
 
         // API
         let (api_tx, api_rx) = mpsc::channel(buffer_size::API);
+        #[cfg(feature = "control-socket")]
+        if let Some((listener, config)) = control {
+            tokio::task::Builder::new()
+                .name("KIRA: Control Socket")
+                .spawn(crate::control::serve(listener, config, api_tx.clone()))
+                .unwrap();
+        }
+        #[cfg(not(feature = "control-socket"))]
+        let _: Option<ControlSocket> = control;
+        let dht = DhtClient::new(api_tx.clone());
         #[cfg(feature = "api")]
         let api_config = api::ApiConfig::new(
             "[::]:8080".parse().unwrap(),
@@ -207,14 +258,25 @@ where
         let (pm_sender_tx, mut pm_sender_rx) = mpsc::channel(buffer_size::SEND_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Sender channel").spawn(async move {
             while let Some((msg, dest, kira_span)) = pm_sender_rx.recv().await {
-                match pm_sender.send_message(msg, dest).instrument(kira_span).await {
+                let sent = match dest {
+                    MessageDestination::Underlay(dest) => {
+                        pm_sender.send_message(msg, dest).instrument(kira_span).await
+                    }
+                    MessageDestination::NodeIp(node) => {
+                        pm_sender.send_to_node_ip(msg, node).instrument(kira_span).await
+                    }
+                };
+                match sent {
                     Ok(()) => {}
                     Err(SenderError::Closed) => {
                         log::debug!(target: "kira", "Protocol message sender closed: {}", SenderError::Closed);
                         break;
                     }
                     Err(other_error) => {
-                        log::error!(target: "kira", "Sending protocol message failed: {other_error}")
+                        kira_r2kad::rate_limited!(|suppressed| log::error!(
+                            target: "kira",
+                            "Sending protocol message failed: {other_error} ({suppressed} similar messages suppressed)"
+                        ))
                     }
                 }
             }
@@ -226,6 +288,7 @@ where
             protocol_input: pm_receiver_rx,
             underlay: underlay_rx,
             northbound: None,
+            dropped_packets: None,
         };
 
         let tx_channels = R2KadOutputChannels {
@@ -233,7 +296,9 @@ where
             forwarding: Some(fwtables_tx),
         };
 
-        Self::with_channels(r2kad, rx_channels, tx_channels)
+        let mut kira = Self::with_channels(r2kad, rx_channels, tx_channels);
+        kira.dht = Some(dht);
+        kira
     }
 }
 impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
@@ -255,6 +320,17 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
         Ok(self.with_northbound(receiver))
     }
 
+    /// Feeds the data packets the forwarding tier dropped because of an unknown PathIP into
+    /// the routing protocol, e.g., from
+    /// `kira_forwarding::nflog::listen_dropped_packets` (feature `nft` of kira-forwarding).
+    pub fn with_dropped_packets(
+        mut self,
+        dropped_packets: channels::DroppedPacketReceiver,
+    ) -> Self {
+        self.rx_channels.dropped_packets = Some(dropped_packets);
+        self
+    }
+
     /// Create a new [Kira] instance.
     ///
     /// This instance can be started using [Kira::start].
@@ -268,7 +344,15 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
             _forwarding_tables: Default::default(),
             rx_channels,
             tx_channels,
+            dht: None,
         }
+    }
+
+    /// Returns a client to store and fetch values in the DHT.
+    ///
+    /// Only available for instances created by [Kira::with_components].
+    pub fn dht_client(&self) -> Option<DhtClient> {
+        self.dht.clone()
     }
 }
 
@@ -306,8 +390,9 @@ where
 
         loop {
             // process output firstly to capture startup output
+            // TRACE: a span for every iteration
             let collect_output =
-                info_span!(target: "kira", parent: span.lock().unwrap().deref(), "collect_output");
+                trace_span!(target: "kira", parent: span.lock().unwrap().deref(), "collect_output");
             async {
                 while let Some(output) = r2kad.poll_output() {
                     let output_processing = debug_span!(target: "kira", "process_output", ?output);
@@ -332,7 +417,7 @@ where
                 log::trace!(target: "kira", "Waiting for new input events");
 
                 // only process Input events then
-                let Some(input) = channels::input_fan_in(rx_channels).await else {
+                let Some((input, received_at)) = channels::input_fan_in(rx_channels).await else {
                     log::info!(target: "kira", "Fan in channel closed and no timers left");
                     return;
                 };
@@ -341,7 +426,7 @@ where
                 let _process_input = span.enter();
 
                 let now = Instant::now();
-                if let Err(e) = r2kad.handle_input(input, now) {
+                if let Err(e) = r2kad.handle_received(input, received_at, now) {
                     log::error!(target: "kira", "Error handle_timeout: {e}");
                     return;
                 }
@@ -354,13 +439,13 @@ where
             tokio::select! {
                 biased; // poll in order since we check timers on handling input regardlessly
 
-                Some(input) = channels::input_fan_in(rx_channels) => {
+                Some((input, received_at)) = channels::input_fan_in(rx_channels) => {
                     *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?input);
                     let span = span.lock().unwrap();
                     let _process_input = span.enter();
 
                     let now = Instant::now();
-                    if let Err(e) = r2kad.handle_input(input, now) {
+                    if let Err(e) = r2kad.handle_received(input, received_at, now) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_input");
                         return;
                     }

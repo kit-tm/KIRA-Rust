@@ -53,7 +53,10 @@ use utoipa::{
     ToSchema,
 };
 
-use crate::api::domain::NodeId;
+use crate::{
+    api::domain::NodeId,
+    dht::DhtError,
+};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -287,6 +290,21 @@ impl Display for ApiFormatErr {
 impl From<ApiFormatErr> for DHTErr {
     fn from(value: ApiFormatErr) -> Self {
         Self::FormatError(value)
+    }
+}
+
+impl From<DhtError> for DHTErr {
+    fn from(value: DhtError) -> Self {
+        match value {
+            DhtError::SendError => Self::SendError,
+            DhtError::Isolated => Self::Isolated,
+            DhtError::ReceiveError => Self::ReceiveError,
+            DhtError::Timeout => Self::Timeout,
+            DhtError::RpcTimeout => Self::RPCTimeout,
+            DhtError::MessageReceiveMismatch => Self::MessageReceiveMismatch,
+            DhtError::NotFound => Self::NotFound,
+            DhtError::StoreFailed => Self::Miscellaneous,
+        }
     }
 }
 

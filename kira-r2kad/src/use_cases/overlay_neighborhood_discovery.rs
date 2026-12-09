@@ -3,7 +3,6 @@ use std::{
     fmt::Debug,
     marker::PhantomData,
     num::{
-        NonZeroU8,
         NonZeroU32,
         NonZeroU64,
     },
@@ -12,11 +11,13 @@ use std::{
 };
 
 use derive_more::Display;
-use tracing::instrument;
+use tracing::{
+    Level,
+    instrument,
+};
 
 use crate::{
     domain::{
-        GroupingError,
         NodeId,
         Nonce,
         ProtocolMessage,
@@ -34,6 +35,7 @@ use crate::{
     },
     runtime::UseCaseRuntime,
     use_cases::{
+        ContactEvent,
         EventHandler,
         TimerId,
         UseCase,
@@ -52,8 +54,14 @@ use crate::{
 pub struct ONDConfig<const BUCKET_SIZE: usize> {
     /// Default minimal [Duration] between subsequent sent FindNodeReq.
     pub send_timeout: Duration,
-    /// Default [Duration] between subsequent sent FindNodeReq for random exploration.
+    /// Minimum [Duration] between subsequent FindNodeReqs for random exploration.
+    ///
+    /// The interval is doubled after every exploration round that didn't change the
+    /// routing table, up to [Self::random_exploration_max_interval], and falls back to
+    /// this minimum as soon as the routing table or the underlay vicinity changes.
     pub random_exploration_interval: Duration,
+    /// Maximum [Duration] between subsequent FindNodeReqs for random exploration.
+    pub random_exploration_max_interval: Duration,
     /// Number of contacts in the overlay Neighborhood to include in the FindNodeReq
     /// and to be returned by the FindNodeRsp.
     pub overlay_neighborhood_size: NonZeroU64,
@@ -69,8 +77,6 @@ pub struct ONDConfig<const BUCKET_SIZE: usize> {
     ///
     /// Defaults to *250ms*.
     pub backoff_starting_duration: Duration,
-    /// Number of grouped bits used for calculating the shared prefix of two [NodeIds](crate::domain::NodeId).
-    pub shared_prefix_bits_grouping: NonZeroU8,
 }
 
 impl<const BUCKET_SIZE: usize> Default for ONDConfig<BUCKET_SIZE> {
@@ -79,11 +85,11 @@ impl<const BUCKET_SIZE: usize> Default for ONDConfig<BUCKET_SIZE> {
             // TODO: Useful timeout duration?
             send_timeout: Duration::from_millis(250),
             random_exploration_interval: Duration::from_millis(400),
+            random_exploration_max_interval: Duration::from_secs(30),
             overlay_neighborhood_size: NonZeroU64::new(BUCKET_SIZE.try_into().unwrap()).unwrap(),
             backoff_base: NonZeroU32::new(2).unwrap(),
             backoff_max_retries: NonZeroU32::new(10).unwrap(), // 0,25s*1024=256s = 4min 16s
             backoff_starting_duration: Duration::from_millis(250),
-            shared_prefix_bits_grouping: NonZeroU8::MIN,
         }
     }
 }
@@ -161,28 +167,34 @@ pub struct OverlayNeighborhoodDiscovery<C, const BUCKET_SIZE: usize> {
     _pd: PhantomData<C>,
     state: ONDState,
     config: ONDConfig<BUCKET_SIZE>,
+    /// Current interval of the random exploration
+    exploration_interval: Duration,
+    /// The routing table or underlay vicinity changed since the last exploration round
+    exploration_progress: bool,
+    /// The next exploration round refreshes an empty bucket (alternating with random IDs)
+    refresh_bucket: bool,
+    /// Index of the bucket to refresh next, if empty (round robin over the empty buckets)
+    next_refreshed_bucket: usize,
 }
 
 impl<C, const BUCKET_SIZE: usize> Default for OverlayNeighborhoodDiscovery<C, BUCKET_SIZE> {
     fn default() -> Self {
-        Self::new(ONDConfig::default()).expect("default shared prefix should be valid")
+        Self::new(ONDConfig::default())
     }
 }
 
 impl<C, const BUCKET_SIZE: usize> OverlayNeighborhoodDiscovery<C, BUCKET_SIZE> {
     /// Create a new [OverlayNeighborhoodDiscovery] from an [ONDConfig].
-    pub fn new(config: ONDConfig<BUCKET_SIZE>) -> Result<Self, GroupingError> {
-        if config.shared_prefix_bits_grouping.get() > NodeId::BITS {
-            return Err(GroupingError::Invalid {
-                group_size: config.shared_prefix_bits_grouping,
-            });
-        }
-
-        Ok(Self {
+    pub fn new(config: ONDConfig<BUCKET_SIZE>) -> Self {
+        Self {
             _pd: PhantomData,
             state: ONDState::Initialized,
+            exploration_interval: config.random_exploration_interval,
+            exploration_progress: true,
+            refresh_bucket: false,
+            next_refreshed_bucket: 0,
             config,
-        })
+        }
     }
 }
 
@@ -198,7 +210,7 @@ where
     /// anymore. Its timers are removed, so that the periodic exploration timer doesn't keep
     /// firing next to the one registered by the restart.
     fn become_isolated(&mut self, context: &C) {
-        if let ONDState::Running { timer_contexts } = &self.state {
+        if let ONDState::Running { timer_contexts, .. } = &self.state {
             for timer_id in timer_contexts.iter().filter_map(|tc| tc.timer_id) {
                 context.runtime().remove_timer(timer_id);
             }
@@ -218,11 +230,12 @@ where
             return Ok(());
         }
 
-        let current_timer_context = if let ONDState::Running { timer_contexts } = &mut self.state {
-            &mut timer_contexts[TimerType::PeriodicJoin as usize]
-        } else {
-            panic!("Called send_next_join_request in non-running state!");
-        };
+        let current_timer_context =
+            if let ONDState::Running { timer_contexts, .. } = &mut self.state {
+                &mut timer_contexts[TimerType::PeriodicJoin as usize]
+            } else {
+                panic!("Called send_next_join_request in non-running state!");
+            };
 
         // the initial timer has no exponential backoff (and no state)
         // then a randomized exponential backoff timer is created
@@ -254,6 +267,9 @@ where
             target: "overlay_neighborhood_discovery",
             "Timer next duration: {next_duration:?}"
         );
+        // the next round waits for responses of the last one (it checks them), so it waits
+        // longer under load; it fires anyway, so it's no request timer
+        let next_duration = context.runtime().request_timeout(next_duration);
         current_timer_context.timer_id = Some(context.runtime().register_timer(next_duration));
 
         // check if last message has been answered
@@ -270,14 +286,7 @@ where
 
         let new_nonce = Nonce::random();
 
-        let closest_via_contacts = context
-            .routing_table()
-            .closest(
-                context.root_id(),
-                3,
-                self.config.shared_prefix_bits_grouping,
-            )
-            .expect("config should have been checked before");
+        let closest_via_contacts = context.routing_table().closest(context.root_id(), 3);
 
         // Get the path to the closest node of ourselves
         // in case the previous FindNodeReq failed, we try to avoid that contact,
@@ -352,6 +361,35 @@ where
         Ok(())
     }
 
+    /// Target of the next exploration round.
+    ///
+    /// Every other round refreshes a bucket that isn't full (except the deepest one) like
+    /// Kademlia's bucket refresh, going round robin over these buckets: a random target inside
+    /// the bucket leads to the nodes of its subtree, all of them if they are fewer than the
+    /// bucket size, so a bucket that isn't full eventually holds all nodes of its range. A
+    /// random target finds such a node only by chance, e.g., the only node of a subtree of 1/8
+    /// of the ID space, which takes long while the exploration backs off. The other rounds use
+    /// random targets.
+    fn exploration_target(&mut self, context: &C) -> NodeId {
+        self.refresh_bucket = !self.refresh_bucket;
+        if self.refresh_bucket {
+            let rt = context.routing_table();
+            let not_full = non_full_buckets(&*rt);
+            if let Some(&bucket_index) = not_full
+                .iter()
+                .find(|&&index| index >= self.next_refreshed_bucket)
+                .or(not_full.first())
+            {
+                self.next_refreshed_bucket = bucket_index + 1;
+                if let Some(target) = random_id_in_bucket(&*rt, bucket_index) {
+                    log::trace!(target: "overlay_neighborhood_discovery", "Refreshing bucket {bucket_index} with target {target}");
+                    return target;
+                }
+            }
+        }
+        NodeId::random()
+    }
+
     /// Sends a new FindNodeReq with random target to explore the ID space for new and better contacts and routes
     fn send_next_request_to_random_id(
         &mut self,
@@ -366,19 +404,32 @@ where
             return Ok(());
         }
 
-        let current_timer_context = if let ONDState::Running { timer_contexts } = &mut self.state {
-            &mut timer_contexts[TimerType::RandomExploration as usize]
+        // adapt the interval: keep exploring quickly while the routing table changes,
+        // back off while the exploration doesn't find anything new
+        self.exploration_interval = if std::mem::take(&mut self.exploration_progress) {
+            self.config.random_exploration_interval
         } else {
+            (self.exploration_interval * 2).min(self.config.random_exploration_max_interval)
+        };
+        let exploration_interval = self.exploration_interval;
+        let random_id = self.exploration_target(context);
+        let ONDState::Running { timer_contexts, .. } = &mut self.state else {
             panic!("Called send_next_request_to_random_id in non-running state!");
         };
+        let current_timer_context = &mut timer_contexts[TimerType::RandomExploration as usize];
+        // arm the next round first, so that a round without a usable contact doesn't stop it
+        current_timer_context.timer_id = Some(
+            context
+                .runtime()
+                .register_rand_deferrable_timer(exploration_interval),
+        );
+        log::trace!(target: "overlay_neighborhood_discovery", "Next random exploration in about {exploration_interval:?}");
 
         let new_nonce = Nonce::random();
-        let random_id = NodeId::random();
 
         let closest_contact_path = context
             .routing_table()
-            .closest(&random_id, 1, self.config.shared_prefix_bits_grouping)
-            .expect("grouping was checked on initialization")
+            .closest(&random_id, 1)
             .first() // TODO: Proximity Neighbor Selection
             .map(|(_, contact)| contact.path().unwrap()) // closest returns only valid contacts
             .cloned();
@@ -443,6 +494,59 @@ pub enum ONDError {
     NeighborInconsistency,
 }
 
+/// Returns if the routing table change may be a result of, or a reason for, exploration:
+/// contacts were added, removed, replaced, or got another path, state, or StateSeqNr.
+///
+/// A changed StateSeqNr shows a topology change near the contact. Exploring quickly then
+/// spreads the new state (and alternative paths) through the network, as nodes not
+/// adjacent to a failure only learn about it from the messages of others.
+fn is_exploration_progress(event: &ContactEvent) -> bool {
+    match event {
+        ContactEvent::New(_) | ContactEvent::Removed(_) | ContactEvent::NewBucket(_) => true,
+        ContactEvent::Updated { new, old } => {
+            new.id() != old.id()
+                || new.state() != old.state()
+                || new.state_seq_nr() != old.state_seq_nr()
+                || match (new.path(), old.path()) {
+                    (Some(new), Some(old)) => !new.is_same_path_as(old),
+                    (new, old) => new.is_some() != old.is_some(),
+                }
+        }
+        ContactEvent::Proposed(_) | ContactEvent::BucketUpdated(_) => false,
+    }
+}
+
+impl<C, const BUCKET_SIZE: usize> OverlayNeighborhoodDiscovery<C, BUCKET_SIZE>
+where
+    C: UseCaseContext,
+    C::Runtime: UseCaseRuntime,
+    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE> + Debug,
+    C::UnderlayNeighborTable:
+        ULNTable + Debug + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+{
+    /// Notes a change that makes exploration worthwhile: the next round uses the minimum
+    /// interval and a pending round that is due later is brought forward.
+    fn exploration_progress(&mut self, context: &C) {
+        let ONDState::Running { timer_contexts, .. } = &mut self.state else {
+            return;
+        };
+        self.exploration_progress = true;
+        if self.exploration_interval > self.config.random_exploration_interval {
+            let timer_context = &mut timer_contexts[TimerType::RandomExploration as usize];
+            if let Some(timer_id) = timer_context.timer_id {
+                context.runtime().remove_timer(timer_id);
+            }
+            self.exploration_interval = self.config.random_exploration_interval;
+            timer_context.timer_id = Some(
+                context
+                    .runtime()
+                    .register_rand_deferrable_timer(self.exploration_interval),
+            );
+            log::trace!(target: "overlay_neighborhood_discovery", "Routing table changed: next random exploration in about {:?}", self.exploration_interval);
+        }
+    }
+}
+
 impl<C, const BUCKET_SIZE: usize> UseCase for OverlayNeighborhoodDiscovery<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
@@ -462,6 +566,9 @@ where
                 last_msg_state: None,
             }; TimerType::Max as usize],
         };
+        // explore quickly until the routing table settles
+        self.exploration_interval = self.config.random_exploration_interval;
+        self.exploration_progress = true;
 
         // the first messages should be sent after a small delay because this
         // node needs to learn its underlay vicinity first, before it can send
@@ -469,7 +576,7 @@ where
         let join_timer_id = context.runtime().register_timer(self.config.send_timeout);
         let random_exploration_timer_id = context
             .runtime()
-            .register_periodic_timer(self.config.random_exploration_interval);
+            .register_rand_timer(self.config.random_exploration_interval);
         if let ONDState::Running { timer_contexts, .. } = &mut self.state {
             // remember the just registered initial timer, however, timer_context is None
             timer_contexts[TimerType::PeriodicJoin as usize].timer_id = Some(join_timer_id);
@@ -503,6 +610,8 @@ where
     /// As this reacts to Errors, changes to the RoutingTable must occur before delegating
     /// the event to this method.
     #[instrument(
+        // the state is formatted for every event: only when tracing
+        level = Level::TRACE,
         target = "overlay_neighborhood_discovery",
         "overlay_neighborhood_discovery",
         skip(self, context, event),
@@ -541,7 +650,7 @@ where
             }
             // A successful response was received
             (
-                ONDState::Running { timer_contexts },
+                ONDState::Running { timer_contexts, .. },
                 UseCaseEvent::Message(
                     ProtocolMessage::FindNodeRsp(ReqRspMessage { common_header, .. }),
                     _,
@@ -569,7 +678,7 @@ where
             }
             // An error response was received
             (
-                ONDState::Running { timer_contexts },
+                ONDState::Running { timer_contexts, .. },
                 UseCaseEvent::Message(
                     ProtocolMessage::Error(ReqRspMessage {
                         common_header,
@@ -596,6 +705,18 @@ where
                     // before the next join is sent
                 }
             }
+            (ONDState::Running { .. }, UseCaseEvent::Contact(contact_event)) => {
+                if is_exploration_progress(&contact_event) {
+                    self.exploration_progress(context);
+                }
+            }
+            (
+                ONDState::Running { .. },
+                UseCaseEvent::Vicinity(VicinityEvent::Changed | VicinityEvent::SSNChanged),
+            ) => {
+                // the underlay vicinity changed: shorter paths may be found
+                self.exploration_progress(context);
+            }
             // check for restarting use case after isolation
             (ONDState::Isolated, UseCaseEvent::Vicinity(vicinity_event)) => {
                 //
@@ -612,6 +733,39 @@ where
 
         Ok(())
     }
+}
+
+/// Indices of the buckets of the routing table that aren't full, except the deepest one (which
+/// contains the root's own part of the ID space).
+fn non_full_buckets<'a, const BUCKET_SIZE: usize>(
+    rt: &impl RoutingTable<'a, BUCKET_SIZE>,
+) -> Vec<usize> {
+    let deepest = rt.get_bucket_index(rt.root());
+    (0..deepest)
+        .filter(|&index| !rt.bucket_by_index(index).is_full())
+        .collect()
+}
+
+/// A random [NodeId] in the bucket with the given index, or None if none was found.
+///
+/// The IDs of a bucket share the prefix of the root up to the bucket's level; the remaining
+/// bits are drawn until the ID falls into the bucket (one of the buckets of the level).
+fn random_id_in_bucket<'a, const BUCKET_SIZE: usize>(
+    rt: &impl RoutingTable<'a, BUCKET_SIZE>,
+    bucket_index: usize,
+) -> Option<NodeId> {
+    // the prefix length of the first level is the number of bits per level
+    let level_bits = rt.get_bucket_prefix_length(0);
+    let shared = rt
+        .get_bucket_prefix_length(bucket_index)
+        .checked_sub(level_bits)?;
+    let root_prefix = rt.root().prefix(shared);
+    (0..64)
+        .map(|_| {
+            let random = NodeId::random();
+            root_prefix ^ (random ^ random.prefix(shared))
+        })
+        .find(|id| rt.get_bucket_index(id) == bucket_index)
 }
 
 #[cfg(test)]
@@ -672,7 +826,7 @@ mod tests {
                 connection_id: ConnectionId(1),
             },
         );
-        let mut ond = Ond::new(ONDConfig::default()).unwrap();
+        let mut ond = Ond::new(ONDConfig::default());
         ond.start(&ctx).unwrap();
         (ond, ctx)
     }
@@ -686,7 +840,7 @@ mod tests {
     }
 
     fn join_timer(ond: &Ond) -> Option<TimerId> {
-        let ONDState::Running { timer_contexts } = &ond.state else {
+        let ONDState::Running { timer_contexts, .. } = &ond.state else {
             panic!("not running");
         };
         timer_contexts[TimerType::PeriodicJoin as usize].timer_id
@@ -734,7 +888,7 @@ mod tests {
     }
 
     fn timer_ids(ond: &Ond) -> Vec<TimerId> {
-        let ONDState::Running { timer_contexts } = &ond.state else {
+        let ONDState::Running { timer_contexts, .. } = &ond.state else {
             panic!("not running");
         };
         timer_contexts.iter().filter_map(|tc| tc.timer_id).collect()
@@ -749,7 +903,7 @@ mod tests {
 
         // the only underlay neighbor is lost, the exploration timer notices it
         ctx.uln_table_mut().remove(&n());
-        let ONDState::Running { timer_contexts } = &ond.state else {
+        let ONDState::Running { timer_contexts, .. } = &ond.state else {
             unreachable!()
         };
         let exploration = timer_contexts[TimerType::RandomExploration as usize]
@@ -774,5 +928,209 @@ mod tests {
         let restarted = timer_ids(&ond);
         assert_eq!(restarted.len(), 2);
         assert!(restarted.iter().all(|timer| !timers.contains(timer)));
+    }
+
+    /// Timer and interval of the random exploration
+    fn exploration(ond: &Ond) -> (TimerId, Duration) {
+        let ONDState::Running { timer_contexts, .. } = &ond.state else {
+            panic!("not running");
+        };
+        (
+            timer_contexts[TimerType::RandomExploration as usize]
+                .timer_id
+                .expect("exploration timer armed"),
+            ond.exploration_interval,
+        )
+    }
+
+    fn fire_exploration(ond: &mut Ond, ctx: &Ctx) -> Duration {
+        let (timer, _) = exploration(ond);
+        ond.handle_event(ctx, UseCaseEvent::Timer(timer)).unwrap();
+        let (next, interval) = exploration(ond);
+        assert_ne!(next, timer, "next exploration is armed");
+        interval
+    }
+
+    fn contact_event(ond: &mut Ond, ctx: &Ctx, event: ContactEvent) {
+        ond.handle_event(ctx, UseCaseEvent::Contact(Box::new(event)))
+            .unwrap();
+    }
+
+    fn contact_n() -> Contact {
+        let mut path = Path::try_from(&[n()][..]).unwrap();
+        path.set_valid();
+        Contact::new(path, SafeStateSeqNr::try_from(1).unwrap())
+    }
+
+    #[test]
+    fn exploration_backs_off_without_routing_table_changes() {
+        let _clock = crate::tests::TestClock::new();
+        let (mut ond, ctx) = setup();
+        add_contact_n(&ctx);
+        let config = ONDConfig::<BUCKET_SIZE>::default();
+        let min = config.random_exploration_interval;
+
+        // the first round after the start uses the minimum interval
+        assert_eq!(fire_exploration(&mut ond, &ctx), min);
+        assert_eq!(fire_exploration(&mut ond, &ctx), min * 2);
+        assert_eq!(fire_exploration(&mut ond, &ctx), min * 4);
+        for _ in 0..10 {
+            fire_exploration(&mut ond, &ctx);
+        }
+        assert_eq!(
+            exploration(&ond).1,
+            config.random_exploration_max_interval,
+            "interval is capped"
+        );
+    }
+
+    #[test]
+    fn new_contact_brings_exploration_forward() {
+        let _clock = crate::tests::TestClock::new();
+        let (mut ond, ctx) = setup();
+        for _ in 0..5 {
+            fire_exploration(&mut ond, &ctx);
+        }
+        let (backed_off_timer, backed_off) = exploration(&ond);
+        let min = ONDConfig::<BUCKET_SIZE>::default().random_exploration_interval;
+        assert!(backed_off > min);
+
+        contact_event(&mut ond, &ctx, ContactEvent::New(contact_n()));
+
+        let (timer, interval) = exploration(&ond);
+        assert_eq!(interval, min);
+        assert_ne!(timer, backed_off_timer, "exploration is rescheduled");
+        assert!(ctx.runtime().removed_timers().contains(&backed_off_timer));
+        // the round after the change keeps the minimum interval
+        assert_eq!(fire_exploration(&mut ond, &ctx), min);
+        assert_eq!(fire_exploration(&mut ond, &ctx), min * 2);
+    }
+
+    #[test]
+    fn contact_update_without_new_path_or_state_is_no_progress() {
+        let _clock = crate::tests::TestClock::new();
+        let (mut ond, ctx) = setup();
+        for _ in 0..3 {
+            fire_exploration(&mut ond, &ctx);
+        }
+        let before = exploration(&ond);
+
+        let old = contact_n();
+        let mut new = old.clone();
+        new.set_last_seen_now();
+        contact_event(
+            &mut ond,
+            &ctx,
+            ContactEvent::Updated {
+                new: Box::new(new),
+                old: Box::new(old),
+            },
+        );
+        contact_event(&mut ond, &ctx, ContactEvent::BucketUpdated(0));
+
+        assert_eq!(exploration(&ond), before);
+    }
+
+    #[test]
+    fn changed_path_ssn_and_vicinity_are_progress() {
+        let _clock = crate::tests::TestClock::new();
+        let progress_path = {
+            let old = contact_n();
+            let mut new = old.clone();
+            let mut path = Path::try_from(&[n(), NodeId::with_msb(3)][..]).unwrap();
+            path.set_valid();
+            new.set_path(path);
+            ContactEvent::Updated {
+                new: Box::new(new),
+                old: Box::new(old),
+            }
+        };
+        assert!(is_exploration_progress(&progress_path));
+        let progress_ssn = {
+            let old = contact_n();
+            let mut new = old.clone();
+            new.update_state_seq_nr(SafeStateSeqNr::try_from(2).unwrap());
+            ContactEvent::Updated {
+                new: Box::new(new),
+                old: Box::new(old),
+            }
+        };
+        assert!(is_exploration_progress(&progress_ssn));
+
+        let (mut ond, ctx) = setup();
+        for _ in 0..3 {
+            fire_exploration(&mut ond, &ctx);
+        }
+        ond.handle_event(&ctx, UseCaseEvent::Vicinity(VicinityEvent::SSNChanged))
+            .unwrap();
+        assert_eq!(
+            exploration(&ond).1,
+            ONDConfig::<BUCKET_SIZE>::default().random_exploration_interval
+        );
+    }
+
+    mod bucket_refresh {
+        use super::*;
+        use crate::domain::routing_table::flat_routing_table::FlatRoutingTable;
+
+        /// Table of the root 0 with one bit per level, whose buckets 0 (prefix 1) and 1 (prefix
+        /// 01) are empty and whose deepest bucket 2 holds the contact 0...01.
+        fn table() -> FlatRoutingTable<1, 1> {
+            let mut table = FlatRoutingTable::<1, 1>::new(NodeId::ZERO).unwrap();
+            table
+                .add(Contact::new(
+                    Path::from(NodeId::ONE),
+                    SafeStateSeqNr::try_from(1).unwrap(),
+                ))
+                .unwrap();
+            table.split_bucket(&NodeId::ONE).unwrap();
+            table.split_bucket(&NodeId::ONE).unwrap();
+            table
+        }
+
+        #[test]
+        fn non_full_buckets_exclude_the_deepest_one() {
+            let _clock = crate::tests::TestClock::new();
+            let table = table();
+            assert_eq!(table.get_bucket_index(&NodeId::ONE), 2);
+            assert_eq!(non_full_buckets(&table), vec![0, 1]);
+        }
+
+        #[test]
+        fn buckets_with_contacts_that_arent_full_are_refreshed() {
+            let _clock = crate::tests::TestClock::new();
+            let contact = |id| Contact::new(Path::from(id), SafeStateSeqNr::try_from(1).unwrap());
+            // buckets of size 2: bucket 0 (prefix 1) with one contact, bucket 1 (prefix 01)
+            // empty, the deepest bucket 2 with the contact 0...01
+            let mut table = FlatRoutingTable::<2, 1>::new(NodeId::ZERO).unwrap();
+            table.add(contact(NodeId::ONE)).unwrap();
+            table.add(contact(NodeId::with_msb(0b1000_0000))).unwrap();
+            table.split_bucket(&NodeId::ONE).unwrap();
+            table.split_bucket(&NodeId::ONE).unwrap();
+            assert_eq!(table.get_bucket_index(&NodeId::ONE), 2);
+            assert!(!table.bucket_by_index(0).is_empty());
+            assert_eq!(non_full_buckets(&table), vec![0, 1]);
+
+            // a full bucket isn't refreshed
+            table.add(contact(NodeId::with_msb(0b0100_0000))).unwrap();
+            table.add(contact(NodeId::with_msb(0b0110_0000))).unwrap();
+            assert!(table.bucket_by_index(1).is_full());
+            assert_eq!(non_full_buckets(&table), vec![0]);
+        }
+
+        #[test]
+        fn random_ids_fall_into_the_bucket() {
+            let _clock = crate::tests::TestClock::new();
+            let table = table();
+            for bucket_index in [0, 1] {
+                for _ in 0..100 {
+                    let id = random_id_in_bucket(&table, bucket_index).unwrap();
+                    assert_eq!(table.get_bucket_index(&id), bucket_index, "{id}");
+                }
+            }
+            // prefix 01
+            let id = random_id_in_bucket(&table, 1).unwrap();
+            assert_eq!(id.prefix(2), NodeId::with_msb(0b0100_0000));
+        }
     }
 }

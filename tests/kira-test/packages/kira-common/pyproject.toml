@@ -1,7 +1,7 @@
 [project]
 name = "kira-common"
 version = "0.0.1"
-description = "Common definitions for the testing infrastructure of kirad with NeST"
+description = "Common definitions for the testing infrastructure of kirad in emulated topologies"
 readme = "README.md"
 authors = [
   { name = "Julius Rüberg", email = "julius.rueberg@student.kit.edu" },

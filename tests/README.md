@@ -8,6 +8,6 @@ A rudimentary Wireshark CBOR bisector is provided in [`./wireshark/`](wireshark/
 
 ## Running Tests
 
-For further information on how to run the Python tests and use the interactive `nesttest`
+For further information on how to run the Python tests and use the interactive `kiratest`
 console read the dedicated project [`README.md`](kira-test/README.md) of [kira-test](kira-test/).
 

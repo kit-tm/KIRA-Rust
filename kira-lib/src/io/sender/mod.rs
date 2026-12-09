@@ -2,9 +2,22 @@
 
 use error::*;
 pub use kira_r2kad::domain::{
+    NodeId,
     ProtocolMessage,
     UnderlayNeighborDestination,
 };
+
+/// Where a [ProtocolMessage] is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum MessageDestination {
+    /// An underlay neighbor (or all of them).
+    #[display("{_0}")]
+    Underlay(UnderlayNeighborDestination),
+    /// The NodeIP of the node, via the forwarding tier (see
+    /// [Output::SendToNodeIp](kira_r2kad::Output::SendToNodeIp)).
+    #[display("NodeIP of {_0}")]
+    NodeIp(NodeId),
+}
 
 #[cfg(feature = "udp-tokio")]
 pub mod udp_tokio;
@@ -46,6 +59,13 @@ pub trait LocalAsyncProtocolMessageSender {
         message: M,
         destination: UnderlayNeighborDestination,
     ) -> Result<(), SenderError>
+    where
+        M: Into<ProtocolMessage> + Send + Sync + std::fmt::Debug;
+
+    /// Sends a [ProtocolMessage] to the NodeIP of the `node`, via the forwarding tier.
+    ///
+    /// Returns an Error if the operation or formatting failed.
+    async fn send_to_node_ip<M>(&mut self, message: M, node: NodeId) -> Result<(), SenderError>
     where
         M: Into<ProtocolMessage> + Send + Sync + std::fmt::Debug;
 }

@@ -4,14 +4,13 @@ BIN_NAME = kirad
 BIN_PATH = target/release/$(BIN_NAME)
 DHT_BIN_PATH = target/release/kira-dht
 
-PKGNAME=kira
 PKG_PREFIX = pkg
-DATA_PREFIX = kirad/conf
 
 PREFIX ?= /usr/local
 SYSTEMD_DIR = $(PREFIX)/lib/systemd/system
+# drop-in forwarding *.kira.internal lookups to kirad
+RESOLVED_DIR = /etc/systemd/resolved.conf.d
 BIN_DIR = $(PREFIX)/bin
-SHARE_DIR = $(PREFIX)/share/$(PKGNAME)
 
 
 default: build
@@ -27,6 +26,12 @@ $(BIN_PATH) $(DHT_BIN_PATH):
 build-release: # force rebuild of release binary
 	cargo build --release
 
+# Daemon with SRv6-based fast forwarding.
+# Requires a nightly toolchain with the rust-src component and bpf-linker.
+.PHONY: build-srv6
+build-srv6:
+	cargo build --release --features srv6
+
 
 DOCFLAGS = --all-features --open --no-deps
 .PHONY: doc
@@ -36,8 +41,8 @@ doc: lib-doc r2kad-doc forwarding-doc
 
 # Compile m4 files
 $(PKG_PREFIX)/%: $(PKG_PREFIX)/%.m4 FORCE
-	m4 -D BIN_DIR=$(BIN_DIR) -D SHARE_DIR=$(SHARE_DIR) $< > $@
-# Always compile m4 files to ensure propagation of current BIN_DIR and SHARE_DIR
+	m4 -D BIN_DIR=$(BIN_DIR) $< > $@
+# Always compile m4 files to ensure propagation of current BIN_DIR
 # Workaround as GNU Make doesn't support wildcard patterns in .PHONY
 .PHONY: FORCE
 FORCE:
@@ -54,6 +59,10 @@ install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(PKG_PREFIX)/
 	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-dht.socket $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
+	$(INSTALL) -m 755 -d $(RESOLVED_DIR)
+	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-resolved.conf $(RESOLVED_DIR)/kira.conf
+	-systemctl try-reload-or-restart systemd-resolved.service
+
 
 .PHONY: uninstall
 uninstall:
@@ -66,7 +75,8 @@ uninstall:
 	rm $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
-	rm -r $(SHARE_DIR)/
+	rm -f $(RESOLVED_DIR)/kira.conf
+	-systemctl try-reload-or-restart systemd-resolved.service
 
 
 .PHONY: build-image-supervisord build-image-small-k build-image-dns-dht
@@ -76,7 +86,7 @@ build-image-supervisord:
 	docker build -t kirad -f docker/Dockerfile.supervisord .
 
 build-image-small-k:
-	docker build -t kirad:small-k -f docker/Dockerfile.supervisord --build-arg FEATURES="small_buckets,api" .
+	docker build -t kirad:small-k -f docker/Dockerfile.supervisord --build-arg FEATURES="small_buckets,api,format-binrw,control-socket" .
 
 build-image-dns-dht:
 	docker build -t kira-dns-dht --build-context kirad:latest=docker-image://kirad:small-k examples/dns-4in6-tunnel-example/base

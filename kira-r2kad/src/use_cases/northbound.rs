@@ -6,21 +6,16 @@
 //! letting applications modify them.
 
 use std::{
+    convert::Infallible,
     fmt::Debug,
     marker::PhantomData,
-    num::NonZeroU8,
 };
 
-use derive_more::derive::{
-    Display,
-    Error,
-};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     domain::{
         Contact,
-        GroupingError,
         NodeId,
         RoutingTable,
     },
@@ -206,55 +201,15 @@ impl PartialEq for NorthboundRequest {
     }
 }
 
-/// Configuration of [NorthboundInterface].
-#[derive(Debug, Clone, Copy)]
-pub struct NorthboundConfig {
-    /// Shared prefix grouping used for the [next hop](NorthboundRequest::NextHop) selection.
-    pub shared_prefix_grouping: NonZeroU8,
-}
-
-impl Default for NorthboundConfig {
-    fn default() -> Self {
-        Self {
-            shared_prefix_grouping: NonZeroU8::MIN,
-        }
-    }
-}
-
-/// Errors of [NorthboundInterface].
-#[derive(Debug, Display, Error)]
-pub enum NorthboundError {
-    /// The routing table failed to determine the next hop.
-    #[display("Determining the next hop failed")]
-    NextHop,
-}
-
 /// Use case serving the [northbound interface](self) to overlay applications.
 #[derive(Debug)]
 pub struct NorthboundInterface<C, const BUCKET_SIZE: usize> {
     _c: PhantomData<C>,
-    config: NorthboundConfig,
     state: ReactiveUseCaseState,
     subscribers: Vec<UnboundedSender<OverlayContactEvent>>,
 }
 
 impl<C, const BUCKET_SIZE: usize> NorthboundInterface<C, BUCKET_SIZE> {
-    /// Creates the use case with the given configuration.
-    pub fn new(config: NorthboundConfig) -> Result<Self, GroupingError> {
-        if config.shared_prefix_grouping.get() > NodeId::BITS {
-            return Err(GroupingError::Invalid {
-                group_size: config.shared_prefix_grouping,
-            });
-        }
-
-        Ok(Self {
-            _c: PhantomData,
-            config,
-            state: ReactiveUseCaseState::default(),
-            subscribers: Vec::new(),
-        })
-    }
-
     /// Number of active contact subscriptions.
     pub fn subscribers(&self) -> usize {
         self.subscribers.len()
@@ -263,7 +218,11 @@ impl<C, const BUCKET_SIZE: usize> NorthboundInterface<C, BUCKET_SIZE> {
 
 impl<C, const BUCKET_SIZE: usize> Default for NorthboundInterface<C, BUCKET_SIZE> {
     fn default() -> Self {
-        Self::new(NorthboundConfig::default()).expect("valid grouping with default config")
+        Self {
+            _c: PhantomData,
+            state: ReactiveUseCaseState::default(),
+            subscribers: Vec::new(),
+        }
     }
 }
 
@@ -281,30 +240,20 @@ where
         // as the routing table preallocates `n` entries.
         let n = n.min(routing_table.len());
         routing_table
-            .closest(key, n, self.config.shared_prefix_grouping)
-            .expect("grouping checked on init")
+            .closest(key, n)
             .into_iter()
             .map(|(_, c)| OverlayContact::from(&c))
             .collect()
     }
 
-    fn next_hop(&self, context: &C, key: &NodeId) -> Result<NextHop, NorthboundError> {
-        let next_hop = context
-            .routing_table()
-            .next_hop(key, self.config.shared_prefix_grouping)
-            .map_err(|_| NorthboundError::NextHop)?;
-
-        Ok(match next_hop {
+    fn next_hop(&self, context: &C, key: &NodeId) -> NextHop {
+        match context.routing_table().next_hop(key) {
             Some(contact) => NextHop::Contact((&contact).into()),
             None => NextHop::Local,
-        })
+        }
     }
 
-    fn handle_request(
-        &mut self,
-        context: &C,
-        request: NorthboundRequest,
-    ) -> Result<(), NorthboundError> {
+    fn handle_request(&mut self, context: &C, request: NorthboundRequest) {
         // A failing responder means the requester is gone; nothing to do then.
         match request {
             NorthboundRequest::NodeId(responder) => {
@@ -314,7 +263,7 @@ where
                 let _ = responder.send(self.closest(context, &key, n));
             }
             NorthboundRequest::NextHop { key, responder } => {
-                let _ = responder.send(self.next_hop(context, &key)?);
+                let _ = responder.send(self.next_hop(context, &key));
             }
             NorthboundRequest::Contact { id, responder } => {
                 let contact = context
@@ -335,14 +284,13 @@ where
                         .map(|contact| OverlayContactEvent::Valid(contact.into()));
                     for event in snapshot {
                         if subscriber.send(event).is_err() {
-                            return Ok(());
+                            return;
                         }
                     }
                 }
                 self.subscribers.push(subscriber);
             }
         }
-        Ok(())
     }
 
     fn notify(&mut self, event: &ContactEvent) {
@@ -364,19 +312,17 @@ where
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
 {
     type Context = C;
-    type Error = NorthboundError;
+    type Error = Infallible;
     type Value = ();
 
     #[tracing::instrument(target = "northbound", name = "northbound", skip_all)]
     fn handle_event(&mut self, context: &C, event: UseCaseEvent) -> Result<(), Self::Error> {
         match event {
             UseCaseEvent::Northbound(request) => self.handle_request(context, request),
-            UseCaseEvent::Contact(event) => {
-                self.notify(&event);
-                Ok(())
-            }
-            _ => Ok(()),
+            UseCaseEvent::Contact(event) => self.notify(&event),
+            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -467,6 +413,7 @@ mod tests {
 
     #[test]
     fn node_id() {
+        let _clock = crate::tests::TestClock::new();
         let context = context([]);
         let mut use_case = NorthboundInterface::default();
         let id = request(&mut use_case, &context, NorthboundRequest::NodeId);
@@ -475,6 +422,7 @@ mod tests {
 
     #[test]
     fn closest_is_strictly_xor_ordered_and_valid_only() {
+        let _clock = crate::tests::TestClock::new();
         let mut invalid = contact(&[0x01, 0x03]);
         invalid.set_invalid(NotViaStateList::default());
         let context = context([
@@ -514,6 +462,7 @@ mod tests {
 
     #[test]
     fn next_hop() {
+        let _clock = crate::tests::TestClock::new();
         let context = context([contact(&[0x01]), contact(&[0x01, 0x30])]);
         let mut use_case = NorthboundInterface::default();
 
@@ -540,6 +489,7 @@ mod tests {
 
     #[test]
     fn contact_lookup() {
+        let _clock = crate::tests::TestClock::new();
         let context = context([contact(&[0x01])]);
         let mut use_case = NorthboundInterface::default();
 
@@ -562,6 +512,7 @@ mod tests {
 
     #[test]
     fn monitor_contacts() {
+        let _clock = crate::tests::TestClock::new();
         let neighbor = contact(&[0x01]);
         let context = context([neighbor.clone()]);
         let mut use_case = NorthboundInterface::default();

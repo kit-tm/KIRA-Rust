@@ -9,15 +9,16 @@ TopologyId in the displayed Jeager traces.
 
 ## Running
 
-If you want to use [`nesttest.py`](../nesttest.py) you can invoke the helper
-script in a similar fashion as you'd invoke [`nesttest.py`](../nesttest.py):
+The helper script starts Jaeger and then the interactive
+[_kiratest_](../kira-test/README.md#usage) shell with `--otel`, with the same arguments
+as _kiratest_:
 
 ```sh
 tests/jaeger/jaeger-tracing.sh tests/topos/minimal.gml
 ```
 
-This will build the Docker and [NeST](https://nest.nitk.ac.in/) topologies
-using Docker Compose and NeSt respectively.
+This will build the Docker and network namespace topologies
+using Docker Compose and `kira-test` respectively.
 
 ### Building kirad
 
@@ -39,9 +40,8 @@ the provided add-on menus.
 
 You should now be greeted with a blue cog on the bottom right corner where
 you can input your custom substitution mapping. This can be obtained
-if you're using [`nesttest.py`](../nesttest.py) by simply copying the command
-output of
+in _kiratest_ by simply copying the command output of
 
 ```sh
-ntest> nodes
+kiratest@host $ nodes
 ```

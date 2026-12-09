@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# stop forwarding *.kira.internal to kirad
+if [ -d /run/systemd/system ]; then
+    systemctl try-reload-or-restart systemd-resolved.service || true
+fi
+
+#DEBHELPER#

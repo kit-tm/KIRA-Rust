@@ -17,16 +17,26 @@ use crate::use_cases::{
     EventHandler,
     UseCase,
     UseCaseEvent,
-    derive_fwd_table_entries::DeriveFwdTableEntries,
+    control_interface::ControlInterface,
+    derive_fwd_table_entries::{
+        DeriveFwdTableEntries,
+        DeriveFwdTableEntriesConfig,
+    },
     distributed_hash_table::DistributedHashTable,
     distributed_hash_table_injector::DistributedHashTableInjector,
-    explicit_path_management::ExplicitPathManagement,
+    explicit_path_management::{
+        EPMConfig,
+        ExplicitPathManagement,
+    },
     failure_handling::FailureHandling,
     forward_protocol_message::ForwardProtocolMessage,
     northbound::NorthboundInterface,
     //inject_messages::InjectMessages,
     overlay_neighborhood_discovery::OverlayNeighborhoodDiscovery,
-    path_probing::PathProbing,
+    path_probing::{
+        PathProbing,
+        PathProbingConfig,
+    },
     precompute_paths_and_path_ids::PrecomputePathIds,
     vicinity_discovery::VicinityDiscovery,
 };
@@ -35,6 +45,7 @@ use crate::{
     domain::{
         InsertionStrategy,
         NodeId,
+        PathSegmentation,
         RoutingTable,
         ULNState,
         ULNTable,
@@ -53,9 +64,25 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct R2KadPipelineConfig {
     //pub benchmark_path: Option<BufWriter<File>>,
+    /// How paths to contacts are split into path segments by the forwarding tier.
+    ///
+    /// Has to match the capabilities of the forwarding tables in use
+    /// and has to be the same on all nodes of the network.
+    pub path_segmentation: PathSegmentation,
+    /// Whether key-based routing is installed in the forwarding tier (default).
+    pub key_routing: bool,
+}
+
+impl Default for R2KadPipelineConfig {
+    fn default() -> Self {
+        Self {
+            path_segmentation: PathSegmentation::default(),
+            key_routing: true,
+        }
+    }
 }
 
 // NOTE: in the future this can be refactored into a trait
@@ -63,6 +90,7 @@ pub struct R2KadPipelineConfig {
 #[derive(Debug)]
 pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
     derive_forwarding_tables: DeriveFwdTableEntries<C, BUCKET_SIZE>,
+    control_interface: ControlInterface<C, BUCKET_SIZE>,
     distributed_hash_table: DistributedHashTable<C, ComplexHashTable, BUCKET_SIZE>,
     distributed_hash_table_injector: DistributedHashTableInjector<C, BUCKET_SIZE>,
     explicit_path_management: ExplicitPathManagement<C, BUCKET_SIZE>,
@@ -80,29 +108,38 @@ pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
 }
 
 impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
-    pub fn new(_config: R2KadPipelineConfig) -> Self {
-        let derive_forwarding_tables = DeriveFwdTableEntries::new(Default::default());
+    pub fn new(config: R2KadPipelineConfig) -> Self {
+        let segmentation = config.path_segmentation;
+        let derive_forwarding_tables = DeriveFwdTableEntries::new(DeriveFwdTableEntriesConfig {
+            segmentation,
+            key_routing: config.key_routing,
+            ..Default::default()
+        });
         let distributed_hash_table: DistributedHashTable<_, ComplexHashTable, BUCKET_SIZE> =
             DistributedHashTable::default();
         let distributed_hash_table_injector = DistributedHashTableInjector::default();
-        let explicit_path_management = ExplicitPathManagement::new(Default::default());
+        let explicit_path_management = ExplicitPathManagement::new(EPMConfig {
+            segmentation,
+            ..Default::default()
+        });
         let failure_handling = FailureHandling::new(Default::default());
         let forward_message = ForwardProtocolMessage::default();
         let handle_api = HandleApi::default();
         let northbound = NorthboundInterface::default();
         let contact_update = HandleContactUpdate::default();
         let overlay_disc = HandleOverlayDiscovery::default();
-        let on_disc = OverlayNeighborhoodDiscovery::<_, BUCKET_SIZE>::new(Default::default())
-            .expect("default grouping should be valid");
+        let on_disc = OverlayNeighborhoodDiscovery::<_, BUCKET_SIZE>::new(Default::default());
         let vicinity_disc = VicinityDiscovery::default();
 
-        let path_probing = PathProbing::new(Default::default());
+        let path_probing = PathProbing::new(PathProbingConfig {
+            segmentation,
+            ..Default::default()
+        });
         let precomputation = PrecomputePathIds::default();
 
         //let mut inject_messages = if let Some(injection_sender) = injection_sender.as_ref() {
         //    let mut inject_messages =
-        //        InjectMessages::new(Default::default(), injection_sender.clone())
-        //            .expect("default grouping should be valid");
+        //        InjectMessages::new(injection_sender.clone());
         //    if let Err(e) = inject_messages.start(&context) {
         //        log::error!("Failed to start inject messages UseCase: {}", e);
         //        return;
@@ -114,6 +151,7 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
 
         Self {
             derive_forwarding_tables,
+            control_interface: ControlInterface::default(),
             distributed_hash_table,
             distributed_hash_table_injector,
             explicit_path_management,
@@ -235,6 +273,13 @@ where
                 };
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Message", %nonce, source = %message.source(), details = ?message)
             }
+            UseCaseEvent::NodeIpMessage(message, sender) => {
+                let nonce = match message.msg_id() {
+                    Some(nonce) => nonce.to_string(),
+                    None => "None".to_string(),
+                };
+                span!(target: "r2kad", Level::INFO, "event", "type" = "NodeIpMessage", %nonce, %sender, details = ?message)
+            }
             UseCaseEvent::UnderlayUpdate(event) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "UnderlayUpdate", details = ?event)
             }
@@ -256,6 +301,9 @@ where
             UseCaseEvent::Northbound(request) => {
                 span!(target: "r2kad", Level::DEBUG, "event", "type" = "Northbound", details = ?request)
             }
+            UseCaseEvent::DroppedPacket(dropped) => {
+                span!(target: "r2kad", Level::INFO, "event", "type" = "DroppedPacket", details = ?dropped)
+            }
         }
         .entered();
 
@@ -266,6 +314,24 @@ where
             && !self.vicinity_disc.is_interface_up(ulnid.interface_id)
         {
             log::debug!(target: "r2kad", "Dismissing {:?} from {} received on interface {} that is down", message.kind(), message.source(), ulnid.interface_id);
+            return Ok(());
+        }
+
+        // Messages to the NodeIP of this node (via the forwarding tier) are DHT messages
+        // between overlay hops: they carry no information about paths or contacts.
+        if let UseCaseEvent::NodeIpMessage(..) = &event {
+            if let Err(e) = self
+                .distributed_hash_table
+                .handle_event(context, event.clone())
+            {
+                log::error!("Distributed Hash Table returned error handling message: {e}");
+            }
+            if let Err(e) = self
+                .distributed_hash_table_injector
+                .handle_event(context, event)
+            {
+                log::error!("Injecting DHT Messages returned error handling message: {e}");
+            }
             return Ok(());
         }
 
@@ -338,6 +404,10 @@ where
             .handle_event(context, event.clone())
         {
             log::error!("Injecting DHT Messages returned error handling message: {e}");
+        }
+
+        if let Err(e) = self.control_interface.handle_event(context, event.clone()) {
+            log::error!("Control interface returned error handling message: {e}");
         }
 
         if let Err(e) = self.northbound.handle_event(context, event.clone()) {

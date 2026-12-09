@@ -1,7 +1,6 @@
 use std::{
     cmp::Ordering,
     collections::HashSet,
-    num::NonZeroU8,
     ops::DerefMut,
 };
 
@@ -17,7 +16,6 @@ use crate::domain::{
     Bucket,
     Contact,
     ContactLabels,
-    GroupingError,
     Link,
     NodeId,
     NotViaState,
@@ -153,6 +151,12 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
     /// This doesn't require a [Contact] inside the [Bucket] with the id.
     fn split_bucket(&mut self, id: &NodeId) -> Result<usize, BucketSplitError>;
 
+    /// Returns if the [Contact] (not present yet) could be added without replacing another
+    /// one: its [Bucket] has room, could be split, or the contact is kept outside the buckets.
+    ///
+    /// This allows checking whether validating a path of an unknown contact is worth it.
+    fn has_room_for(&self, contact: &Contact) -> bool;
+
     /// Returns the Bucket the [NodeId] should be located in based on the
     /// current state of the [RoutingTable].
     fn bucket(&self, of: &NodeId) -> &Bucket<BUCKET_SIZE>;
@@ -213,7 +217,7 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
     ///
     /// When more than `n` contacts are returned, the caller can select the
     /// "best" `n` contacts among them based on physical proximity
-    /// (e.g., shortest path)
+    /// (e.g., shortest path)[^shared_prefix_length_select].
     ///
     /// # Invariants
     ///
@@ -235,12 +239,7 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
     ///   The caller has to select nodes with longer shared prefix
     ///   length first.
     ///
-    fn closest(
-        &self,
-        target: &NodeId,
-        n: usize,
-        shared_prefix_grouping: NonZeroU8,
-    ) -> Result<Vec<(SharedPrefix, Contact)>, GroupingError>;
+    fn closest(&self, target: &NodeId, n: usize) -> Vec<(SharedPrefix, Contact)>;
 
     /// Returns the next overlay hop to the given [NodeId]
     /// This method returns [None] if we are the closest overlay hop.
@@ -253,24 +252,18 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
         target = "routing_table",
         level=Level::DEBUG,
         skip(self)
-        ret, err,
+        ret,
     )]
-    fn next_hop(
-        &self,
-        target: &NodeId,
-        shared_prefix_grouping: NonZeroU8,
-    ) -> Result<Option<Contact>, GroupingError> {
-        let closest = self.closest(target, 1, shared_prefix_grouping)?;
+    fn next_hop(&self, target: &NodeId) -> Option<Contact> {
+        let closest = self.closest(target, 1);
         let (nearest_prefix, nearest) = match closest.first() {
             None => {
                 tracing::warn!(target: "routing_table", "Node is isolated!");
-                return Ok(None);
+                return None;
             } // table empty => we are the next hop
             Some((nearest_prefix, contact)) => (nearest_prefix, contact),
         };
-        let root_prefix = self
-            .root()
-            .shared_prefix_len(target, shared_prefix_grouping)?;
+        let root_prefix = self.root().shared_prefix_len(target);
 
         // Check if root has longer shared prefix length.
         // Don't output next hop because root is closest.
@@ -283,7 +276,7 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
                 %nearest,
                 "Next hop is root",
             );
-            return Ok(None);
+            return None;
         }
 
         // Strictly select by XOR-metric if no prefix progress can be made.
@@ -300,18 +293,17 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
             );
 
             return if root_prefix.xor < nearest_prefix.xor {
-                Ok(None)
+                None
             } else {
                 // Closest doesn't sort contacts strictly by XOR-metric (except last bucket).
                 // Only sorting by shared prefix length can be assumed.
 
                 let nearest_prefix_len = nearest_prefix.bit_len();
-                let next_hop = closest
+                closest
                     .into_iter()
                     .take_while(|(prefix, _)| prefix.length == nearest_prefix_len)
                     .min_by(strict_xor_metric)
-                    .map(|(_, c)| c);
-                Ok(next_hop)
+                    .map(|(_, c)| c)
             };
         }
 
@@ -338,13 +330,11 @@ pub trait RoutingTable<'a, const BUCKET_SIZE: usize> {
         // If multiple (valid) contacts with the same shared prefix
         // exist, select by contact's path length.
         let nearest_prefix_len = nearest_prefix.bit_len();
-        let next_hop = closest
+        return closest
             .into_iter()
             .take_while(|(prefix, _)| prefix.bit_len() == nearest_prefix_len)
             .min_by(proximity_neighbor_selection)
             .map(|(_, c)| c);
-
-        return Ok(next_hop);
 
         #[tracing::instrument(level = Level::TRACE, ret)]
         fn strict_xor_metric(
@@ -452,7 +442,7 @@ mod tests {
         let root = NodeId::ZERO;
         let target = NodeId::MAX;
         let table = table_factory(root);
-        let res = table.next_hop(&target, NonZeroU8::new(1).unwrap()).unwrap();
+        let res = table.next_hop(&target);
         assert!(res.is_none());
     }
 
@@ -488,7 +478,7 @@ mod tests {
         );
         table.add(contact).unwrap();
 
-        let res = table.next_hop(&target, NonZeroU8::new(1).unwrap()).unwrap();
+        let res = table.next_hop(&target);
         assert!(res.is_none(), "Root is closer than contact");
     }
 
@@ -526,7 +516,7 @@ mod tests {
 
         // Case 1: Contact XOR is smaller
         let target = NodeId::MAX;
-        let res = table.next_hop(&target, NonZeroU8::new(1).unwrap()).unwrap();
+        let res = table.next_hop(&target);
         assert_eq!(
             res.unwrap().id(),
             c.id(),
@@ -535,7 +525,7 @@ mod tests {
 
         // Case 2: Root XOR is smaller
         let target = NodeId::MAX ^ NodeId::with_msb(0x0f);
-        let res = table.next_hop(&target, NonZeroU8::new(1).unwrap()).unwrap();
+        let res = table.next_hop(&target);
         assert!(res.is_none(), "Root XOR is smaller, should return None");
     }
 
@@ -556,6 +546,72 @@ mod tests {
         let _clock = crate::tests::TestClock::new();
         test_next_hop_xor_tiebreaker_impl(|root| {
             ProtectedRoutingTable::from(FlatRoutingTable::<4, 1>::new(root).unwrap())
+        });
+    }
+
+    /// Scenario observed in a NeST DNS integration test (bucket size 3, ACC 1):
+    /// node k1 didn't forward a FetchReq for key `d8bc…` but answered it itself,
+    /// although its contact k7 is closer to the key.
+    ///
+    /// ```text
+    /// key       d8bc… = 1101 1000 …
+    /// root (k1) f728… = 1111 0111 …  xor key = 2f94…  bucket 2 (target's bucket, empty)
+    /// contact   eb11… = 1110 1011 …  xor key = 33ad…  bucket 3
+    /// k7        fcbd… = 1111 1100 …  xor key = 2401…  bucket 4 (last bucket)
+    /// ```
+    ///
+    /// All three share 2 prefix bits with the key, so the next hop has to be selected
+    /// by XOR: k7 is closest.
+    fn test_next_hop_closest_in_deeper_bucket_impl<RT>(table_factory: impl FnOnce(NodeId) -> RT)
+    where
+        for<'a> RT: RoutingTable<'a, 3>,
+    {
+        crate::tests::init();
+        let root: NodeId = "f72842485e3a0a5d2f346baa9455".parse().unwrap();
+        let target: NodeId = "d8bcf2a8afeb6e387323ef2b8b3f".parse().unwrap();
+        let farther: NodeId = "eb1167a9c3787c65c1e582e2e662".parse().unwrap();
+        let closest: NodeId = "fcbd40212ef7cca5a5a19e4d6e3c".parse().unwrap();
+        assert!((closest ^ target) < (root ^ target));
+        assert!((root ^ target) < (farther ^ target));
+
+        let mut table = table_factory(root);
+        // buckets 0..=3 and the last bucket 4
+        for _ in 0..4 {
+            table.split_bucket(&root).unwrap();
+        }
+        // Both are reached via an underlay neighbor (which isn't relevant for the key),
+        // so they are regular contacts in the buckets, not protected ones.
+        let via = NodeId::ZERO;
+        let ssn = SafeStateSeqNr::try_from(1).unwrap();
+        for id in [farther, closest] {
+            let path = Path::try_from([via, id].as_slice()).unwrap();
+            table.add(Contact::new(path, ssn)).unwrap();
+        }
+        assert_eq!(table.get_bucket_index(&target), 2);
+        assert_eq!(table.get_bucket_index(&farther), 3);
+        assert_eq!(table.get_bucket_index(&closest), 4);
+
+        let res = table.next_hop(&target);
+        assert_eq!(
+            res.as_ref().map(Contact::id),
+            Some(&closest),
+            "contact {closest} is closer to {target} than root {root}"
+        );
+    }
+
+    #[test]
+    fn test_next_hop_closest_in_deeper_bucket_flat_routing_table() {
+        let _clock = crate::tests::TestClock::new();
+        test_next_hop_closest_in_deeper_bucket_impl(|root| {
+            FlatRoutingTable::<3, 1>::new(root).unwrap()
+        });
+    }
+
+    #[test]
+    fn test_next_hop_closest_in_deeper_bucket_protected_routing_table() {
+        let _clock = crate::tests::TestClock::new();
+        test_next_hop_closest_in_deeper_bucket_impl(|root| {
+            ProtectedRoutingTable::from(FlatRoutingTable::<3, 1>::new(root).unwrap())
         });
     }
 

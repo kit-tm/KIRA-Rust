@@ -1,6 +1,6 @@
 [package]
 name = "kira-lib"
-version = "0.1.0"
+version.workspace = true
 description = "KIRA integration library"
 license.workspace = true
 authors.workspace = true
@@ -10,11 +10,23 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["udp-tokio", "api", "swagger_doc", "format-binrw", "varlink"]
+default = [
+  "udp-tokio",
+  "api",
+  "swagger_doc",
+  "format-binrw",
+  "control-socket",
+  "dns",
+  "varlink",
+]
 #bench = ["log/release_max_level_off"]
 api = ["axum", "hex", "sha2", "base64", "serde", "serde/derive", "serde_json"]
 swagger_doc = ["utoipa", "utoipa-swagger-ui", "api", "itertools"]
 udp-tokio = ["tokio/net"]
+# local control interface on a Unix domain socket (JSON lines)
+control-socket = ["tokio/net", "tokio/io-util", "serde", "serde_json"]
+# DNS resolver for names registered in the DHT
+dns = ["tokio/net"]
 # BinRW message format (default)
 format-binrw = ["binrw", "kira-r2kad/binrw"]
 # CBOR message format
@@ -26,7 +38,13 @@ format-json = ["serde_json", "serde"]
 # traces over all components
 distributed-tracing = []
 # Varlink service exposing the northbound interface (edu.kit.tm.telematics.kira)
-varlink = ["dep:zlink", "dep:kira-northbound", "serde", "serde/derive", "tokio/net"]
+varlink = [
+  "dep:zlink",
+  "dep:kira-northbound",
+  "serde",
+  "serde/derive",
+  "tokio/net",
+]
 
 
 [lib]
@@ -40,6 +58,7 @@ futures = { workspace = true }
 log = { workspace = true }
 kira-r2kad = { path = "../kira-r2kad", features = ["serde"] }
 kira-forwarding = { path = "../kira-forwarding", default-features = false }
+nix = { version = "0.32", features = ["net", "socket", "uio", "time"] }
 tokio = { workspace = true, features = [
   "rt",
   "time",
