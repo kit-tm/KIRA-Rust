@@ -9,7 +9,7 @@ interface edu.kit.tm.telematics.kira.dht
 
 # Identifies an entry (APP-DM-4). Exactly one field must be set.
 type Key (
-  # Application key, mapped to a key ID by SHA-256 (ADR-0004).
+  # Application key, mapped to a key ID by SHAKE-256 (ADR-0004).
   name: ?string,
   # Key ID as hexadecimal string of up to 28 characters (112 bit).
   id: ?string

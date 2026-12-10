@@ -66,7 +66,7 @@ pub const DEFAULT_ADDRESS: &str = "unix:/run/edu.kit.tm.telematics.kira.dht";
 /// Identifies an entry (APP-DM-4). Exactly one field must be set.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct Key {
-    /// Application key, mapped to a key ID by SHA-256 (ADR-0004).
+    /// Application key, mapped to a key ID by SHAKE-256 (ADR-0004).
     pub name: Option<String>,
     /// Key ID as hexadecimal string of up to 28 characters (112 bit).
     pub id: Option<String>,

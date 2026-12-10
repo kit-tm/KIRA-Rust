@@ -24,13 +24,16 @@ What identifies an entry on the wire?
 ## Decision Outcome
 
 Chosen option: **B**.
-A string key is mapped to an ID with SHA-256, truncated to the NodeID width (as the existing module does).
+A string key is mapped to an ID with SHAKE-256, squeezed to the NodeID width.
+This is the hash function of the PathIDs and of the DNS names kirad registers (`kira-dns:<fqdn>`).
 A raw NodeID is used as is.
 The ID is the key of an entry (FR-2.1).
 
 ### Consequences
 
-* Good, because it is compatible with the existing REST behaviour (`key` or `handle` parameter).
+* Good, because it keeps the two ways of the existing REST API to address an entry (`key` or `handle` parameter).
+* Good, because it uses one hash function for all IDs of KIRA; the names kirad registers keep their IDs.
+* Bad, because string keys map to other IDs than in the existing module, which truncates SHA-256.
 * Good, because messages stay small and fixed-size.
 * Good, because the string key never leaves the node.
 * Bad, because two different string keys can collide on the truncated hash. The probability is negligible at NodeID width, and the effect is that they share an entry.

@@ -1401,7 +1401,7 @@ class DebugShell[T](Cmd):
     @property
     def _closest_to(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description=("Get the closest node to a key (SHA1).")
+            description=("Get the closest node to the key ID of a DHT key.")
         )
         parser.add_argument(
             "key",
@@ -1411,10 +1411,11 @@ class DebugShell[T](Cmd):
 
     @with_argparser("_closest_to")
     def do_closest_to(self, args: argparse.Namespace) -> None:
-        hash_key = hashlib.sha256(args.key.encode("utf-8")).digest()[: NodeID.LENGTH]
+        # the key ID of kira-dht (ADR-0004)
+        hash_key = hashlib.shake_256(args.key.encode("utf-8")).digest(NodeID.LENGTH)
         key_int = int.from_bytes(hash_key, byteorder="big")
 
-        print(f"SHA-256 Hash: {key_int:0{NodeID.LENGTH}x}")
+        print(f"SHAKE-256 Hash: {key_int:0{NodeID.LENGTH}x}")
         print(f"    {key_int:0{NodeID.LENGTH * 8}b}")
         print()
 
