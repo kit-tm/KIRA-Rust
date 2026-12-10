@@ -14,7 +14,7 @@ use super::{
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(pub u64);
 
-/// An application operation handed to the [DHT core](crate::node::Dht).
+/// An application operation handed to the [DHT core](crate::Dht).
 ///
 /// Front ends validate the arguments before (e.g. with [Selector::check]).
 /// The core answers with the [Answer](crate::api::Answer) of the same variant.

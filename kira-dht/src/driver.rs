@@ -1,4 +1,4 @@
-//! Drives the [DHT core](kira_dht_core::node::Dht) on tokio.
+//! Drives the [DHT core](kira_dht_core::Dht) on tokio.
 //!
 //! The driver does the IO of the core: It receives the application operations from the
 //! front ends as [Call]s, the datagrams of other DHT modules from the [UdpLink] and the

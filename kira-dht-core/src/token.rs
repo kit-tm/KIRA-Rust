@@ -22,7 +22,7 @@ use crate::key::KeyId;
 /// Size of a [Secret] and a [Token] in bytes.
 pub const SIZE: usize = 32;
 
-/// Node-local secret the [Token]s are derived from.
+/// Node-local secret the tokens are derived from.
 ///
 /// Never leaves the node.
 ///

@@ -116,7 +116,7 @@ pub struct LocalEntry {
 pub enum Role {
     /// No known valid contact is closer to the key.
     Root,
-    /// One of the replicas of the key ([Overlay::is_replica](crate::overlay::Overlay::is_replica)).
+    /// One of the replicas of the key.
     Replica,
     /// No longer a replica of the key.
     ///
