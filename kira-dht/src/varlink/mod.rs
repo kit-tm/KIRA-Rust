@@ -319,6 +319,51 @@ impl ServiceError {
 }
 
 // ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+/// Client of the interface, implemented for every varlink connection, e.g. of
+/// [Address::connect_varlink].
+///
+/// Each method returns the error of the connection, or the reply of the service.
+#[zlink::proxy("edu.kit.tm.telematics.kira.dht")]
+pub trait DhtProxy {
+    /// Stores a value (APP-OP-1), see `Put` of the interface.
+    async fn put(
+        &mut self,
+        key: &Key,
+        entry_type: EntryType,
+        selector: Option<&Selector>,
+        value: &str,
+        lifetime_secs: Option<u64>,
+        keep_alive: Option<bool>,
+    ) -> zlink::Result<Result<PutReply, DhtError>>;
+    /// Fetches the value of an entry (APP-OP-2), see `Get` of the interface.
+    async fn get(
+        &mut self,
+        key: &Key,
+        entry_type: Option<EntryType>,
+        selector: Option<&Selector>,
+    ) -> zlink::Result<Result<GetReply, DhtError>>;
+    /// Fetches the metadata of an entry (APP-OP-3), see `Stat` of the interface.
+    async fn stat(
+        &mut self,
+        key: &Key,
+        entry_type: Option<EntryType>,
+        selector: Option<&Selector>,
+    ) -> zlink::Result<Result<StatReply, DhtError>>;
+    /// Deletes an entry or an element of it (APP-OP-4), see `Delete` of the interface.
+    async fn delete(
+        &mut self,
+        key: &Key,
+        entry_type: EntryType,
+        selector: Option<&Selector>,
+    ) -> zlink::Result<Result<(), DhtError>>;
+    /// The entries stored locally (APP-7), see `DumpLocal` of the interface.
+    async fn dump_local(&mut self) -> zlink::Result<Result<DumpLocalReply, DhtError>>;
+}
+
+// ---------------------------------------------------------------------------
 // Serving
 // ---------------------------------------------------------------------------
 
@@ -610,31 +655,6 @@ mod tests {
     use zlink::varlink_service::Proxy as _;
 
     use super::*;
-
-    #[zlink::proxy("edu.kit.tm.telematics.kira.dht")]
-    trait DhtProxy {
-        async fn put(
-            &mut self,
-            key: &Key,
-            entry_type: EntryType,
-            selector: Option<&Selector>,
-            value: &str,
-            lifetime_secs: Option<u64>,
-            keep_alive: Option<bool>,
-        ) -> zlink::Result<Result<PutReply, DhtError>>;
-        async fn get(
-            &mut self,
-            key: &Key,
-            entry_type: Option<EntryType>,
-            selector: Option<&Selector>,
-        ) -> zlink::Result<Result<GetReply, DhtError>>;
-        async fn delete(
-            &mut self,
-            key: &Key,
-            entry_type: EntryType,
-            selector: Option<&Selector>,
-        ) -> zlink::Result<Result<(), DhtError>>;
-    }
 
     /// Serves the interface on a unique abstract socket within `local`.
     fn serve_test(local: &LocalSet, name: &str, requests: CallSender) -> String {
