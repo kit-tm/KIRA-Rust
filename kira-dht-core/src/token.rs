@@ -1,21 +1,20 @@
 //! Ownership tokens.
 //!
 //! The data owner [derives](Secret::token) the [Token] of an entry from a
-//! node-local [Secret] and the key ID: `HMAC-SHA256(secret, key_id)`.
+//! node-local [Secret] and the key ID: `SHAKE-256(secret ‖ key_id)`.
+//! As a sponge, SHAKE-256 isn't prone to length extension, so keying it with the
+//! fixed-length secret as prefix makes a MAC without the HMAC construction.
+//! See [ADR-0005](../../docs/adr/0005-keyed-shake256-tokens.md).
 //! The root only accepts changes of an entry that carry the token of its first
 //! Store. Stat uses a [Fingerprint] to tell whether a node owns an entry without
 //! exposing the token.
 use std::fmt;
 
-use hmac::{
-    Hmac,
-    KeyInit,
-    digest::{
-        Digest as _,
-        Mac as _,
-    },
+use digest::{
+    ExtendableOutput as _,
+    Update as _,
 };
-use sha2::Sha256;
+use shake::Shake256;
 
 use crate::key::KeyId;
 
@@ -41,7 +40,7 @@ impl Secret {
 
     /// The token of the entry `key` owned by this node.
     pub fn token(&self, key: &KeyId) -> Token {
-        Token(hmac_sha256(&self.0, &key.to_be_bytes()))
+        Token(shake256(&[&self.0, &key.to_be_bytes()]))
     }
 }
 
@@ -72,7 +71,7 @@ impl Token {
     /// Lets a requester learn whether it owns an entry although Stat never
     /// exposes tokens.
     pub fn fingerprint(&self) -> Fingerprint {
-        Fingerprint(Sha256::digest(self.0).into())
+        Fingerprint(shake256(&[&self.0]))
     }
 }
 
@@ -83,38 +82,56 @@ impl fmt::Debug for Token {
     }
 }
 
-/// SHA-256 of a [Token], see [Token::fingerprint].
+/// SHAKE-256 of a [Token], see [Token::fingerprint].
 ///
 /// A [Fingerprint] lets Stat tell a node whether it owns an entry without exposing
 /// the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint(pub [u8; SIZE]);
 
-/// HMAC-SHA256 (RFC 2104).
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    type HmacSha256 = Hmac<Sha256>;
-
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
-    mac.update(message);
-    mac.finalize().into_bytes().into()
+/// SHAKE-256 (FIPS 202) of the concatenated `parts`, squeezed to [SIZE] bytes.
+fn shake256(parts: &[&[u8]]) -> [u8; SIZE] {
+    let mut hasher = Shake256::default();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut output = [0; SIZE];
+    hasher.finalize_xof_into(&mut output);
+    output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     #[test]
-    fn hmac_matches_rfc_4231() {
-        // test case 1: key 0x0b * 20, data "Hi There"
-        let mut key = [0; SIZE];
-        key[..20].fill(0x0b);
-        let mac: String = hmac_sha256(&key, b"Hi There")
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+    fn shake256_matches_fips_202() {
+        // SHAKE-256("abc"), first 32 bytes
         assert_eq!(
-            mac,
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+            hex(&shake256(&[b"abc"])),
+            "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
+        );
+        // the parts are concatenated
+        assert_eq!(shake256(&[b"a", b"bc"]), shake256(&[b"abc"]));
+    }
+
+    #[test]
+    fn token_and_fingerprint_known_values() {
+        // python3 -c 'import hashlib; t = hashlib.shake_256(bytes([1] * 32)
+        //   + (1).to_bytes(14, "big")).digest(32); print(t.hex(),
+        //   hashlib.shake_256(t).hexdigest(32))'
+        let token = Secret::from([1; SIZE]).token(&KeyId::from(1));
+        assert_eq!(
+            hex(&token.0),
+            "8a8110b7d1a3e9b0838638a0959277a18a6b7dbe6bf96da84d5000cb82b71409"
+        );
+        assert_eq!(
+            hex(&token.fingerprint().0),
+            "8f9281e55daf96001763b93314c614628f7144d460d628fc175ded7c6d8d674f"
         );
     }
 

@@ -20,7 +20,7 @@ The review asked: what is the advantage over the data owner generating it?
 
 * A: Root generates a random token and returns it in `StoreRsp` (draft 2).
 * B: Data owner generates a random token and stores it locally.
-* C: Data owner derives the token from a node-local secret and the key, for example `HMAC(secret, key_id)`.
+* C: Data owner derives the token from a node-local secret and the key, for example `HMAC(secret, key_id)` or `SHAKE-256(secret ‖ key_id)`.
 
 ## Decision Outcome
 
