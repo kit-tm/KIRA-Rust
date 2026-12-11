@@ -15,14 +15,11 @@ default = [
   "swagger_doc",
   "format-binrw",
   "control-socket",
-  "dns",
   "varlink",
 ]
 api = ["kira-lib/api"]
 # local control interface on a Unix domain socket, e.g., for KeLLy (kellyd)
 control-socket = ["kira-lib/control-socket"]
-# DNS resolver for the names of KIRA nodes registered in the DHT
-dns = ["kira-lib/dns"]
 swagger_doc = ["kira-lib/swagger_doc"]
 # varlink service exposing the northbound interface (service edu.kit.tm.telematics.kira)
 varlink = ["kira-lib/varlink"]

@@ -16,7 +16,6 @@ default = [
   "swagger_doc",
   "format-binrw",
   "control-socket",
-  "dns",
   "varlink",
 ]
 #bench = ["log/release_max_level_off"]
@@ -25,8 +24,6 @@ swagger_doc = ["utoipa", "utoipa-swagger-ui", "api", "itertools"]
 udp-tokio = ["tokio/net"]
 # local control interface on a Unix domain socket (JSON lines)
 control-socket = ["tokio/net", "tokio/io-util", "serde", "serde_json"]
-# DNS resolver for names registered in the DHT
-dns = ["tokio/net"]
 # BinRW message format (default)
 format-binrw = ["binrw", "kira-r2kad/binrw"]
 # CBOR message format

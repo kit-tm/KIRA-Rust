@@ -92,8 +92,7 @@ pub type ControlSocket = std::convert::Infallible;
 
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
-    /// Buffer size of API requests and of requests of internal services
-    /// like the DNS resolver.
+    /// Buffer size of API requests, e.g. of the REST API and the control socket.
     ///
     /// Kept small to induce back pressure if daemon is busy with other things.
     pub const API: usize = 16;

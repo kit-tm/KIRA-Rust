@@ -6,7 +6,6 @@
 //! - **`api`**  —  API REST service for accessing the DHT and inspecting internal data structures
 //! - **`swagger_doc`**  —  Swagger documentation of the API service.
 //! - **`varlink`**  —  Varlink service `edu.kit.tm.telematics.kira` exposing the northbound interface.
-//! - **`dns`**  —  DNS resolver for the names of KIRA nodes registered in the DHT (e.g. `k11.kira.internal`)
 //! - **`tokio-console`**  —  Ability to enable a tracing subscriber for the [tokio-console](https://github.com/tokio-rs/console/tree/main/tokio-console)
 //! - **`format-binrw`**  —  Protocol Message Format support: BinRW
 //! - **`format-cbor`**  —  Protocol Message Format support: CBOR (Concise Binary Object Notation)

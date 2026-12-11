@@ -1,8 +1,3 @@
-#[cfg(feature = "dns")]
-use std::net::{
-    Ipv6Addr,
-    SocketAddrV6,
-};
 use std::{
     collections::HashSet,
     num::NonZeroU32,
@@ -32,11 +27,8 @@ use kira_forwarding::{
     nflog::listen_dropped_packets,
     tables::native_tables::NativeFwdTables,
 };
-#[cfg(feature = "dns")]
-use kira_lib::dns;
 use kira_lib::{
     Kira,
-    dht::DhtClient,
     io::udp::async_channel,
     underlay::observe_underlay,
 };
@@ -196,51 +188,6 @@ struct Args {
     /// Must be the same on all nodes of the network.
     #[arg(long, env = "KIRA_FORWARDING", value_enum, default_value_t)]
     forwarding: ForwardingMode,
-
-    /// Name (a single label) under which this node registers its NodeIP in the DHT.
-    ///
-    /// Defaults to the host name (up to the first dot).
-    /// Other nodes resolve it as `<name>.<zone>`, e.g. `k11.kira.internal`.
-    #[cfg(feature = "dns")]
-    #[arg(long, env = "KIRA_DNS_NAME")]
-    dns_name: Option<String>,
-
-    /// Further names under which this node registers its NodeIP (comma-separated),
-    /// e.g. service names that several nodes register (`xyz-service`).
-    ///
-    /// Relative to the zone or ending with it. Local applications can also register
-    /// names while they run, via the control socket (`register_name`).
-    #[cfg(feature = "dns")]
-    #[arg(long, env = "KIRA_DNS_ALIASES", value_delimiter = ',')]
-    dns_alias: Vec<String>,
-
-    /// DNS zone of the names of KIRA nodes which are resolved via the DHT.
-    #[cfg(feature = "dns")]
-    #[arg(long, env = "KIRA_DNS_ZONE", default_value = dns::DEFAULT_ZONE)]
-    dns_zone: String,
-
-    /// IPv6 socket addresses the DNS resolver listens on (comma-separated).
-    #[cfg(feature = "dns")]
-    #[arg(
-        long,
-        env = "KIRA_DNS_LISTEN",
-        value_delimiter = ',',
-        default_value = dns::DEFAULT_LISTEN
-    )]
-    dns_listen: Vec<SocketAddrV6>,
-
-    /// IPv6 socket address of a DNS server that queries for names outside the zone
-    /// are relayed to, e.g. `[2001:db8::53]:53`.
-    ///
-    /// Without upstream server, these queries are refused.
-    #[cfg(feature = "dns")]
-    #[arg(long, env = "KIRA_DNS_UPSTREAM")]
-    dns_upstream: Option<SocketAddrV6>,
-
-    /// Disable the DNS resolver and the registration of the name in the DHT.
-    #[cfg(feature = "dns")]
-    #[arg(long, env = "KIRA_NO_DNS")]
-    no_dns: bool,
 }
 
 #[tokio::main]
@@ -250,8 +197,6 @@ async fn main() {
     let ip_prefixes =
         IpPrefixes::with_key_ip(args.node_ip_prefix, args.path_ip_prefix, args.key_ip_prefix)
             .unwrap_or_else(|e| Args::command().error(ErrorKind::ArgumentConflict, e).exit());
-    #[cfg(feature = "dns")]
-    let dns_names = (!args.no_dns).then(|| dns_names(&args));
 
     // Setup tracing environment
     {
@@ -489,16 +434,6 @@ async fn main() {
         #[cfg(feature = "srv6")]
         ForwardingMode::Srv6 => PathSegmentation::TwoSegments,
     };
-    // where local applications register names via the control socket
-    #[cfg(all(feature = "control-socket", feature = "dns"))]
-    let control_names = dns_names
-        .as_ref()
-        .map(|names| kira_lib::control::NameConfig {
-            zone: names.zone.clone(),
-            node_ip: ip_prefixes.node_ip(&root_id),
-        });
-    #[cfg(all(feature = "control-socket", not(feature = "dns")))]
-    let control_names = None;
     // bound before the daemon runs, so that clients can connect right away
     #[cfg(feature = "control-socket")]
     let mut control = (!args.no_control_socket)
@@ -512,7 +447,6 @@ async fn main() {
                     node_ip_prefix: ip_prefixes.node_ip_prefix().to_string(),
                     key_ip_prefix: ip_prefixes.key_ip_prefix().to_string(),
                     key_routing: !args.no_key_routing,
-                    names: control_names,
                 },
             )),
             Err(e) => {
@@ -533,7 +467,7 @@ async fn main() {
 
     tracing::info!(forwarding = ?args.forwarding, "Setting up fast forwarding");
     // The forwarding tables and what is needed to remove the forwarding state on shutdown
-    let (mut kira, cleanup, dht) = match args.forwarding {
+    let (mut kira, cleanup) = match args.forwarding {
         ForwardingMode::Gre => {
             let (connection_nfnetlink, handle_nfnetlink, _) =
                 new_connection(NETLINK_NETFILTER).unwrap();
@@ -583,12 +517,11 @@ async fn main() {
             .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes);
-            let dht = kira.dht_client();
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
                 .spawn(kira.start())
                 .unwrap();
-            (kira, cleanup, dht)
+            (kira, cleanup)
         }
         #[cfg(feature = "srv6")]
         ForwardingMode::Srv6 => {
@@ -652,21 +585,13 @@ async fn main() {
             .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes);
-            let dht = kira.dht_client();
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
                 .spawn(kira.start())
                 .unwrap();
-            (kira, cleanup, dht)
+            (kira, cleanup)
         }
     };
-
-    #[cfg(feature = "dns")]
-    if let Some(names) = dns_names {
-        start_dns(&args, names, dht, ip_prefixes.node_ip(&root_id));
-    }
-    #[cfg(not(feature = "dns"))]
-    let _: Option<DhtClient> = dht;
 
     log::debug!("Waiting for stop signal");
     // not SIGPIPE: handling it replaces Rust's default of ignoring it, so every write to a
@@ -770,106 +695,4 @@ enum ForwardingCleanup {
         /// Task holding the eBPF program
         attach: tokio::task::JoinHandle<()>,
     },
-}
-
-/// The names of the node in the DNS zone of KIRA.
-#[cfg(feature = "dns")]
-struct DnsNames {
-    zone: String,
-    /// The fully qualified name of this node, if it has a usable one.
-    fqdn: Option<String>,
-    /// The fully qualified further names (`--dns-alias`).
-    aliases: Vec<String>,
-}
-
-/// Returns the DNS zone and the names of this node.
-///
-/// Exits on invalid arguments.
-#[cfg(feature = "dns")]
-fn dns_names(args: &Args) -> DnsNames {
-    let zone = dns::record::validate_name(&args.dns_zone)
-        .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit());
-
-    // an explicitly configured name must be valid, the host name may not be usable
-    let name = match &args.dns_name {
-        Some(name) => Some(
-            dns::record::validate_label(name)
-                .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit()),
-        ),
-        None => match host_name() {
-            Ok(host) => match dns::record::validate_label(&host) {
-                Ok(name) => Some(name),
-                Err(e) => {
-                    eprintln!("Host name not usable as DNS name, not registering a name: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                eprintln!("Reading the host name failed, not registering a name: {e}");
-                None
-            }
-        },
-    };
-    let fqdn = name.map(|name| format!("{name}.{zone}"));
-    let mut aliases: Vec<String> = Vec::new();
-    for alias in &args.dns_alias {
-        let alias = dns::record::qualify(alias, &zone)
-            .unwrap_or_else(|e| Args::command().error(ErrorKind::InvalidValue, e).exit());
-        if Some(&alias) != fqdn.as_ref() && !aliases.contains(&alias) {
-            aliases.push(alias);
-        }
-    }
-    DnsNames {
-        zone,
-        fqdn,
-        aliases,
-    }
-}
-
-/// Starts the DNS resolver and registers the names of this node in the DHT.
-#[cfg(feature = "dns")]
-fn start_dns(args: &Args, names: DnsNames, dht: Option<DhtClient>, node_ip: Ipv6Addr) {
-    let DnsNames {
-        zone,
-        fqdn,
-        aliases,
-    } = names;
-    let Some(dht) = dht else {
-        log::error!("No DHT access, DNS is disabled");
-        return;
-    };
-
-    for fqdn in fqdn.iter().chain(&aliases) {
-        tracing::info!(%fqdn, %node_ip, "Registering name in the DHT");
-        tokio::task::Builder::new()
-            .name("DNS registration")
-            .spawn(dns::register(dht.clone(), fqdn.clone(), node_ip))
-            .unwrap();
-    }
-
-    if args.dns_listen.is_empty() {
-        return;
-    }
-    let config = dns::DnsServerConfig {
-        zone,
-        listen: args.dns_listen.clone(),
-        upstream: args.dns_upstream,
-        local: fqdn.map(|fqdn| (fqdn, node_ip)),
-    };
-    tokio::task::Builder::new()
-        .name("DNS server")
-        .spawn(dns::DnsServer::new(config, dht).run())
-        .unwrap();
-}
-
-/// Returns the host name up to the first dot.
-#[cfg(feature = "dns")]
-fn host_name() -> std::io::Result<String> {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
-    Ok(host
-        .trim()
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_string())
 }

@@ -2,8 +2,7 @@
 //!
 //! The [DhtClient] injects store and fetch requests into the running
 //! [R²/KAD](kira_r2kad::R2Kad) instance and waits for their results.
-//! It is used by the REST API as well as by internal services like the
-//! [DNS resolver](crate::dns).
+//! It is used by the REST API.
 
 use std::time::Duration;
 
