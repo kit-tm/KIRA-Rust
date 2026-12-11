@@ -120,5 +120,5 @@ assets = [
     "644",
   ],
 ]
-maintainer-scripts = "../pkg/"
+maintainer-scripts = "../pkg/kirad"
 systemd-units = { enable = false } #, enable = false, start = false }

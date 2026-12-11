@@ -5,6 +5,8 @@ BIN_PATH = target/release/$(BIN_NAME)
 DHT_BIN_PATH = target/release/kira-dht
 
 PKG_PREFIX = pkg
+KIRAD_PKG_PREFIX = $(PKG_PREFIX)/$(BIN_NAME)
+DHT_PKG_PREFIX = $(PKG_PREFIX)/kira-dht
 
 PREFIX ?= /usr/local
 SYSTEMD_DIR = $(PREFIX)/lib/systemd/system
@@ -48,15 +50,14 @@ $(PKG_PREFIX)/%: $(PKG_PREFIX)/%.m4 FORCE
 FORCE:
 
 .PHONY: install
-install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(PKG_PREFIX)/kira-dht.service $(BIN_PATH) $(DHT_BIN_PATH)
+install: $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(BIN_PATH) $(DHT_BIN_PATH)
 	$(INSTALL) -m 755 $(BIN_PATH) $(BIN_DIR)
 	$(INSTALL) -m 755 $(DHT_BIN_PATH) $(BIN_DIR)
 
-	$(INSTALL) -m 755 -d $(SYSTEMD_DIR)
-	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad.service $(SYSTEMD_DIR)/kirad.service
-	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
-	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-dht.service $(SYSTEMD_DIR)/kira-dht.service
-	$(INSTALL) -m 644 $(PKG_PREFIX)/kira-dht.socket $(SYSTEMD_DIR)/kira-dht.socket
+	$(INSTALL) -Dm 644 $(KIRAD_PKG_PREFIX)/kirad.service $(SYSTEMD_DIR)/kirad.service
+	$(INSTALL) -Dm 644 $(KIRAD_PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
+	$(INSTALL) -Dm 644 $(DHT_PKG_PREFIX)/kira-dht.service $(SYSTEMD_DIR)/kira-dht.service
+	$(INSTALL) -Dm 644 $(DHT_PKG_PREFIX)/kira-dht.socket $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
 	$(INSTALL) -m 755 -d $(RESOLVED_DIR)

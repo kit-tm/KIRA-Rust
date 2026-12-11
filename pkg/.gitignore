@@ -1,4 +1,4 @@
 # generated files
 kirad@.service
 kirad.service
-kira-dht.service
+kira-dht/kira-dht.service
