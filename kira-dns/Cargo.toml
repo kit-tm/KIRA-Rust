@@ -1,0 +1,37 @@
+[package]
+name = "kira-dns"
+version = "0.1.0"
+description = "DNS resolver of KIRA resolving the names of nodes and services via the DHT"
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+
+[[bin]]
+name = "kira-dns"
+path = "src/main.rs"
+
+
+[dependencies]
+# Bindings and client of the varlink interface of the DHT module
+kira-dht = { path = "../kira-dht" }
+# Client of kirad's northbound interface: NodeID and NodeIP of this node
+kira-northbound = { path = "../kira-northbound" }
+
+base64 = "0.23.0"
+clap = { version = "4.6.5", features = ["derive", "env"] }
+derive_more = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt",
+  "signal",
+  "time",
+] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+zlink = { version = "0.9.0", default-features = false, features = [
+  "tokio",
+  "proxy",
+] }
