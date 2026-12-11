@@ -37,7 +37,7 @@ build-srv6:
 
 DOCFLAGS = --all-features --open --no-deps
 .PHONY: doc
-doc: lib-doc r2kad-doc forwarding-doc
+doc: lib-doc r2kad-doc forwarding-doc dht-doc dht-core-doc
 %-doc:
 	cargo doc --package=kira-$* $(DOCFLAGS)
 
@@ -109,7 +109,7 @@ pkg-debian-%: build-debian-% cargo-cargo-deb
 
 
 .PHONY: test
-test: test-lib test-r2kad test-forwarding
+test: test-lib test-r2kad test-forwarding test-dht test-dht-core
 test-%:
 	cargo test --package=kira-$*
 
