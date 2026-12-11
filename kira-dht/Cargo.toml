@@ -64,3 +64,16 @@ zlink = { version = "0.9.0", default-features = false, features = [
   "tokio",
   "idl-parse",
 ] }
+
+
+[package.metadata.deb]
+name = "kira-dht"
+maintainer = "Roland Bless <roland.bless@kit.edu>"
+copyright = "Karlsruhe Institute of Technology (c) 2026. All rights reserved."
+license-file = ["../LICENSE", "4"]
+depends = "$auto"
+extended-description = "kira-dht has to run on every node in the KIRA-network"
+section = "net"
+assets = [["target/release/kira-dht", "/usr/bin/kira-dht", "755"]]
+maintainer-scripts = "../pkg/kira-dht"
+systemd-units = { enable = false }

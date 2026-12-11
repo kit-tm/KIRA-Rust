@@ -99,12 +99,13 @@ cargo-%:
 
 .PHONY: build-debian-%
 build-debian-%: override PREFIX = /usr
-build-debian-%: cargo-cross $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service
-	cross build --target $*-unknown-linux-musl --release
+build-debian-%: cargo-cross $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service
+	cross build --target $*-unknown-linux-musl --release --package kirad --package kira-dht
 
 .PHONY: pkg-debian-%
 pkg-debian-%: build-debian-% cargo-cargo-deb
 	cargo deb --target $*-unknown-linux-musl -p kirad --no-build --no-strip
+	cargo deb --target $*-unknown-linux-musl -p kira-dht --no-build --no-strip
 
 
 .PHONY: test

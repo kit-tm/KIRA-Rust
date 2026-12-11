@@ -105,7 +105,6 @@ maintainer = "Roland Bless <roland.bless@kit.edu>"
 copyright = "Karlsruhe Institute of Technology (c) 2026. All rights reserved."
 license-file = ["../LICENSE", "4"]
 depends = "$auto"
-extended-description = ""
 section = "net"
 assets = [
   [
@@ -121,4 +120,4 @@ assets = [
   ],
 ]
 maintainer-scripts = "../pkg/kirad"
-systemd-units = { enable = false } #, enable = false, start = false }
+systemd-units = { enable = false }
