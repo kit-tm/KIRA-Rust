@@ -286,9 +286,9 @@ class DebugShell[T](Cmd):
     def do_node_id(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        node_id = node.api.node_id()
+        node_id = node.kirad.node_id()
         if node_id is None:
-            print("ERR: Unable to reach KIRA API backend of node.")
+            print("ERR: Unable to reach kirad of the node.")
         else:
             print(node_id)
 
@@ -1555,6 +1555,7 @@ class DebugShell[T](Cmd):
         in_netns = netns.pids(self.test.topology.nodes)
         for node in self.test.topology.nodes:
             node.dht.close()
+            node.kirad.close()
             for pid in in_netns[node.id]:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGTERM)

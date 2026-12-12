@@ -166,14 +166,6 @@ class KIRANodeApi:
     def kelly_topology(self) -> dict | None:
         return self.kelly("topology")
 
-    def node_id(self) -> NodeID | None:
-        path = "node-id"
-        res = self.call(path)
-        if res is None:
-            return None
-        res = json.loads(res)
-        return NodeID.fromhex(res.get("node-id"))
-
 
 type EntryType = Literal["single", "array", "dictionary"]
 # Index of an element of a list or identifier of an element of a dictionary
@@ -295,42 +287,39 @@ def dns_update(
 
 
 @dataclass(eq=False)
-class KIRANodeDht:
+class VarlinkService:
     """
-    Access to the DHT module (kira-dht) of the node via its varlink interface.
+    Access to a varlink service of the node, e.g. of kirad or kira-dht.
 
-    Keys are application keys (names), values are UTF-8 strings.
     The connection is kept open for all calls and reopened after it failed,
-    e.g. after kira-dht restarted. Calls are serialized.
+    e.g. after the service restarted. Calls are serialized.
     """
 
-    INTERFACE = "edu.kit.tm.telematics.kira.dht"
-    # Fetches may wait for several timeouts of the DHT modules in a row
-    TIMEOUT = 30.0
-    # Answering `is_up` takes no time of the DHT
-    UP_TIMEOUT = 1.0
-    # Shared by all nodes: caches the parsed description of the interface
+    # the interface and the address (in the namespace of the node) of the service
+    INTERFACE: ClassVar[str]
+    ADDRESS: ClassVar[str]
+    TIMEOUT: ClassVar[float] = 10.0
+    # Shared by all nodes: caches the parsed descriptions of the interfaces
     _client: ClassVar[varlink.Client] = varlink.Client()
 
     node: KIRANode
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
-    # Handlers of the DHT interface and `org.varlink.service`, sharing the socket
-    _dht: Any = field(default=None, init=False, repr=False)
+    # Handlers of the interface and `org.varlink.service`, sharing the socket
+    _interface: Any = field(default=None, init=False, repr=False)
     _service: Any = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
     )
 
-    def _connect(self) -> socket.socket:
-        """The socket connected to the DHT module; opened if there is none."""
+    def _connect(self, timeout: float) -> socket.socket:
+        """The socket connected to the service, opened if there is none."""
         if self._socket is None:
             sock = connect_in_netns(
-                self.node,
-                KIRANode.DHT_VARLINK.removeprefix("unix:").replace("@", "\0", 1),
+                self.node, self.ADDRESS.removeprefix("unix:").replace("@", "\0", 1)
             )
             try:
-                sock.settimeout(self.UP_TIMEOUT)
-                self._dht = self._client.open(self.INTERFACE, connection=sock)
+                sock.settimeout(timeout)
+                self._interface = self._client.open(self.INTERFACE, connection=sock)
                 self._service = self._client.open(
                     "org.varlink.service", connection=sock
                 )
@@ -341,7 +330,7 @@ class KIRANodeDht:
         return self._socket
 
     def close(self) -> None:
-        """Closes the connection to the DHT module
+        """Closes the connection to the service.
 
         The next call reopens it.
         """
@@ -349,18 +338,18 @@ class KIRANodeDht:
             with contextlib.suppress(OSError):
                 self._socket.shutdown(socket.SHUT_RDWR)
             self._socket.close()
-            self._socket = self._dht = self._service = None
+            self._socket = self._interface = self._service = None
 
     def _call(
         self, method: str, timeout: float, /, *, service: bool = False, **params: Any
     ) -> dict[str, Any]:
-        """Calls a method of the DHT interface, or of `org.varlink.service`."""
+        """Calls a method of the interface, or of `org.varlink.service`."""
         with self._lock:  # parallel socket calls to varlink are bad
             reused = self._socket is not None
             while True:
                 try:
-                    self._connect().settimeout(timeout)
-                    handler = self._service if service else self._dht
+                    self._connect(timeout).settimeout(timeout)
+                    handler = self._service if service else self._interface
                     return getattr(handler, method)(**params)
                 except varlink.VarlinkError:
                     # Error reply of the called method
@@ -379,6 +368,52 @@ class KIRANodeDht:
                 except BaseException:
                     self.close()
                     raise
+
+
+@dataclass(eq=False)
+class KIRANodeKirad(VarlinkService):
+    """
+    Access to kirad of the node via its northbound varlink interface.
+
+    NodeIDs are hexadecimal strings in the replies.
+    """
+
+    INTERFACE = "edu.kit.tm.telematics.kira"
+    ADDRESS = "unix:@edu.kit.tm.telematics.kira"
+    # requests wait for R²/KAD, which may be busy while the network converges
+    TIMEOUT = 10.0
+
+    def call(self, method: str, **params: Any) -> dict[str, Any] | None:
+        """Calls a method of the interface and returns the parameters of the reply.
+
+        Returns None if the call fails, e.g. if kirad isn't running.
+        """
+        try:
+            return self._call(method, self.TIMEOUT, **params)
+        except (OSError, varlink.VarlinkError) as e:
+            logger.debug(f"{self.node}: {method} of kirad failed: {e}")
+            return None
+
+    def node_id(self) -> NodeID | None:
+        """The NodeID of kirad, None if it doesn't answer."""
+        reply = self.call("GetNodeId")
+        return None if reply is None else NodeID.fromhex(reply["node_id"])
+
+
+@dataclass(eq=False)
+class KIRANodeDht(VarlinkService):
+    """
+    Access to the DHT module (kira-dht) of the node via its varlink interface.
+
+    Keys are application keys (names), values are UTF-8 strings.
+    """
+
+    INTERFACE = "edu.kit.tm.telematics.kira.dht"
+    ADDRESS = "unix:@edu.kit.tm.telematics.kira.dht"
+    # Fetches may wait for several timeouts of the DHT modules in a row
+    TIMEOUT = 30.0
+    # Answering `is_up` takes no time of the DHT
+    UP_TIMEOUT = 1.0
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         """Calls a method of the DHT interface and returns the parameters of the reply.
@@ -487,12 +522,12 @@ class KIRANode(Namespace):
     # All nodes share the host's file system:
     # A socket file would be claimed by a single node.
     # _Abstract sockets_ are scoped per network namespace.
-    KIRAD_VARLINK = "unix:@edu.kit.tm.telematics.kira"
-    DHT_VARLINK = "unix:@edu.kit.tm.telematics.kira.dht"
+    KIRAD_VARLINK = KIRANodeKirad.ADDRESS
+    DHT_VARLINK = KIRANodeDht.ADDRESS
     # directory for the message statistics of kirad (`<node>.json`, see kira_emu.stats)
     ENV_STATS_DIR = "KIRA_STATS_DIR"
-    DEFAULT_DNS_ZONE = "kira.internal"
 
+    DEFAULT_DNS_ZONE = "kira.internal"
     dns_zone = os.environ.get("KIRA_DNS_ZONE", DEFAULT_DNS_ZONE)
 
     def __init__(
@@ -574,6 +609,10 @@ class KIRANode(Namespace):
     @cached_property
     def dht(self) -> KIRANodeDht:
         return KIRANodeDht(self)
+
+    @cached_property
+    def kirad(self) -> KIRANodeKirad:
+        return KIRANodeKirad(self)
 
     @cached_property
     def logfile(self) -> pathlib.Path:
@@ -820,12 +859,8 @@ class KIRANode(Namespace):
         return not self.kirad_pids()
 
     def is_up(self) -> bool:
-        path = "node-id"
-        res = self.api.call(path)
-        if res is None:
-            return False
-        res = json.loads(res)
-        return "node-id" in res
+        """Returns if kirad answers on its varlink interface (`GetNodeId`)."""
+        return self.kirad.node_id() is not None
 
     def is_down(self) -> bool:
         return not self.is_up()
@@ -874,7 +909,7 @@ class KIRANode(Namespace):
 
         # WARNING: Restarting KIRA daemon with different ID
         # will result in outdated information
-        self.__node_id = self.api.node_id()
+        self.__node_id = self.kirad.node_id()
         return self.__node_id or self.config.node_id
 
     @singledispatchmethod

@@ -316,6 +316,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """
         for node in self.topology.nodes:
             node.dht.close()
+            node.kirad.close()
         # one scan of the processes for all nodes
         in_netns = netns.pids(self.topology.nodes)
         pids = [
