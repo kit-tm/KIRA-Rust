@@ -219,11 +219,7 @@ where
         #[cfg(not(feature = "control-socket"))]
         let _: Option<ControlSocket> = control;
         #[cfg(feature = "api")]
-        let api_config = api::ApiConfig::new(
-            "[::]:8080".parse().unwrap(),
-            *r2kad.context().root_id(),
-            api_tx,
-        );
+        let api_config = api::ApiConfig::new("[::]:8080".parse().unwrap(), api_tx);
         #[cfg(feature = "api")]
         tokio::task::Builder::new()
             .name("API Server")

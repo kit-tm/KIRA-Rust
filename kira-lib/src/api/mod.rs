@@ -1,14 +1,11 @@
 //! REST-Server implementation
 
-pub(crate) mod domain;
-
 use std::{
     net::SocketAddr,
     time::Duration,
 };
 
 use axum::{
-    Json,
     Router,
     extract::State,
     http::StatusCode,
@@ -33,7 +30,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Starts a REST API-server based on the provided [ApiConfig].
 ///
 /// The routes are defined as follows:
-///   - GET `/node-id`: Return the NodeID of the running Node.
 ///   - GET `/_dev/uln-table`, `/_dev/routing-table`, `/_dev/vicinity-graph`: Debug dumps.
 ///
 /// The routes are documented with the [OpenAPI Specification](https://swagger.io/resources/open-api/).
@@ -46,7 +42,6 @@ pub async fn start_http_server(api_config: ApiConfig) {
     log::info!("Starting api server on {}...", api_config.address);
 
     let api_state = ApiState {
-        node_id: api_config.node_id,
         sender: api_config.sender,
     };
 
@@ -59,7 +54,6 @@ pub async fn start_http_server(api_config: ApiConfig) {
     let app = app.merge(swagger);
 
     let app = app
-        .route("/node-id", get(get_node_id))
         .route("/_dev/uln-table", get(dump_un_table))
         .route("/_dev/routing-table", get(dump_routing_table))
         .route("/_dev/vicinity-graph", get(dump_vicinity_graph))
@@ -76,7 +70,7 @@ pub async fn start_http_server(api_config: ApiConfig) {
 #[cfg(feature = "swagger_doc")]
 #[derive(OpenApi)]
 #[openapi(
-    paths(get_node_id),
+    paths(),
     tags(
         (name = "", description = "")
     )
@@ -85,14 +79,12 @@ struct ApiDoc;
 
 #[derive(Clone)]
 struct ApiState {
-    node_id: kira_r2kad::domain::NodeId,
     sender: mpsc::Sender<DebugEvent>,
 }
 
 /// The configuration for the API-Server used by [start_http_server].
 pub struct ApiConfig {
     address: SocketAddr,
-    node_id: kira_r2kad::domain::NodeId,
     sender: mpsc::Sender<DebugEvent>,
 }
 
@@ -102,38 +94,14 @@ impl ApiConfig {
     /// # Arguments
     ///
     /// * `address` - The [SocketAddr] to bind the server to.
-    /// * `node_id` - The [NodeId](kira_r2kad::domain::NodeId) of the Node running the API-Server.
     /// * `sender` - The [mpsc::Sender] used to send created [DebugEvent]s by the server.
     ///
     /// # Returns
     ///
     /// A new [ApiConfig] instance.
-    pub fn new(
-        address: SocketAddr,
-        node_id: kira_r2kad::domain::NodeId,
-        sender: mpsc::Sender<DebugEvent>,
-    ) -> ApiConfig {
-        ApiConfig {
-            address,
-            node_id,
-            sender,
-        }
+    pub fn new(address: SocketAddr, sender: mpsc::Sender<DebugEvent>) -> ApiConfig {
+        ApiConfig { address, sender }
     }
-}
-
-#[cfg_attr(feature = "swagger_doc", utoipa::path(
-    get,
-    path = "/node-id",
-    responses(
-        (
-            status = 200,
-            body = inline(domain::NodeId),
-            example = json!(domain::NodeId{node_id: "35986033727C2B8E1A10AA488216".to_string()})
-        )
-    )
-))]
-async fn get_node_id(State(state): State<ApiState>) -> Json<domain::NodeId> {
-    Json(state.node_id.into())
 }
 
 /// Passes the API event to the R²/KAD instance and returns its debug dump.
