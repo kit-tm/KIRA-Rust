@@ -17,8 +17,6 @@ use derive_more::{
 };
 use kira_r2kad::domain::{
     InterfaceId,
-    IpPrefixes,
-    NodeId,
     ProtocolMessageKind,
     UnderlayNeighborId,
 };
@@ -50,7 +48,6 @@ pub struct UdpSender {
     underlay_handle: UnderlayObserverHandle,
     port: u16,
     stats: Arc<MessageStats>,
-    ip_prefixes: IpPrefixes,
 }
 
 impl UdpSender {
@@ -60,7 +57,6 @@ impl UdpSender {
         format: ProtocolMessageFormat,
         underlay_handle: UnderlayObserverHandle,
         stats: Arc<MessageStats>,
-        ip_prefixes: IpPrefixes,
     ) -> Self {
         Self {
             socket,
@@ -68,7 +64,6 @@ impl UdpSender {
             port,
             underlay_handle,
             stats,
-            ip_prefixes,
         }
     }
 
@@ -224,35 +219,6 @@ impl AsyncProtocolMessageSender for UdpSender {
             self.broadcast_message(kind, &buffer).await?;
         }
 
-        Ok(())
-    }
-
-    #[tracing::instrument(
-        level = Level::TRACE,
-        target = "message_sender",
-        skip(self),
-        fields(port = ?self.port, format = ?self.format)
-    )]
-    async fn send_to_node_ip<M>(&mut self, message: M, node: NodeId) -> Result<(), SenderError>
-    where
-        M: Into<ProtocolMessage> + Send + Sync + std::fmt::Debug,
-    {
-        let message = message.into();
-        let kind = message.kind();
-        let buffer = self.serialize(&message)?;
-        let receiver_addr = SocketAddr::V6(SocketAddrV6::new(
-            self.ip_prefixes.node_ip(&node),
-            self.port,
-            0,
-            0,
-        ));
-        tracing::trace!(target: "message_sender", %receiver_addr, "Sending ProtocolMessage to NodeIP");
-
-        if let Err(err) = self.socket.send_to(&buffer, receiver_addr).await {
-            self.stats.record_tx_error();
-            return Err(err.into());
-        }
-        self.stats.record_tx(kind, buffer.len());
         Ok(())
     }
 }

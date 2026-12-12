@@ -25,8 +25,6 @@ pub use contact::*;
 mod contact_labels;
 pub use contact_labels::*;
 
-pub mod dht;
-
 pub mod fwd_state;
 #[doc(inline)]
 pub use fwd_state::PathIdFwdState;

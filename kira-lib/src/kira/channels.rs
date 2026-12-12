@@ -27,6 +27,7 @@ use std::time::Instant;
 use kira_forwarding::domain::r2kad::ForwardingTablesUpdate;
 use kira_r2kad::domain::{
     ProtocolMessage,
+    UnderlayNeighborDestination,
     UnderlayNeighborUpdate,
     protocol_event::{
         DebugEvent,
@@ -45,13 +46,7 @@ use tokio::sync::mpsc::{
 };
 use tracing::Span;
 
-use crate::io::{
-    receiver::{
-        MessageSource,
-        ReceivedMessage,
-    },
-    sender::MessageDestination,
-};
+use crate::io::receiver::ReceivedMessage;
 
 /// [Receiver] of [ProtocolMessages](ProtocolMessage) with the source
 /// [UnderlayNeighborId](kira_r2kad::domain::UnderlayNeighborId) and the time of receipt.
@@ -79,11 +74,11 @@ pub type NorthboundReceiver = Receiver<NorthboundRequest>;
 ///
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::DroppedPacket] events.
 pub type DroppedPacketReceiver = Receiver<DroppedPacket>;
-/// [Sender] of [ProtocolMessages](ProtocolMessage) to a [MessageDestination].
+/// [Sender] of [ProtocolMessages](ProtocolMessage) to an [UnderlayNeighborDestination].
 ///
 /// See [crate::io::sender] for implementations of message senders.
 /// This [Sender] is used in [R2KadOutputChannels] for processing [Output::SendProtocolMessage] events.
-pub type MessageSender = Sender<(ProtocolMessage, MessageDestination, Span)>;
+pub type MessageSender = Sender<(ProtocolMessage, UnderlayNeighborDestination, Span)>;
 /// [Sender] of [ForwardingTablesUpdates](ForwardingTablesUpdate).
 ///
 /// This [Sender] is used in [R2KadOutputChannels] for processing [Output::UpdateForwardingTables] events.
@@ -125,12 +120,8 @@ pub(super) async fn input_fan_in(
         Some(underlay_update) = input_channels.underlay.recv() => {
             Input::UnderlayUpdate(underlay_update)
         }
-        Some((msg, source, received_at)) = input_channels.protocol_input.recv() => {
-            let input = match source {
-                MessageSource::UnderlayNeighbor(ulnid) => Input::Message(msg, ulnid),
-                MessageSource::NodeIp(sender) => Input::NodeIpMessage(msg, sender),
-            };
-            return Some((input, received_at));
+        Some((msg, ulnid, received_at)) = input_channels.protocol_input.recv() => {
+            return Some((Input::Message(msg, ulnid), received_at));
         }
         Some(request) = recv_optional(&mut input_channels.northbound) => {
             Input::Northbound(request)
@@ -168,18 +159,9 @@ pub(super) async fn output_fan_out(
     let kira_span = Span::current();
     match output {
         kira_r2kad::Output::SendProtocolMessage(pm, ulnid) => {
-            let dest = MessageDestination::Underlay(ulnid);
-            let send_result = output_channels.protocol.send((pm, dest, kira_span)).await;
+            let send_result = output_channels.protocol.send((pm, ulnid, kira_span)).await;
             if send_result.is_err() {
                 tracing::error!(target: "kira", "protocol sending channel closed for ulnid {}, error: {:?}", ulnid, send_result);
-                return None;
-            }
-        }
-        kira_r2kad::Output::SendToNodeIp(pm, node) => {
-            let dest = MessageDestination::NodeIp(node);
-            let send_result = output_channels.protocol.send((pm, dest, kira_span)).await;
-            if send_result.is_err() {
-                tracing::error!(target: "kira", "protocol sending channel closed for NodeIP of {}, error: {:?}", node, send_result);
                 return None;
             }
         }

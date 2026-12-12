@@ -3,33 +3,20 @@
 pub(crate) mod domain;
 
 use std::{
-    collections::HashMap,
     net::SocketAddr,
-    str::FromStr,
-    sync::Arc,
+    time::Duration,
 };
 
 use axum::{
     Json,
     Router,
-    body::Bytes,
-    extract::{
-        Query,
-        State,
-    },
-    routing::{
-        get,
-        post,
-    },
+    extract::State,
+    http::StatusCode,
+    routing::get,
 };
-use domain::dht::DHTErr;
 use kira_r2kad::{
     domain::protocol_event::DebugEvent,
-    use_cases::{
-        ApiEvent,
-        FetchInjectData,
-        StoreInjectData,
-    },
+    use_cases::ApiEvent,
 };
 use tokio::{
     sync::mpsc,
@@ -40,17 +27,14 @@ use utoipa::OpenApi;
 #[cfg(feature = "swagger_doc")]
 use utoipa_swagger_ui::SwaggerUi;
 
-use crate::dht::DhtClient;
+/// How long a request waits for the answer of the R²/KAD instance.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Starts a REST API-server based on the provided [ApiConfig].
 ///
 /// The routes are defined as follows:
 ///   - GET `/node-id`: Return the NodeID of the running Node.
-///   - POST `/dht`: Alias for `/dht/store`.
-///   - GET `/dht`: Alias for `/dht/fetch`.
-///   - POST `/dht/store`: Store DHT data to the network.
-///   - GET `/dht/fetch`: Fetch DTH data from the network.
-///   - GET `/dht/_dev/local-hashtable`: Dumps the complete hashtable
+///   - GET `/_dev/uln-table`, `/_dev/routing-table`, `/_dev/vicinity-graph`: Debug dumps.
 ///
 /// The routes are documented with the [OpenAPI Specification](https://swagger.io/resources/open-api/).
 /// To view this documentation use the route `/swagger-ui/`.
@@ -76,10 +60,6 @@ pub async fn start_http_server(api_config: ApiConfig) {
 
     let app = app
         .route("/node-id", get(get_node_id))
-        .route("/dht", post(store_dht_data).get(fetch_dht_data))
-        .route("/dht/store", post(store_dht_data))
-        .route("/dht/fetch", get(fetch_dht_data))
-        .route("/dht/_dev/local-hashtable", get(dump_local_hashtable))
         .route("/_dev/uln-table", get(dump_un_table))
         .route("/_dev/routing-table", get(dump_routing_table))
         .route("/_dev/vicinity-graph", get(dump_vicinity_graph))
@@ -96,12 +76,7 @@ pub async fn start_http_server(api_config: ApiConfig) {
 #[cfg(feature = "swagger_doc")]
 #[derive(OpenApi)]
 #[openapi(
-    paths(
-        get_node_id,
-        store_dht_data,
-        fetch_dht_data,
-        dump_local_hashtable
-    ),
+    paths(get_node_id),
     tags(
         (name = "", description = "")
     )
@@ -128,12 +103,12 @@ impl ApiConfig {
     ///
     /// * `address` - The [SocketAddr] to bind the server to.
     /// * `node_id` - The [NodeId](kira_r2kad::domain::NodeId) of the Node running the API-Server.
-    /// * `sender` - The [mpsc::Sender] used to send created [UseCaseEvent]s by the server.
+    /// * `sender` - The [mpsc::Sender] used to send created [DebugEvent]s by the server.
     ///
     /// # Returns
     ///
     /// A new [ApiConfig] instance.
-    pub(crate) fn new(
+    pub fn new(
         address: SocketAddr,
         node_id: kira_r2kad::domain::NodeId,
         sender: mpsc::Sender<DebugEvent>,
@@ -161,208 +136,35 @@ async fn get_node_id(State(state): State<ApiState>) -> Json<domain::NodeId> {
     Json(state.node_id.into())
 }
 
-fn extract_dht_handle(params: &mut HashMap<String, String>) -> Result<domain::dht::Handle, DHTErr> {
-    let handle = params.remove("handle");
-    let key = params.remove("key");
-
-    match (handle, key) {
-        (Some(_), Some(_)) => Err(crate::api::domain::dht::ApiFormatErr::AmbiguousParams.into()),
-        (Some(handle), _) => Ok(crate::api::domain::dht::Handle::Handle(
-            crate::api::domain::NodeId { node_id: handle },
-        )),
-        (_, Some(key)) => Ok(crate::api::domain::dht::Handle::Key(key)),
-        (None, None) => Err(crate::api::domain::dht::ApiFormatErr::MissingParams(vec![
-            "handle".to_string(),
-            "key".to_string(),
-        ])
-        .into()),
+/// Passes the API event to the R²/KAD instance and returns its debug dump.
+async fn dump(
+    state: &ApiState,
+    event: impl FnOnce(mpsc::UnboundedSender<String>) -> ApiEvent,
+) -> Result<String, (StatusCode, String)> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let unavailable = |message: &str| (StatusCode::SERVICE_UNAVAILABLE, message.to_string());
+    state
+        .sender
+        .send(DebugEvent::Api(event(tx)))
+        .await
+        .map_err(|_| unavailable("routing daemon stopped"))?;
+    match timeout(REQUEST_TIMEOUT, rx.recv()).await {
+        Ok(Some(dump)) => Ok(dump),
+        Ok(None) => Err(unavailable("request was not answered")),
+        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "request timed out".to_string())),
     }
 }
 
-/// Store a value in the DHT under some key.
-#[cfg_attr(feature = "swagger_doc", utoipa::path(
-    post,
-    path = "/dht",
-    responses(domain::dht::StoreOK, DHTErr),
-    request_body(content = [u8], description = "Value to store in the DHT"),
-    params(
-        (
-            "key" = Option < String >,
-            Query,
-            description = "The key under which to store the value in the DHT",
-            example = json ! ("Foo123")
-        ))
-))]
-async fn store_dht_data(
-    State(state): State<ApiState>,
-    Query(mut params): Query<HashMap<String, String>>,
-    body: Bytes,
-) -> Result<domain::dht::StoreOK, DHTErr> {
-    let args = crate::api::domain::dht::StoreArgs {
-        handle: extract_dht_handle(&mut params)?,
-        restore: params
-            .remove("restore")
-            .as_deref()
-            .map(str::to_lowercase)
-            .as_deref()
-            .map(bool::from_str)
-            .unwrap_or(Ok(false))
-            .map_err(|_| crate::api::domain::dht::ApiFormatErr::BoolFormatError)?,
-        data: Arc::from(body.as_ref()),
-    };
-    let payload: StoreInjectData<_> = args
-        .try_into()
-        .map_err(|_| crate::api::domain::dht::ApiFormatErr::HexFormatError)?;
-
-    let status = DhtClient::new(state.sender.clone())
-        .store(
-            payload.handle,
-            payload.data,
-            payload.restore,
-            domain::dht::DEFAULT_TIMEOUT,
-        )
-        .await?;
-    Ok(status.into())
+async fn dump_un_table(State(state): State<ApiState>) -> Result<String, (StatusCode, String)> {
+    dump(&state, ApiEvent::ULNTable).await
 }
 
-// TODO: dont use JSON for DHTOutput
-/// Fetch a value stored in the DHT under some key.
-#[cfg_attr(feature = "swagger_doc", utoipa::path(
-    get,
-    path = "/dht",
-    responses(
-        (status = 200, description = "List of values stored in the DHT at the key encoded as base64", body = domain::dht::FetchRsp, example = json!(["QmFyMTIzCg=="])),
-        (status = 400, description = "An error during DHT fetch", body = DHTErr)
-    ),
-    params(
-        (
-            "key" = Option<String>,
-            Query,
-            description = "Determines location to fetch",
-            example = json!("Foo123")
-        ),
-    )
-))]
-async fn fetch_dht_data(
-    State(state): State<crate::api::ApiState>,
-    Query(mut params): Query<HashMap<String, String>>,
-) -> Result<Json<domain::dht::FetchRsp>, DHTErr> {
-    let args = crate::api::domain::dht::FetchArgs {
-        handle: extract_dht_handle(&mut params)?,
-    };
-    let payload: FetchInjectData = args
-        .try_into()
-        .map_err(|_| domain::dht::ApiFormatErr::HexFormatError)?;
-
-    let values = DhtClient::new(state.sender.clone())
-        .fetch(payload.handle, domain::dht::DEFAULT_TIMEOUT)
-        .await?;
-    Ok(Json(values.into()))
-}
-
-#[cfg_attr(feature = "swagger_doc", utoipa::path(
-    get,
-    path = "/dht/_dev/local-hashtable",
-    responses(
-        (
-            status = 200,
-            body = inline(domain::dht::LocalHashTable),
-            description = "Dumps the whole local hash table by encoding the handle as a HexString and the data as Base64.",
-            example = json ! ([("35986033727C2B8E1A10AA488216", ["SGVsbG8gV29ybGQ", "SSdtIGEgdGVhcG90"])].into_iter().collect::< HashMap < _, _ >> ())
-        )
-    )
-))]
-async fn dump_local_hashtable(
-    State(state): State<crate::api::ApiState>,
-) -> Result<Json<domain::dht::LocalHashTable>, DHTErr> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    let event = ApiEvent::LocalHashTable(tx);
-
-    state
-        .sender
-        .send(event.into())
-        .await
-        .map_err(|_| DHTErr::SendError)?;
-
-    let local_ht = timeout(domain::dht::DEFAULT_TIMEOUT, rx.recv())
-        .await
-        .map(|received| received.ok_or(DHTErr::ReceiveError))
-        .map_err(|_| DHTErr::Timeout)??;
-
-    let local_ht = local_ht
-        .into_iter()
-        .map(|(handle, data)| {
-            let handle = crate::api::domain::NodeId::from(handle).node_id;
-            let data: Vec<String> = data.into_iter().map(hex::encode).collect();
-
-            (handle, data)
-        })
-        .collect();
-
-    Ok(Json(domain::dht::LocalHashTable(local_ht)))
-}
-
-// TODO: Swagger doc
-// TODO: create generic ApiErr
-
-async fn dump_un_table(State(state): State<crate::api::ApiState>) -> Result<String, Json<DHTErr>> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    let event = ApiEvent::ULNTable(tx);
-
-    state
-        .sender
-        .send(event.into())
-        .await
-        .map_err(|_| DHTErr::SendError)?;
-
-    let un_table_debug_string = timeout(domain::dht::DEFAULT_TIMEOUT, rx.recv())
-        .await
-        .map(|received| received.ok_or(DHTErr::ReceiveError))
-        .map_err(|_| DHTErr::Timeout)??;
-
-    Ok(un_table_debug_string)
-}
-
-async fn dump_routing_table(
-    State(state): State<crate::api::ApiState>,
-) -> Result<String, Json<DHTErr>> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    let event = ApiEvent::RoutingTable(tx);
-
-    state
-        .sender
-        .send(event.into())
-        .await
-        .map_err(|_| DHTErr::SendError)?;
-
-    let routing_table_debug_string = timeout(domain::dht::DEFAULT_TIMEOUT, rx.recv())
-        .await
-        .map(|received| received.ok_or(DHTErr::ReceiveError))
-        .map_err(|_| DHTErr::Timeout)??;
-
-    Ok(routing_table_debug_string)
+async fn dump_routing_table(State(state): State<ApiState>) -> Result<String, (StatusCode, String)> {
+    dump(&state, ApiEvent::RoutingTable).await
 }
 
 async fn dump_vicinity_graph(
-    State(state): State<crate::api::ApiState>,
-) -> Result<String, Json<DHTErr>> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    let event = ApiEvent::VicinityGraph(tx);
-
-    state
-        .sender
-        .send(event.into())
-        .await
-        .map_err(|_| DHTErr::SendError)?;
-
-    let vicinity_graph_debug_string = timeout(domain::dht::DEFAULT_TIMEOUT, rx.recv())
-        .await
-        .map(|received| received.ok_or(DHTErr::ReceiveError))
-        .map_err(|_| DHTErr::Timeout)??;
-
-    Ok(vicinity_graph_debug_string)
+    State(state): State<ApiState>,
+) -> Result<String, (StatusCode, String)> {
+    dump(&state, ApiEvent::VicinityGraph).await
 }

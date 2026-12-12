@@ -76,6 +76,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
     dht_binary : path to kira-dht, optional
         The DHT module started next to kirad on every node.
         Without it, the nodes have no DHT.
+    dns_binary : path to kira-dns, optional
+        The DNS resolver started next to kira-dht on every node, resolving the names
+        of the nodes (`<name>.kira.internal`) at `[::1]:53`. Needs `dht_binary`.
 
     The daemons and namespaces exist until `close()` (also on leaving a `with` block).
     Tests that are still running at interpreter exit are closed then.
@@ -98,6 +101,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         kellyd_binary: pathlib.Path | None = None,
         key_routing: bool | None = None,
         dht_binary: pathlib.Path | None = None,
+        dns_binary: pathlib.Path | None = None,
     ) -> None:
         self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
@@ -123,7 +127,10 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             logger.info(f"Cluster hosts: {cluster.describe()}")
 
         self.kirad_binary = kirad_binary
+        if dns_binary is not None and dht_binary is None:
+            raise ValueError("kira-dns needs kira-dht: pass dht_binary as well")
         self.dht_binary = dht_binary
+        self.dns_binary = dns_binary
         self.processes: list[Popen] = []
         # arguments and wrapper of each node's kirad to start it again
         self._daemons: dict = {}
@@ -209,8 +216,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             if start_interval and started and started % (start_batch or 1) == 0:
                 time.sleep(start_interval)
             started += 1
-            # all namespaces share the host name, so each node needs its own DNS name
-            args: list[str] = ["--dns-name", node.dns_name]
+            args: list[str] = []
 
             # kirad inherits the environment, so arguments must override set variables
             if not self.ip_prefixes.is_default() or any(
@@ -245,6 +251,12 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             logger.info("Starting DHT modules ...")
             for node in self.topology.nodes:
                 self.processes.append(node.start_dht(dht_binary))
+
+        # after kira-dht, which it stores the names in
+        if dns_binary is not None:
+            logger.info("Starting DNS resolvers ...")
+            for node in self.topology.nodes:
+                self.processes.append(node.start_dns(dns_binary))
 
     def _setup_cluster_links(self, cluster: Cluster) -> None:
         """Sets up the links to nodes on other hosts and between them."""
@@ -296,8 +308,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             del self.__dict__["_otel_node"]
 
     def stop_all_daemons(self, timeout: float = 10.0) -> bool:
-        """Stops kirad, kellyd and kira-dht of all nodes, killing those still running
-        then.
+        """Stops kirad, kellyd, kira-dht and kira-dns of all nodes, killing those still
+        running then.
 
         All daemons are signalled at once, so the time doesn't grow with the network.
         Returns if no kirad is running anymore.
@@ -310,6 +322,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             pid
             for node in self.topology.nodes
             for pid in (
+                *node.select_dns(in_netns[node.id]),
                 *node.select_dht(in_netns[node.id]),
                 *node.select_kellyd(in_netns[node.id]),
                 *node.select_kirad(in_netns[node.id]),

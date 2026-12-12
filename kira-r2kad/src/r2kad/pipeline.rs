@@ -22,8 +22,6 @@ use crate::use_cases::{
         DeriveFwdTableEntries,
         DeriveFwdTableEntriesConfig,
     },
-    distributed_hash_table::DistributedHashTable,
-    distributed_hash_table_injector::DistributedHashTableInjector,
     explicit_path_management::{
         EPMConfig,
         ExplicitPathManagement,
@@ -52,7 +50,6 @@ use crate::{
         UnderlayNeighborId,
         UnderlayNeighborSource,
         VicinityGraph,
-        dht::ComplexHashTable,
     },
     runtime::UseCaseRuntime,
     use_cases::{
@@ -91,8 +88,6 @@ impl Default for R2KadPipelineConfig {
 pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
     derive_forwarding_tables: DeriveFwdTableEntries<C, BUCKET_SIZE>,
     control_interface: ControlInterface<C, BUCKET_SIZE>,
-    distributed_hash_table: DistributedHashTable<C, ComplexHashTable, BUCKET_SIZE>,
-    distributed_hash_table_injector: DistributedHashTableInjector<C, BUCKET_SIZE>,
     explicit_path_management: ExplicitPathManagement<C, BUCKET_SIZE>,
     failure_handling: FailureHandling<C, BUCKET_SIZE>,
     forward_message: ForwardProtocolMessage<C, BUCKET_SIZE>,
@@ -115,9 +110,6 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
             key_routing: config.key_routing,
             ..Default::default()
         });
-        let distributed_hash_table: DistributedHashTable<_, ComplexHashTable, BUCKET_SIZE> =
-            DistributedHashTable::default();
-        let distributed_hash_table_injector = DistributedHashTableInjector::default();
         let explicit_path_management = ExplicitPathManagement::new(EPMConfig {
             segmentation,
             ..Default::default()
@@ -152,8 +144,6 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
         Self {
             derive_forwarding_tables,
             control_interface: ControlInterface::default(),
-            distributed_hash_table,
-            distributed_hash_table_injector,
             explicit_path_management,
             failure_handling,
             forward_message,
@@ -242,20 +232,10 @@ where
             return Err(UseCaseStartupError);
         }
 
-        if let Err(e) = self.distributed_hash_table.start(context) {
-            log::error!("Failed to start distributed hash table UseCase: {e}");
-            return Err(UseCaseStartupError);
-        }
-
         //    if let Err(e) = self.inject_messages.start(context) {
         //        log::error!("Failed to start inject messages UseCase: {}", e);
         //        return Err(UseCaseStartupError);
         //    }
-
-        if let Err(e) = self.distributed_hash_table_injector.start(context) {
-            log::error!("Failed to start distributed hash table injector UseCase: {e}");
-            return Err(UseCaseStartupError);
-        }
 
         Ok(())
     }
@@ -272,13 +252,6 @@ where
                     None => "None".to_string(),
                 };
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Message", %nonce, source = %message.source(), details = ?message)
-            }
-            UseCaseEvent::NodeIpMessage(message, sender) => {
-                let nonce = match message.msg_id() {
-                    Some(nonce) => nonce.to_string(),
-                    None => "None".to_string(),
-                };
-                span!(target: "r2kad", Level::INFO, "event", "type" = "NodeIpMessage", %nonce, %sender, details = ?message)
             }
             UseCaseEvent::UnderlayUpdate(event) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "UnderlayUpdate", details = ?event)
@@ -314,24 +287,6 @@ where
             && !self.vicinity_disc.is_interface_up(ulnid.interface_id)
         {
             log::debug!(target: "r2kad", "Dismissing {:?} from {} received on interface {} that is down", message.kind(), message.source(), ulnid.interface_id);
-            return Ok(());
-        }
-
-        // Messages to the NodeIP of this node (via the forwarding tier) are DHT messages
-        // between overlay hops: they carry no information about paths or contacts.
-        if let UseCaseEvent::NodeIpMessage(..) = &event {
-            if let Err(e) = self
-                .distributed_hash_table
-                .handle_event(context, event.clone())
-            {
-                log::error!("Distributed Hash Table returned error handling message: {e}");
-            }
-            if let Err(e) = self
-                .distributed_hash_table_injector
-                .handle_event(context, event)
-            {
-                log::error!("Injecting DHT Messages returned error handling message: {e}");
-            }
             return Ok(());
         }
 
@@ -386,12 +341,6 @@ where
         {
             log::error!("Precomputation returned error handling message");
         }
-        if let Err(e) = self
-            .distributed_hash_table
-            .handle_event(context, event.clone())
-        {
-            log::error!("Distributed Hash Table returned error handling message: {e}");
-        }
         //if let Some(Err(e)) = self
         //    .inject_messages
         //    .as_mut()
@@ -399,12 +348,6 @@ where
         //{
         //    log::error!("Injecting Messages returned error handling message: {}", e);
         //}
-        if let Err(e) = self
-            .distributed_hash_table_injector
-            .handle_event(context, event.clone())
-        {
-            log::error!("Injecting DHT Messages returned error handling message: {e}");
-        }
 
         if let Err(e) = self.control_interface.handle_event(context, event.clone()) {
             log::error!("Control interface returned error handling message: {e}");

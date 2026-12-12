@@ -11,6 +11,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -27,6 +28,11 @@ from subprocess import PIPE, Popen, TimeoutExpired, run
 from typing import Any, ClassVar, Literal
 from urllib.parse import urlencode
 
+import dns.edns
+import dns.name
+import dns.query
+import dns.rcode
+import dns.update
 import networkx as nx
 import varlink
 from kira_common.domain import (
@@ -77,21 +83,6 @@ def require_nft() -> None:
             "nft (nftables) not found in PATH: it is required to inspect the "
             "PathID forwarding tables of the nodes"
         )
-
-
-def control_request(sock: socket.socket, request: dict) -> dict:
-    """Sends a request on an open connection to the control socket of kirad.
-
-    Returns the response, i.e. the next JSON line.
-    """
-    sock.sendall(json.dumps(request).encode() + b"\n")
-    line = bytearray()
-    while not line.endswith(b"\n"):
-        chunk = sock.recv(1)
-        if not chunk:
-            raise ConnectionError("control connection closed")
-        line += chunk
-    return json.loads(line)
 
 
 @dataclass(frozen=True)
@@ -240,6 +231,67 @@ def connect_in_netns(ns: Namespace, address: str) -> socket.socket:
             sock.close()
             raise
     return sock
+
+
+@dataclass(frozen=True)
+class DnsUpdateResult:
+    """The response to a DNS UPDATE.
+
+    `rcode` is its RCODE, e.g. `NOERROR` or `REFUSED`, and `lease` the lease in seconds
+    the server granted (Update Lease option), if any.
+    """
+
+    rcode: str
+    lease: int | None
+
+
+_OPTION_UPDATE_LEASE = 2
+_OPTION_LEASE_MIN_LEN = 4
+
+
+def dns_update(
+    ns: Namespace,
+    zone: str,
+    name: str,
+    address: IPv6Address | None,
+    *,
+    lease: int | None = None,
+    timeout: float = 5.0,
+    port: int = 53,
+) -> DnsUpdateResult:
+    """Sends a DNS UPDATE of `name` to the DNS server at `[::1]:port` in `ns`.
+
+    With an `address`, its AAAA record is added; without, the AAAA records of the
+    name are deleted. `lease` is the requested lease in seconds (RFC 9664).
+    """
+    update = dns.update.Update(dns.name.from_text(zone, origin=dns.name.root))
+    owner = dns.name.from_text(name, origin=dns.name.root)
+
+    if address is None:
+        update.delete(owner, "AAAA")
+    else:
+        update.add(owner, 60, "AAAA", str(address))
+
+    if lease is not None:
+        option = dns.edns.GenericOption(_OPTION_UPDATE_LEASE, struct.pack("!I", lease))
+        update.use_edns(edns=0, options=[option])
+
+    # the socket stays in the namespace it was created in
+    with ns.entered():
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    with sock:
+        response = dns.query.udp(update, "::1", timeout=timeout, port=port, sock=sock)
+
+    granted_lease = next(
+        (
+            struct.unpack_from("!I", opt.to_wire())[0]
+            for opt in response.options
+            if opt.otype == _OPTION_UPDATE_LEASE
+            and len(opt.to_wire()) >= _OPTION_LEASE_MIN_LEN
+        ),
+        None,
+    )
+    return DnsUpdateResult(dns.rcode.to_text(response.rcode()), granted_lease)
 
 
 @dataclass(eq=False)
@@ -439,7 +491,9 @@ class KIRANode(Namespace):
     DHT_VARLINK = "unix:@edu.kit.tm.telematics.kira.dht"
     # directory for the message statistics of kirad (`<node>.json`, see kira_emu.stats)
     ENV_STATS_DIR = "KIRA_STATS_DIR"
-    DNS_ZONE = "kira.internal"
+    DEFAULT_DNS_ZONE = "kira.internal"
+
+    dns_zone = os.environ.get("KIRA_DNS_ZONE", DEFAULT_DNS_ZONE)
 
     def __init__(
         self,
@@ -454,6 +508,7 @@ class KIRANode(Namespace):
         self.__kirad_binary: pathlib.Path | None = None
         self.__kellyd_binary: pathlib.Path | None = None
         self.__dht_binary: pathlib.Path | None = None
+        self.__dns_binary: pathlib.Path | None = None
         # whether kirad routes packets to KeyIPs (key-based routing)
         self.key_routing = True
         self.__node_id: NodeID | None = None
@@ -479,14 +534,14 @@ class KIRANode(Namespace):
 
     @cached_property
     def dns_name(self) -> str:
-        """The DNS label kirad registers for this node (derived from its name)."""
+        """The DNS label kira-dns registers for this node (derived from its name)."""
         label = re.sub(r"[^a-z0-9-]", "-", self.name.lower()).strip("-")[:63]
         return label or "node"
 
     @property
     def fqdn(self) -> str:
         """The name other nodes resolve this node with, e.g. `k11.kira.internal`."""
-        return f"{self.dns_name}.{self.DNS_ZONE}"
+        return f"{self.dns_name}.{self.dns_zone}"
 
     def resolve(self, name: str, timeout: float = 10.0) -> list[IPv6Address]:
         """Resolves the name in the node's namespace like any application does.
@@ -533,6 +588,10 @@ class KIRANode(Namespace):
     @property
     def dht_logfile(self) -> pathlib.Path:
         return self.logfile.with_suffix(".dht.log")
+
+    @property
+    def dns_logfile(self) -> pathlib.Path:
+        return self.logfile.with_suffix(".dns.log")
 
     def start(
         self,
@@ -601,6 +660,28 @@ class KIRANode(Namespace):
                 env_vars=env_vars,
             )
 
+    def start_dns(self, binary: pathlib.Path, *args: str) -> Popen:
+        """Starts the DNS resolver (kira-dns) in the node's namespace.
+
+        It registers the node under `dns_name` and resolves the names of the zone at
+        `[::1]:53`, via kira-dht of the node. Its other options can be set by the
+        `KIRA_DNS_*` environment variables.
+        """
+        env_vars = os.environ.copy()
+        env_vars["RUST_LOG_STYLE"] = "never"
+        env_vars["NO_COLOR"] = "1"
+        env_vars["RUST_LOG"] = env_vars.get("RUST_LOG", "info")
+        env_vars["RUST_BACKTRACE"] = "1"
+        env_vars["KIRA_DNS_KIRAD"] = self.KIRAD_VARLINK
+        env_vars["KIRA_DNS_DHT"] = self.DHT_VARLINK
+        env_vars["KIRA_DNS_ZONE"] = self.dns_zone
+        self.__dns_binary = binary.resolve()
+
+        # each node needs its own name as all nodes share the same hostname
+        cmd = [str(binary), "--name", self.dns_name, *args]
+        with open(self.dns_logfile, "w") as f:
+            return self.exec(shlex.join(cmd) + " && exit", logfile=f, env_vars=env_vars)
+
     @property
     def control_socket(self) -> pathlib.Path:
         """Path of the Unix domain socket of kirad's local control interface."""
@@ -626,23 +707,36 @@ class KIRANode(Namespace):
         sock.sendall(b'{"request":"subscribe"}\n')
         return sock
 
+    def _qualify(self, name: str) -> str:
+        """The name relative to the DNS zone or ending with it, fully qualified."""
+        name = name.rstrip(".")
+        if name == self.dns_zone or name.endswith(f".{self.dns_zone}"):
+            return name
+        return f"{name}.{self.dns_zone}"
+
     def register_name(
-        self, name: str, timeout: float = 5.0
-    ) -> tuple[socket.socket, dict]:
+        self, name: str, lease: int = 3600, timeout: float = 5.0
+    ) -> DnsUpdateResult:
         """Registers the NodeIP of the node under the name, e.g. a service name.
 
-        Returns the connected socket and the response of kirad. kirad refreshes the
-        registration in the DHT until the socket is closed.
+        Sends a DNS UPDATE to kira-dns of the node, requesting `lease` seconds. The
+        registration lasts for the lease granted in the result, unless registered again.
+        The name is relative to the zone or ends with it.
         """
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect(str(self.control_socket))
-        try:
-            response = control_request(sock, {"request": "register_name", "name": name})
-        except BaseException:
-            sock.close()
-            raise
-        return sock, response
+        return dns_update(
+            self,
+            self.dns_zone,
+            self._qualify(name),
+            self.config.ipv6,
+            lease=lease,
+            timeout=timeout,
+        )
+
+    def deregister_name(self, name: str, timeout: float = 5.0) -> DnsUpdateResult:
+        """Removes the registration of the node under the name with a DNS UPDATE."""
+        return dns_update(
+            self, self.dns_zone, self._qualify(name), None, timeout=timeout
+        )
 
     def kirad_pids(self) -> list[int]:
         """Returns the process ids of kirad in the node's namespace.
@@ -663,6 +757,10 @@ class KIRANode(Namespace):
     def select_dht(self, pids: list[int]) -> list[int]:
         """Returns the processes of kira-dht among the processes in the namespace."""
         return self._select(pids, self.__dht_binary, "kira-dht")
+
+    def select_dns(self, pids: list[int]) -> list[int]:
+        """Returns the processes of kira-dns among the processes in the namespace."""
+        return self._select(pids, self.__dns_binary, "kira-dns")
 
     def select_kellyd(self, pids: list[int]) -> list[int]:
         """Returns the processes of kellyd among the processes in the namespace."""

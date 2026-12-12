@@ -16,17 +16,14 @@ default = [
   "swagger_doc",
   "format-binrw",
   "control-socket",
-  "dns",
   "varlink",
 ]
 #bench = ["log/release_max_level_off"]
-api = ["axum", "hex", "sha2", "base64", "serde", "serde/derive", "serde_json"]
-swagger_doc = ["utoipa", "utoipa-swagger-ui", "api", "itertools"]
+api = ["axum", "hex", "base64", "serde", "serde/derive", "serde_json"]
+swagger_doc = ["utoipa", "utoipa-swagger-ui", "api"]
 udp-tokio = ["tokio/net"]
 # local control interface on a Unix domain socket (JSON lines)
 control-socket = ["tokio/net", "tokio/io-util", "serde", "serde_json"]
-# DNS resolver for names registered in the DHT
-dns = ["tokio/net"]
 # BinRW message format (default)
 format-binrw = ["binrw", "kira-r2kad/binrw"]
 # CBOR message format
@@ -77,7 +74,6 @@ serde_cbor = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 # TODO: support other hashing algorithms
-sha2 = { workspace = true, optional = true }
 base64 = { version = "0.23.0", optional = true }
 # swagger documentation
 utoipa = { version = "6", optional = true }
@@ -85,7 +81,6 @@ utoipa-swagger-ui = { version = "10", features = [
   "axum",
   "vendored",
 ], optional = true }
-itertools = { version = "0.15.0", optional = true }
 tracing = { workspace = true, features = ["attributes"] }
 trait-variant = { workspace = true }
 binrw = { workspace = true, optional = true }

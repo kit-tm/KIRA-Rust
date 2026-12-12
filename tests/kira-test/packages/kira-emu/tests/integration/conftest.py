@@ -125,6 +125,11 @@ def kira_dht(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="session")
+def kira_dns(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return built_binary(tmp_path_factory, "kira-dns", "KIRA_DNS_BIN")
+
+
+@pytest.fixture(scope="session")
 def kellyd(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The KeLLy daemon, prebuilt via KELLYD_BIN or built with cargo."""
     binary = os.environ.get("KELLYD_BIN")

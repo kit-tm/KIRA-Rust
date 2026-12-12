@@ -523,11 +523,7 @@ where
             | ProtocolMessage::ProbeRsp(_)
             | ProtocolMessage::PathSetupReq(_)
             | ProtocolMessage::PathSetupRsp(_)
-            | ProtocolMessage::PathTeardownReq(_)
-            | ProtocolMessage::StoreReq(_)
-            | ProtocolMessage::StoreRsp(_)
-            | ProtocolMessage::FetchReq(_)
-            | ProtocolMessage::FetchRsp(_) => {}
+            | ProtocolMessage::PathTeardownReq(_) => {}
         }
         Ok(())
     }
@@ -762,7 +758,7 @@ where
     ) -> Result<Self::Value, Self::Error> {
         // this use case only handles message events
         if let UseCaseEvent::Message(message, uln_source) = event {
-            // A message to ourselves (e.g., a FetchReq or FindNodeReq for a key we are
+            // A message to ourselves (e.g., a FindNodeReq for a key we are
             // closest to, or the response to it) neither arrived from an underlay neighbor
             // nor carries information about another node.
             if matches!(uln_source, UnderlayNeighborSource::Local) {

@@ -42,7 +42,6 @@ pub mod udp {
 
     use kira_r2kad::domain::{
         InterfaceId,
-        IpPrefixes,
         NodeId,
     };
     use tokio::net::UdpSocket;
@@ -79,7 +78,6 @@ pub mod udp {
         underlay_handle: UnderlayObserverHandle,
         excluded_interfaces: HashSet<InterfaceId>,
         root_id: NodeId,
-        ip_prefixes: IpPrefixes,
     ) -> Result<(UdpSender, UdpReceiver), SocketCreationErr> {
         let socket_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port));
         let udp_socket = UdpSocket::bind(socket_addr)
@@ -93,7 +91,6 @@ pub mod udp {
             format,
             underlay_handle.clone(),
             stats.clone(),
-            ip_prefixes,
         );
         let receiver = UdpReceiver::from_socket(
             socket,
@@ -102,7 +99,6 @@ pub mod udp {
             excluded_interfaces,
             root_id,
             stats,
-            ip_prefixes,
         );
         Ok((sender, receiver))
     }

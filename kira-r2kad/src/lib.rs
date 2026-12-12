@@ -45,7 +45,6 @@
 //! - `path_probing`: Use case [PathProbing](use_cases::path_probing::PathProbing)
 //! - `precompute_paths_and_path_ids`: Use case [PathProbing](use_cases::precompute_paths_and_path_ids::PrecomputePathIds)
 //! - `vicinity_discovery`: Use case [VicinityDiscovery](use_cases::vicinity_discovery::VicinityDiscovery)
-//! - `distributed_hash_table`: Use cases [DistributedHashTable](use_cases::distributed_hash_table::DistributedHashTable) [DistributedHashTableInjector](use_cases::distributed_hash_table_injector::DistributedHashTableInjector)
 //!
 //! # Cargo feature flags
 //!

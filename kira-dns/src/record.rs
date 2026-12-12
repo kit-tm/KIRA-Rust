@@ -1,42 +1,40 @@
 //! Encoding of names and addresses in the DHT.
 //!
-//! - **Key:** the [NodeId] derived with SHAKE-256 from `kira-dns:<fqdn>`,
-//!   where `<fqdn>` is the lowercase name without a trailing dot
-//!   (see [NodeId::from_shake256]).
+//! - **Key:** the application key `kira-dns:<fqdn>`, where `<fqdn>` is the lowercase name
+//!   without a trailing dot. The DHT module maps it to a key ID with SHAKE-256
+//!   (ADR-0004), the same ID kirad's former resolver used.
+//! - **Entry:** a dictionary with one pair per node registering the name: the identifier
+//!   is the NodeID of the node (hexadecimal), so every node owns its pair (APP-1).
 //! - **Value:** one byte with the record type followed by the record data.
 //!   Currently only [VALUE_TYPE_AAAA] followed by the 16 bytes of the address exists.
 //!   Values of unknown types or with a wrong length are ignored.
 
-use std::{
-    net::Ipv6Addr,
-    sync::Arc,
-};
+use std::net::Ipv6Addr;
 
 use derive_more::{
     Display,
     Error,
 };
-use kira_r2kad::domain::NodeId;
 
-/// Prefix of the data the DHT key of a name is derived from.
+/// Prefix of the application key of a name.
 const KEY_PREFIX: &str = "kira-dns:";
 
 /// Type of a value holding an IPv6 address (AAAA record).
 pub const VALUE_TYPE_AAAA: u8 = 0x01;
 
-/// Returns the DHT key of a fully qualified name.
+/// Returns the application key of the DHT of a fully qualified name.
 ///
 /// The name is expected in lowercase without a trailing dot, e.g. `k11.kira.internal`.
-pub fn dht_key(fqdn: &str) -> NodeId {
-    NodeId::from_shake256(format!("{KEY_PREFIX}{fqdn}").as_bytes())
+pub fn dht_key(fqdn: &str) -> String {
+    format!("{KEY_PREFIX}{fqdn}")
 }
 
 /// Encodes an IPv6 address as DHT value.
-pub fn encode_aaaa(addr: Ipv6Addr) -> Arc<[u8]> {
+pub fn encode_aaaa(addr: Ipv6Addr) -> Vec<u8> {
     let mut value = Vec::with_capacity(17);
     value.push(VALUE_TYPE_AAAA);
     value.extend_from_slice(&addr.octets());
-    value.into()
+    value
 }
 
 /// Decodes the IPv6 addresses of the DHT values, skipping all other values.
@@ -52,7 +50,7 @@ pub fn decode_aaaa<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Vec<Ipv6Ad
         match addr.map(Ipv6Addr::from) {
             Some(addr) if !addrs.contains(&addr) => addrs.push(addr),
             Some(_) => {}
-            None => log::debug!(target: "dns", "Ignoring malformed DHT value: {value:02x?}"),
+            None => tracing::debug!(?value, "Ignoring malformed DHT value"),
         }
     }
     addrs
@@ -136,8 +134,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_is_deterministic_and_name_specific() {
-        assert_eq!(dht_key("k11.kira.internal"), dht_key("k11.kira.internal"));
+    fn key_is_name_specific() {
+        assert_eq!(dht_key("k11.kira.internal"), "kira-dns:k11.kira.internal");
         assert_ne!(dht_key("k11.kira.internal"), dht_key("k12.kira.internal"));
     }
 
