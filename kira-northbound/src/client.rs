@@ -59,6 +59,10 @@ pub trait NorthboundProxy {
     ) -> zlink::Result<
         impl Stream<Item = zlink::Result<Result<wire::MonitorContactsReply, wire::KiraError>>>,
     >;
+    /// `GetRoutingTable`.
+    async fn get_routing_table(
+        &mut self,
+    ) -> zlink::Result<Result<wire::RoutingTableReply, wire::KiraError>>;
 }
 
 /// This node as reported by kirad.
@@ -193,6 +197,16 @@ impl KiraClient {
             .await?
             .map_err(ClientError::Kira)?;
         reply.contact.map(Contact::try_from).transpose()
+    }
+
+    /// The routing table of kirad with its buckets and contacts.
+    pub async fn routing_table(&mut self) -> Result<wire::RoutingTableView, ClientError> {
+        let reply = self
+            .connection
+            .get_routing_table()
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(reply.routing_table.0)
     }
 
     /// Subscribes to contact notifications.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 import re
 import signal
@@ -501,13 +502,12 @@ class DebugShell[T](Cmd):
     def do_routing_table(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.routing_table()
+        res = node.kirad.routing_table()
         if res is None:
-            print("ERR: API call failed")
+            print("ERR: kirad didn't answer")
             self._cmd_failed()
             return
-        res = self.sub_nid_name(res)
-        print(res)
+        print(self.sub_nid_name(json.dumps(res, indent=2)))
 
     @property
     def _contacts_parser(self) -> argparse.ArgumentParser:

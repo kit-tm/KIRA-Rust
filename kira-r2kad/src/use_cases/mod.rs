@@ -73,7 +73,6 @@ pub enum InjectionMessageData {
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
     ULNTable(mpsc::UnboundedSender<String>),
-    RoutingTable(mpsc::UnboundedSender<String>),
     VicinityGraph(mpsc::UnboundedSender<String>),
     /// Structured view of the routing table for the control interface.
     RoutingTableView(mpsc::UnboundedSender<RoutingTableView>),
@@ -91,11 +90,6 @@ impl PartialEq for ApiEvent {
         match self {
             ApiEvent::ULNTable(sender) => {
                 if let ApiEvent::ULNTable(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
-            ApiEvent::RoutingTable(sender) => {
-                if let ApiEvent::RoutingTable(other_sender) = other {
                     return sender.same_channel(other_sender);
                 }
             }

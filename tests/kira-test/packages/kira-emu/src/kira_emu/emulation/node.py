@@ -114,10 +114,6 @@ class KIRANodeApi:
         stdout, _ = p.communicate()
         return stdout.decode("utf-8") if p.returncode == 0 else None
 
-    def routing_table(self) -> str | None:
-        path = "_dev/routing-table"
-        return self.call(path)
-
     def uln_table(self) -> str | None:
         path = "_dev/uln-table"
         return self.call(path)
@@ -398,6 +394,17 @@ class KIRANodeKirad(VarlinkService):
         """The NodeID of kirad, None if it doesn't answer."""
         reply = self.call("GetNodeId")
         return None if reply is None else NodeID.fromhex(reply["node_id"])
+
+    def routing_table(self) -> dict[str, Any] | None:
+        """The routing table of kirad (`GetRoutingTable`), None if it doesn't answer.
+
+        `root`, `bucket_size`, `buckets` with their `index`, `ranges`, `full`
+        and `contacts`, and the `protected` contacts. A contact has its `id`,
+        `valid`, `uln` and its `path` (without this node, ending with the contact;
+        empty without path).
+        """
+        reply = self.call("GetRoutingTable")
+        return None if reply is None else reply["routing_table"]
 
 
 @dataclass(eq=False)
@@ -1197,23 +1204,17 @@ class KIRANode(Namespace):
 
     def paths_routing_table(self) -> Iterator[Path] | None:
         """Returns an iterator over all active routing table paths."""
-        routing_table = self.api.routing_table()
+        routing_table = self.kirad.routing_table()
         if routing_table is None:
             return None
 
-        # find all paths
-        r_path = re.compile(
-            r"active_path:\s+Some\(\s+Path\s+{\s+ids:\s+\[([\s\w(:),]+)\]",
-            flags=re.MULTILINE,
+        contacts = chain(
+            (c for bucket in routing_table["buckets"] for c in bucket["contacts"]),
+            routing_table["protected"],
         )
-        r_nid = re.compile(r"NodeId\(([\w]+)\),")
-
-        for path_match in r_path.finditer(routing_table):
-            path_str = path_match.group(1)
-            yield Path(
-                NodeID.fromhex(nid_match.group(1))
-                for nid_match in r_nid.finditer(path_str)
-            )
+        for contact in contacts:
+            if contact["path"]:
+                yield Path(NodeID.fromhex(node_id) for node_id in contact["path"])
 
     def contacts(self) -> Iterator[NodeID] | None:
         """Returns an iterator over all contacts in the routing table."""

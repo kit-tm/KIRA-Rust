@@ -43,7 +43,6 @@ impl<C> EventHandler for HandleApi<C>
 where
     C: UseCaseContext,
     C::Runtime: UseCaseRuntime,
-    for<'a> C::RoutingTable: Debug,
     C::UnderlayNeighborTable: Debug,
 {
     type Context = C;
@@ -56,14 +55,8 @@ where
         context: &C,
         event: UseCaseEvent,
     ) -> Result<Self::Value, Self::Error> {
-        match event {
-            UseCaseEvent::API(super::ApiEvent::RoutingTable(sender)) => {
-                sender.send(format!("{:#?}", *context.routing_table()))?;
-            }
-            UseCaseEvent::API(super::ApiEvent::ULNTable(sender)) => {
-                sender.send(format!("{:#?}", *context.uln_table()))?;
-            }
-            _ => {}
+        if let UseCaseEvent::API(super::ApiEvent::ULNTable(sender)) = event {
+            sender.send(format!("{:#?}", *context.uln_table()))?;
         }
 
         Ok(())

@@ -18,6 +18,7 @@ use crate::{
         Contact,
         NodeId,
         RoutingTable,
+        control::RoutingTableView,
     },
     use_cases::{
         ContactEvent,
@@ -147,6 +148,8 @@ pub enum NorthboundRequest {
         initial: bool,
         subscriber: UnboundedSender<OverlayContactEvent>,
     },
+    /// The routing table of this node with its buckets, e.g. for diagnostics.
+    RoutingTable(Responder<RoutingTableView>),
 }
 
 impl PartialEq for NorthboundRequest {
@@ -154,6 +157,7 @@ impl PartialEq for NorthboundRequest {
         use NorthboundRequest::*;
         match (self, other) {
             (NodeId(a), NodeId(b)) => a.same_channel(b),
+            (RoutingTable(a), RoutingTable(b)) => a.same_channel(b),
             (
                 Closest {
                     key: ka,
@@ -289,6 +293,13 @@ where
                     }
                 }
                 self.subscribers.push(subscriber);
+            }
+            NorthboundRequest::RoutingTable(responder) => {
+                let view = super::control_interface::routing_table_view::<_, BUCKET_SIZE>(
+                    *context.root_id(),
+                    &*context.routing_table(),
+                );
+                let _ = responder.send(view);
             }
         }
     }

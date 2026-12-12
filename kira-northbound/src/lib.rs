@@ -5,12 +5,14 @@
 //! module use it to learn what they require from KIRA.
 //!
 //! - The wire types of the interface, as described by [IDL].
+//! - [View]: views of the routing state (e.g. [RoutingTableView]) as untyped `object`s.
 //! - [client]: the client of the interface, in domain types.
 //! - [Address]: varlink addresses `unix:PATH` and `unix:@NAME`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub use kira_r2kad::domain::control::RoutingTableView;
 use serde::{
     Deserialize,
     Serialize,
@@ -97,6 +99,25 @@ pub struct NextHopReply {
 #[allow(missing_docs)]
 pub struct GetContactReply {
     pub contact: Option<Contact>,
+}
+
+/// A view of the routing state of kirad, an `object` of the interface.
+///
+/// The views are defined by kira-r2kad (e.g. [RoutingTableView]) and laid out by serde, as
+/// on the control socket of kirad: NodeIDs are hexadecimal strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct View<T>(pub T);
+
+impl<T> introspect::Type for View<T> {
+    const TYPE: &'static zlink::idl::Type<'static> = &zlink::idl::Type::ForeignObject;
+}
+
+/// Reply of `GetRoutingTable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct RoutingTableReply {
+    pub routing_table: View<RoutingTableView>,
 }
 
 /// Reply of `MonitorContacts`, one per notification.

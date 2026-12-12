@@ -53,6 +53,10 @@ method GetContact(node_id: string) -> (contact: ?Contact)
 # [Supports 'more' flag]
 method MonitorContacts(initial: bool) -> (event: ContactEvent)
 
+# The routing table of this node with its buckets and contacts, for diagnostics.
+# Laid out as `routing_table` of the control socket of kirad (RoutingTableView of kira-r2kad).
+method GetRoutingTable() -> (routing_table: object)
+
 # The given NodeID or key is malformed.
 error InvalidNodeId (node_id: string)
 

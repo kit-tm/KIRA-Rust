@@ -51,6 +51,8 @@ pub use kira_northbound::{
     MonitorContactsReply,
     NextHopReply,
     NodeIdReply,
+    RoutingTableReply,
+    View,
 };
 use kira_r2kad::{
     domain::{
@@ -329,6 +331,15 @@ mod service {
                 .chain(stream::iter([Err(KiraError::Unavailable)]))
                 .boxed()
         }
+
+        /// The routing table of this node with its buckets and contacts, for diagnostics.
+        /// Laid out as `routing_table` of the control socket of kirad (RoutingTableView of kira-r2kad).
+        async fn get_routing_table(&self) -> Result<RoutingTableReply, KiraError> {
+            let view = self.query(NorthboundRequest::RoutingTable).await?;
+            Ok(RoutingTableReply {
+                routing_table: View(view),
+            })
+        }
     }
 }
 
@@ -341,6 +352,11 @@ mod tests {
         self,
         KiraClient,
         NorthboundProxy as _,
+    };
+    use kira_r2kad::domain::control::{
+        BucketView,
+        ContactView,
+        RoutingTableView,
     };
     use zlink::varlink_service::Proxy as _;
 
@@ -358,6 +374,26 @@ mod tests {
             &mut self,
             initial: bool,
         ) -> zlink::Result<Result<MonitorContactsReply, KiraError>>;
+    }
+
+    /// The routing table the fake R²/KAD answers with.
+    fn routing_table() -> RoutingTableView {
+        RoutingTableView {
+            root: NodeId::with_lsb(0x10),
+            bucket_size: 3,
+            buckets: vec![BucketView {
+                index: 0,
+                ranges: vec![],
+                full: false,
+                contacts: vec![ContactView {
+                    id: NodeId::with_lsb(1),
+                    valid: true,
+                    uln: true,
+                    path: vec![NodeId::with_lsb(1)],
+                }],
+            }],
+            protected: vec![],
+        }
     }
 
     fn contact(lsb: u8) -> OverlayContact {
@@ -405,6 +441,9 @@ mod tests {
                             subscriber.send(event.clone()).unwrap();
                         }
                         subscribers.push(subscriber);
+                    }
+                    NorthboundRequest::RoutingTable(responder) => {
+                        responder.send(routing_table()).unwrap();
                     }
                 }
             }
@@ -520,6 +559,9 @@ mod tests {
         );
 
         assert_eq!(conn.next_hop("7").await.unwrap().unwrap().next_hop, None);
+
+        let reply = conn.get_routing_table().await.unwrap().unwrap();
+        assert_eq!(reply.routing_table.0, routing_table());
         assert_eq!(
             conn.get_contact("2")
                 .await
@@ -593,6 +635,7 @@ mod tests {
             Some(client_contact(2))
         );
         assert_eq!(client.contact(NodeId::with_lsb(0xff)).await.unwrap(), None);
+        assert_eq!(client.routing_table().await.unwrap(), routing_table());
 
         let mut monitor = KiraClient::connect(&address).unwrap();
         let mut events = std::pin::pin!(monitor.monitor_contacts(true).await.unwrap());
