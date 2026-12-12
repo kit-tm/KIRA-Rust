@@ -53,6 +53,7 @@ pub use kira_northbound::{
     NodeIdReply,
     RoutingTableReply,
     UnderlayNeighborTableReply,
+    VicinityGraphReply,
     View,
 };
 use kira_r2kad::{
@@ -352,6 +353,15 @@ mod service {
                 underlay_neighbor_table: View(view),
             })
         }
+
+        /// The vicinity graph of this node: the nodes within the vicinity radius and their links.
+        /// For diagnostics. Laid out as VicinityGraphView of kira-r2kad.
+        async fn get_vicinity_graph(&self) -> Result<VicinityGraphReply, KiraError> {
+            let view = self.query(NorthboundRequest::VicinityGraph).await?;
+            Ok(VicinityGraphReply {
+                vicinity_graph: View(view),
+            })
+        }
     }
 }
 
@@ -372,6 +382,8 @@ mod tests {
         UnderlayNeighborStateView,
         UnderlayNeighborTableView,
         UnderlayNeighborView,
+        VicinityGraphView,
+        VicinityNodeView,
     };
     use zlink::varlink_service::Proxy as _;
 
@@ -421,6 +433,21 @@ mod tests {
                 connection_id: 0,
                 state: UnderlayNeighborStateView::Bidirectional,
             }],
+        }
+    }
+
+    /// The vicinity graph the fake R²/KAD answers with: the root linked to one node.
+    fn vicinity_graph() -> VicinityGraphView {
+        let node = |id: u8, distance, neighbor: u8| VicinityNodeView {
+            id: NodeId::with_lsb(id),
+            distance: Some(distance),
+            observed_ssn: (distance > 0).then_some(3),
+            synced_ssn: None,
+            neighbors: vec![NodeId::with_lsb(neighbor)],
+        };
+        VicinityGraphView {
+            root: NodeId::with_lsb(0x10),
+            nodes: vec![node(1, 1, 0x10), node(0x10, 0, 1)],
         }
     }
 
@@ -475,6 +502,9 @@ mod tests {
                     }
                     NorthboundRequest::UnderlayNeighborTable(responder) => {
                         responder.send(underlay_neighbor_table()).unwrap();
+                    }
+                    NorthboundRequest::VicinityGraph(responder) => {
+                        responder.send(vicinity_graph()).unwrap();
                     }
                 }
             }
@@ -686,6 +716,7 @@ mod tests {
             client.underlay_neighbor_table().await.unwrap(),
             underlay_neighbor_table()
         );
+        assert_eq!(client.vicinity_graph().await.unwrap(), vicinity_graph());
 
         let mut monitor = KiraClient::connect(&address).unwrap();
         let mut events = std::pin::pin!(monitor.monitor_contacts(true).await.unwrap());

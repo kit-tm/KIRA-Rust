@@ -15,6 +15,7 @@
 pub use kira_r2kad::domain::control::{
     RoutingTableView,
     UnderlayNeighborTableView,
+    VicinityGraphView,
 };
 use serde::{
     Deserialize,
@@ -128,6 +129,13 @@ pub struct RoutingTableReply {
 #[allow(missing_docs)]
 pub struct UnderlayNeighborTableReply {
     pub underlay_neighbor_table: View<UnderlayNeighborTableView>,
+}
+
+/// Reply of `GetVicinityGraph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct VicinityGraphReply {
+    pub vicinity_graph: View<VicinityGraphView>,
 }
 
 /// Reply of `MonitorContacts`, one per notification.

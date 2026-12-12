@@ -114,10 +114,6 @@ class KIRANodeApi:
         stdout, _ = p.communicate()
         return stdout.decode("utf-8") if p.returncode == 0 else None
 
-    def vicinity_graph(self) -> str | None:
-        path = "_dev/vicinity-graph"
-        return self.call(path)
-
     def kelly(
         self,
         path: str,
@@ -412,6 +408,15 @@ class KIRANodeKirad(VarlinkService):
         """
         reply = self.call("GetUnderlayNeighborTable")
         return None if reply is None else reply["underlay_neighbor_table"]
+
+    def vicinity_graph(self) -> dict[str, Any] | None:
+        """The vicinity graph of kirad (`GetVicinityGraph`), None if it doesn't answer.
+
+        Has the `root` (this node) and the `nodes` including the root, with their `id`,
+        `distance` from the root, `observed_ssn`, `synced_ssn` and `neighbors`.
+        """
+        reply = self.call("GetVicinityGraph")
+        return None if reply is None else reply["vicinity_graph"]
 
 
 @dataclass(eq=False)
@@ -1238,26 +1243,16 @@ class KIRANode(Namespace):
         The topology-IDs of the Graph are NodeIDs.
         """
 
-        vicinity_raw = self.api.vicinity_graph()
-        if vicinity_raw is None:
+        view = self.kirad.vicinity_graph()
+        if view is None:
             return None
 
-        # Parse neighbor relationships
-        node_id_re = re.compile(r"NodeId\((\w+)\)")
         vicinity_graph = Graph()
-        entry_re = re.compile(
-            r"NodeId\((\w+)\): \[([^]]*?)\]",
-            re.DOTALL,  # match newline
-        )
-        for match in entry_re.finditer(vicinity_raw):
-            vid = NodeID.fromhex(match.group(1))
-            neighbors = match.group(2)
-
-            neighbor_ids = node_id_re.findall(neighbors)
-            for nid in neighbor_ids:
-                uid = NodeID.fromhex(nid)
-                vicinity_graph.add_edge(vid, uid)
-
+        for node in view["nodes"]:
+            node_id = NodeID.fromhex(node["id"])
+            vicinity_graph.add_node(node_id)
+            for neighbor in node["neighbors"]:
+                vicinity_graph.add_edge(node_id, NodeID.fromhex(neighbor))
         return vicinity_graph
 
     def paths_vicinity(self) -> Iterator[Path] | None:

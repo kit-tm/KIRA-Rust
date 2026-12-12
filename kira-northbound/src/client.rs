@@ -67,6 +67,10 @@ pub trait NorthboundProxy {
     async fn get_underlay_neighbor_table(
         &mut self,
     ) -> zlink::Result<Result<wire::UnderlayNeighborTableReply, wire::KiraError>>;
+    /// `GetVicinityGraph`.
+    async fn get_vicinity_graph(
+        &mut self,
+    ) -> zlink::Result<Result<wire::VicinityGraphReply, wire::KiraError>>;
 }
 
 /// This node as reported by kirad.
@@ -223,6 +227,16 @@ impl KiraClient {
             .await?
             .map_err(ClientError::Kira)?;
         Ok(reply.underlay_neighbor_table.0)
+    }
+
+    /// The vicinity graph of kirad: the nodes within the vicinity radius and their links.
+    pub async fn vicinity_graph(&mut self) -> Result<wire::VicinityGraphView, ClientError> {
+        let reply = self
+            .connection
+            .get_vicinity_graph()
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(reply.vicinity_graph.0)
     }
 
     /// Subscribes to contact notifications.

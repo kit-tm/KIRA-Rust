@@ -61,6 +61,10 @@ method GetRoutingTable() -> (routing_table: object)
 # Laid out as UnderlayNeighborTableView of kira-r2kad.
 method GetUnderlayNeighborTable() -> (underlay_neighbor_table: object)
 
+# The vicinity graph of this node: the nodes within the vicinity radius and their links.
+# For diagnostics. Laid out as VicinityGraphView of kira-r2kad.
+method GetVicinityGraph() -> (vicinity_graph: object)
+
 # The given NodeID or key is malformed.
 error InvalidNodeId (node_id: string)
 

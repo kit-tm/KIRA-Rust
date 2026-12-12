@@ -192,6 +192,36 @@ pub struct UnderlayNeighborTableView {
     pub neighbors: Vec<UnderlayNeighborView>,
 }
 
+/// A node of the vicinity graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VicinityNodeView {
+    /// The [NodeId] of the node.
+    #[serde(with = "hex_id")]
+    pub id: NodeId,
+    /// The number of hops from the root of the graph (this node) to the node, zero for the
+    /// root itself. [None] if the node isn't connected to the root.
+    pub distance: Option<usize>,
+    /// The highest state sequence number of the node seen in messages, [None] for the root.
+    pub observed_ssn: Option<u32>,
+    /// The state sequence number up to which the underlay neighbors of the node are known,
+    /// [None] if they weren't queried yet (and for the root).
+    pub synced_ssn: Option<u32>,
+    /// The underlay neighbors of the node in the graph, ordered by their [NodeId].
+    #[serde(with = "hex_ids")]
+    pub neighbors: Vec<NodeId>,
+}
+
+/// The vicinity graph of the node: the nodes within the vicinity radius and the links
+/// between them, as known to the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VicinityGraphView {
+    /// The [NodeId] of the node, the root of the graph.
+    #[serde(with = "hex_id")]
+    pub root: NodeId,
+    /// The nodes of the graph including the root, ordered by their [NodeId].
+    pub nodes: Vec<VicinityNodeView>,
+}
+
 /// Where packets to a key are routed, see [key_routing](crate::domain::key_routing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "target", rename_all = "snake_case")]

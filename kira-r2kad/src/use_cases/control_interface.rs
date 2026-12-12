@@ -19,6 +19,7 @@ use crate::{
         ULNState,
         ULNTable,
         UnderlayNeighborId,
+        VicinityGraph,
         control::{
             BucketView,
             ContactView,
@@ -27,6 +28,8 @@ use crate::{
             UnderlayNeighborStateView,
             UnderlayNeighborTableView,
             UnderlayNeighborView,
+            VicinityGraphView,
+            VicinityNodeView,
         },
         key_routing::bucket_subnet,
     },
@@ -97,6 +100,31 @@ where
         state_seq_nr: (*table.state_seq_nr()).into(),
         neighbors,
     }
+}
+
+/// Builds the [VicinityGraphView] of the vicinity graph of the node `root`.
+pub fn vicinity_graph_view(root: NodeId, graph: &impl VicinityGraph) -> VicinityGraphView {
+    let mut nodes: Vec<_> = std::iter::once(root)
+        .chain(graph.nodes().filter(|node| *node != root))
+        .map(|id| {
+            let entry = graph.entry(&id);
+            let mut neighbors: Vec<_> = graph.vicinity(&id).collect();
+            neighbors.sort();
+            VicinityNodeView {
+                id,
+                distance: if id == root {
+                    Some(0)
+                } else {
+                    graph.root_distance(&id)
+                },
+                observed_ssn: entry.map(|entry| (*entry.observed_ssn()).into()),
+                synced_ssn: entry.and_then(|entry| entry.synced_ssn().map(|ssn| (*ssn).into())),
+                neighbors,
+            }
+        })
+        .collect();
+    nodes.sort_by_key(|node| node.id);
+    VicinityGraphView { root, nodes }
 }
 
 /// Builds the [RoutingTableView] of the routing table.

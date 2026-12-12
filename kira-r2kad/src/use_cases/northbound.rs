@@ -23,9 +23,11 @@ use crate::{
         ULNState,
         ULNTable,
         UnderlayNeighborId,
+        VicinityGraph,
         control::{
             RoutingTableView,
             UnderlayNeighborTableView,
+            VicinityGraphView,
         },
     },
     use_cases::{
@@ -160,6 +162,8 @@ pub enum NorthboundRequest {
     RoutingTable(Responder<RoutingTableView>),
     /// The underlay neighbor table of this node, e.g. for diagnostics.
     UnderlayNeighborTable(Responder<UnderlayNeighborTableView>),
+    /// The vicinity graph of this node, e.g. for diagnostics.
+    VicinityGraph(Responder<VicinityGraphView>),
 }
 
 impl PartialEq for NorthboundRequest {
@@ -169,6 +173,7 @@ impl PartialEq for NorthboundRequest {
             (NodeId(a), NodeId(b)) => a.same_channel(b),
             (RoutingTable(a), RoutingTable(b)) => a.same_channel(b),
             (UnderlayNeighborTable(a), UnderlayNeighborTable(b)) => a.same_channel(b),
+            (VicinityGraph(a), VicinityGraph(b)) => a.same_channel(b),
             (
                 Closest {
                     key: ka,
@@ -247,6 +252,7 @@ where
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+    C::VicinityGraph: VicinityGraph,
 {
     /// Valid contacts strictly ordered by XOR distance to `key`.
     fn closest(&self, context: &C, key: &NodeId, n: usize) -> Vec<OverlayContact> {
@@ -319,6 +325,13 @@ where
                     super::control_interface::underlay_neighbor_table_view(&*context.uln_table());
                 let _ = responder.send(view);
             }
+            NorthboundRequest::VicinityGraph(responder) => {
+                let view = super::control_interface::vicinity_graph_view(
+                    *context.root_id(),
+                    &*context.vicinity_graph(),
+                );
+                let _ = responder.send(view);
+            }
         }
     }
 
@@ -341,6 +354,7 @@ where
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+    C::VicinityGraph: VicinityGraph,
 {
     type Context = C;
     type Error = Infallible;
@@ -363,6 +377,7 @@ where
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+    C::VicinityGraph: VicinityGraph,
 {
     type State = ReactiveUseCaseState;
 
@@ -392,15 +407,22 @@ mod tests {
             control::{
                 UnderlayNeighborStateView,
                 UnderlayNeighborView,
+                VicinityNodeView,
             },
             routing_table::SingleBucketRT,
             underlay_neighbor_table::InMemoryULNTable,
+            vicinity::vicinity_graph::PetVicinityGraph,
         },
         runtime::testing::TestingUseCaseRuntime,
     };
 
-    type TestContext =
-        SyncContext<SingleBucketRT<20>, TestingUseCaseRuntime, (), InMemoryULNTable, ()>;
+    type TestContext = SyncContext<
+        SingleBucketRT<20>,
+        TestingUseCaseRuntime,
+        (),
+        InMemoryULNTable,
+        PetVicinityGraph,
+    >;
 
     const ROOT: u8 = 0x10;
 
@@ -426,7 +448,7 @@ mod tests {
             uln_table: InMemoryULNTable::new(),
             insertion_strategy: (),
             runtime: TestingUseCaseRuntime::default(),
-            vicinity_graph: (),
+            vicinity_graph: PetVicinityGraph::new(root_id),
         })
     }
 
@@ -688,6 +710,53 @@ mod tests {
                     interface_id: 3,
                     connection_id: 7,
                     state: UnderlayNeighborStateView::Tentative,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn vicinity_graph_view() {
+        let ctx = context([]);
+        let ssn = |ssn: u32| SafeStateSeqNr::try_from(ssn).unwrap();
+        {
+            let mut graph = ctx.vicinity_graph_mut();
+            let root = NodeId::with_lsb(ROOT);
+            graph.insert(NodeId::with_lsb(2), &root, ssn(5)).unwrap();
+            graph
+                .insert(NodeId::with_lsb(1), &NodeId::with_lsb(2), ssn(7))
+                .unwrap();
+            graph
+                .entry_mut(&NodeId::with_lsb(2))
+                .unwrap()
+                .update_synced_ssn(ssn(5));
+        }
+        let mut use_case = NorthboundInterface::<_, 20>::default();
+        let view = request(&mut use_case, &ctx, NorthboundRequest::VicinityGraph);
+        assert_eq!(view.root, NodeId::with_lsb(ROOT));
+        assert_eq!(
+            view.nodes,
+            [
+                VicinityNodeView {
+                    id: NodeId::with_lsb(1),
+                    distance: Some(2),
+                    observed_ssn: Some(7),
+                    synced_ssn: None,
+                    neighbors: vec![NodeId::with_lsb(2)],
+                },
+                VicinityNodeView {
+                    id: NodeId::with_lsb(2),
+                    distance: Some(1),
+                    observed_ssn: Some(5),
+                    synced_ssn: Some(5),
+                    neighbors: vec![NodeId::with_lsb(1), NodeId::with_lsb(ROOT)],
+                },
+                VicinityNodeView {
+                    id: NodeId::with_lsb(ROOT),
+                    distance: Some(0),
+                    observed_ssn: None,
+                    synced_ssn: None,
+                    neighbors: vec![NodeId::with_lsb(2)],
                 },
             ]
         );

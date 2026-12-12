@@ -573,13 +573,12 @@ class DebugShell[T](Cmd):
     def do_vicinity_graph(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.vicinity_graph()
+        res = node.kirad.vicinity_graph()
         if res is None:
-            print("ERR: API call failed")
+            print("ERR: kirad didn't answer")
             self._cmd_failed()
             return
-        res = self.sub_nid_name(res)
-        print(res)
+        print(self.sub_nid_name(json.dumps(res, indent=2)))
 
     @property
     def _local_hashtable_parser(self) -> argparse.ArgumentParser:
