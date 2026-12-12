@@ -91,6 +91,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="don't start the DHT module (kira-dht) on the nodes",
     )
     parser.add_argument(
+        "--dns-binary",
+        default=REPO_ROOT / "target" / "debug" / "kira-dns",
+        type=Path,
+        help=(
+            "path to the binary of the DNS resolver (kira-dns) started on every node,"
+            " which resolves the names of the nodes (`<name>.kira.internal`)"
+        ),
+    )
+    parser.add_argument(
+        "--no-dns",
+        action="store_true",
+        help="don't start the DNS resolver (kira-dns) on the nodes (with --no-dht)",
+    )
+    parser.add_argument(
         "-l",
         "--log-processing",
         action="store_true",
@@ -219,6 +233,15 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
             f"kira-dht binary '{dht_binary}' not found:"
             " build it with `cargo build` or pass --no-dht"
         )
+    # kira-dns stores the names in the DHT
+    dns_binary: Path | None = (
+        None if args.no_dns or dht_binary is None else args.dns_binary
+    )
+    if dns_binary is not None and not dns_binary.is_file():
+        parser.error(
+            f"kira-dns binary '{dns_binary}' not found:"
+            " build it with `cargo build` or pass --no-dns"
+        )
     if args.seed is not None:
         random.seed(args.seed)
 
@@ -261,6 +284,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         perf=args.flamegraph,
         ip_prefixes=ip_prefixes,
         dht_binary=dht_binary,
+        dns_binary=dns_binary,
         cluster=cluster,
         start_interval=args.start_interval,
         start_batch=args.start_batch,

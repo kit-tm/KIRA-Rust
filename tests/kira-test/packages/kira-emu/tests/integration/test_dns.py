@@ -1,6 +1,6 @@
 """Resolving the names of KIRA nodes (`<name>.kira.internal`) via the DHT.
 
-The namespaces use the DNS resolver of their kirad (`nameserver ::1`) like the
+The namespaces use the DNS resolver of their node (kira-dns, `nameserver ::1`) like the
 host would, so unmodified applications (`getent`, `ping`) resolve the names.
 The namespaces have no IPv4 addresses, so this also shows that it works IPv6-only.
 """
@@ -8,11 +8,10 @@ The namespaces have no IPv4 addresses, so this also shows that it works IPv6-onl
 import random
 import shutil
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from subprocess import run
 
-from kira_emu.emulation.node import control_request
 from kira_emu.emulation.test import KIRATest
 
 NETNS_ETC = Path("/etc/netns")
@@ -36,7 +35,7 @@ SERVICE_CLIENTS = 5
 
 @contextmanager
 def resolver_config(nodes):
-    """Lets the namespaces of the nodes use the DNS resolver of their kirad."""
+    """Lets the namespaces of the nodes use the DNS resolver of their node."""
     created = []
     try:
         for node in nodes:
@@ -71,8 +70,12 @@ def resolve_until(src, name, expected):
     return addrs
 
 
-def test_dns_resolve_node_names(kirad_small_k, kira_topo, conn_helpers, subtests):
-    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
+def test_dns_resolve_node_names(  # noqa: PLR0917
+    kirad_small_k, kira_dht, kira_dns, kira_topo, conn_helpers, subtests
+):
+    test = KIRATest[str](
+        kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht, dns_binary=kira_dns
+    )
     nodes = list(test.topology.nodes)
 
     # Network appears functional
@@ -123,9 +126,13 @@ def test_dns_resolve_node_names(kirad_small_k, kira_topo, conn_helpers, subtests
             assert src.resolve(f"does-not-exist.{src.DNS_ZONE}") == []
 
 
-def test_dns_service_names(kirad_small_k, kira_topo, conn_helpers, subtests):
-    """Several nodes register a service name via the control socket of their kirad."""
-    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
+def test_dns_service_names(  # noqa: PLR0917
+    kirad_small_k, kira_dht, kira_dns, kira_topo, conn_helpers, subtests
+):
+    """Several nodes register a service name with a DNS UPDATE to their resolver."""
+    test = KIRATest[str](
+        kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht, dns_binary=kira_dns
+    )
 
     conn_helpers.checkup_timeout(test, timeout=1)
     conn_helpers.converge(test)
@@ -138,21 +145,15 @@ def test_dns_service_names(kirad_small_k, kira_topo, conn_helpers, subtests):
     nodes = max(components.values(), key=len)
     instances = random.sample(nodes, min(len(nodes), SERVICE_INSTANCES))
     clients = random.sample(nodes, min(len(nodes), SERVICE_CLIENTS))
-    fqdn = f"{SERVICE}.{instances[0].DNS_ZONE}"
+    fqdn = f"{SERVICE}.{instances[0].dns_zone}"
     expected = {node.config.ipv6 for node in instances}
 
-    with resolver_config(list(test.topology.nodes)), ExitStack() as stack:
-        connections = {}
+    with resolver_config(list(test.topology.nodes)):
         for node in instances:
-            sock, response = node.register_name(SERVICE)
-            stack.enter_context(closing(sock))
-            connections[node] = sock
+            response = node.register_name(SERVICE)
             with subtests.test(msg="register", node=str(node)):
-                assert response == {
-                    "response": "name_registered",
-                    "name": fqdn,
-                    "node_ip": str(node.config.ipv6),
-                }
+                assert response.rcode == "NOERROR", response
+                assert response.lease, response
 
         for src in clients:
             with subtests.test(msg="resolve service", src=str(src)):
@@ -161,17 +162,10 @@ def test_dns_service_names(kirad_small_k, kira_topo, conn_helpers, subtests):
                     f"{src} resolved {fqdn} to {addrs}, expected {sorted(expected)}"
                 )
 
-        sock = connections[instances[0]]
+        node = instances[0]
         with subtests.test(msg="invalid name"):
-            response = control_request(
-                sock, {"request": "register_name", "name": "no_service"}
-            )
-            assert response["response"] == "error", response
+            assert node.register_name("no_service").rcode == "REFUSED"
         with subtests.test(msg="deregister"):
-            request = {"request": "deregister_name", "name": fqdn}
-            assert control_request(sock, request) == {
-                "response": "name_deregistered",
-                "name": fqdn,
-            }
-            # only once: the name is no longer registered on this connection
-            assert control_request(sock, request)["response"] == "error"
+            assert node.deregister_name(fqdn).rcode == "NOERROR"
+            # deleting a name that is not registered succeeds as well (RFC 2136)
+            assert node.deregister_name(fqdn).rcode == "NOERROR"
