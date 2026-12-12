@@ -26,7 +26,6 @@ use std::{
         Write,
     },
     num::NonZeroU64,
-    sync::Arc,
 };
 
 use binrw::{
@@ -64,17 +63,6 @@ use kira_r2kad::domain::{
         RouteUpdateActionType,
         ULNReqRspMessage,
         UpdateRouteReq,
-        dht::{
-            FetchErr,
-            FetchReqData,
-            FetchRspData,
-            LHTInput,
-            LHTOutput,
-            StoreErr,
-            StoreOk,
-            StoreReqData,
-            StoreRspData,
-        },
         wire::{
             CommonObjectHeader,
             ProtocolObjectType,
@@ -87,11 +75,6 @@ const HEADER_LEN: usize = 55; // KIRA header size (bytes)
 const ERROR_DEAD_END: u8 = 0x0a;
 const ERROR_SEGMENT_FAILURE: u8 = 0x05;
 const ERROR_ROUTE_FAILURE_WRONGHOP: u8 = 0x0b;
-const STORE_STATUS_CREATED: u8 = 0x00;
-const STORE_STATUS_INSERTED: u8 = 0x01;
-const STORE_STATUS_UPDATED: u8 = 0x02;
-const FETCH_STATUS_OK: u8 = 0x00;
-const FETCH_STATUS_NOT_FOUND: u8 = 0x01;
 
 /// Deserializes a [ProtocolMessage].
 pub fn from_reader<R: Read>(mut reader: R) -> Result<ProtocolMessage, Box<dyn Error>> {
@@ -121,11 +104,6 @@ pub fn from_reader<R: Read>(mut reader: R) -> Result<ProtocolMessage, Box<dyn Er
         ProtocolMessageKind::PathTeardownReq => deserialize_path_teardown_req(header, &mut reader),
 
         ProtocolMessageKind::Error => deserialize_error(header, &mut reader),
-
-        ProtocolMessageKind::StoreReq => deserialize_store_req(header, &mut reader),
-        ProtocolMessageKind::StoreRsp => deserialize_store_rsp(header, &mut reader),
-        ProtocolMessageKind::FetchReq => deserialize_fetch_req(header, &mut reader),
-        ProtocolMessageKind::FetchRsp => deserialize_fetch_rsp(header, &mut reader),
         ProtocolMessageKind::Other(other_kind) => Err(Box::new(IoError::new(
             ErrorKind::Unsupported,
             format!("msg_type {other_kind:#x}, currently not supported by binrw"),
@@ -164,10 +142,6 @@ pub fn serialize<W: Write>(
         ProtocolMessage::PathSetupRsp(req) => serialize_path_setup_rsp(writer, req),
         ProtocolMessage::PathTeardownReq(req) => serialize_path_teardown_req(writer, req),
         ProtocolMessage::Error(req) => serialize_error(writer, req),
-        ProtocolMessage::StoreReq(req) => serialize_store_req(writer, req),
-        ProtocolMessage::StoreRsp(req) => serialize_store_rsp(writer, req),
-        ProtocolMessage::FetchReq(req) => serialize_fetch_req(writer, req),
-        ProtocolMessage::FetchRsp(req) => serialize_fetch_rsp(writer, req),
         /*_ => Err(Box::new(IoError::new(
             ErrorKind::Unsupported,
             "currently not supported by binrw ",
@@ -372,54 +346,6 @@ fn deserialize_path_teardown_req<R: Read>(
     )
 }
 
-fn deserialize_store_req<R: Read>(
-    header: CommonHeader,
-    reader: &mut R,
-) -> Result<ProtocolMessage, Box<dyn Error>> {
-    deserialize_req_rsp_with_payload_data(
-        header,
-        reader,
-        parse_store_req_data_from_bytes,
-        ProtocolMessage::StoreReq,
-    )
-}
-
-fn deserialize_store_rsp<R: Read>(
-    header: CommonHeader,
-    reader: &mut R,
-) -> Result<ProtocolMessage, Box<dyn Error>> {
-    deserialize_req_rsp_with_payload_data(
-        header,
-        reader,
-        parse_store_rsp_data_from_bytes,
-        ProtocolMessage::StoreRsp,
-    )
-}
-
-fn deserialize_fetch_req<R: Read>(
-    header: CommonHeader,
-    reader: &mut R,
-) -> Result<ProtocolMessage, Box<dyn Error>> {
-    deserialize_req_rsp_with_payload_data(
-        header,
-        reader,
-        parse_fetch_req_data_from_bytes,
-        ProtocolMessage::FetchReq,
-    )
-}
-
-fn deserialize_fetch_rsp<R: Read>(
-    header: CommonHeader,
-    reader: &mut R,
-) -> Result<ProtocolMessage, Box<dyn Error>> {
-    deserialize_req_rsp_with_payload_data(
-        header,
-        reader,
-        parse_fetch_rsp_data_from_bytes,
-        ProtocolMessage::FetchRsp,
-    )
-}
-
 fn deserialize_req_rsp_no_data<R: Read, T: std::fmt::Debug, M>(
     header: CommonHeader,
     reader: &mut R,
@@ -443,371 +369,6 @@ where
         not_via: Option::from(parsed.not_via),
         source_route,
     }))
-}
-
-fn deserialize_req_rsp_with_payload_data<R: Read, T: std::fmt::Debug, P, M>(
-    header: CommonHeader,
-    reader: &mut R,
-    parse_data: P,
-    msg_type: M,
-) -> Result<ProtocolMessage, Box<dyn Error>>
-where
-    P: FnOnce(&[u8]) -> Result<T, Box<dyn Error>>,
-    M: FnOnce(ReqRspMessage<T>) -> ProtocolMessage,
-{
-    let payload = read_payload_bytes(&header, reader)?;
-    let parsed = parse_req_rsp_payload_from_bytes(&header, &payload)?;
-    let data = parse_data(&payload)?;
-    let Some(source_route) = parsed.source_route else {
-        return Err(Box::new(IoError::new(
-            ErrorKind::InvalidData,
-            "missing source-route object",
-        )));
-    };
-
-    Ok(msg_type(ReqRspMessage {
-        common_header: header,
-        data,
-        not_via: Option::from(parsed.not_via),
-        source_route,
-    }))
-}
-
-fn parse_store_req_data_from_bytes(
-    payload: &[u8],
-) -> Result<StoreReqData<LHTInput>, Box<dyn Error>> {
-    let mut payload_cursor = binrw::io::Cursor::new(payload);
-    let payload_len = payload.len();
-    let mut payload_consumed = 0;
-
-    while payload_consumed < payload_len {
-        let CommonObjectHeader {
-            object_type,
-            object_length,
-        } = read_common_object_header(&mut payload_cursor)?;
-        let object_length = object_length as usize;
-
-        if payload_consumed + 3 + object_length > payload_len {
-            return Err(Box::new(IoError::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "object length exceeds payload (object length = {}, payload length = {}, consumed = {})",
-                    object_length, payload_len, payload_consumed
-                ),
-            )));
-        }
-        payload_consumed += 3;
-
-        match object_type {
-            ProtocolObjectType::StoreReqData => {
-                if object_length < NodeId::SIZE + 2 {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "store-req-data object too short (length = {}, expected at least {})",
-                            object_length,
-                            NodeId::SIZE + 2
-                        ),
-                    )));
-                }
-
-                let mut handle = [0u8; NodeId::SIZE];
-                payload_cursor.read_exact(&mut handle)?;
-
-                let data_len =
-                    u16::read_options(&mut payload_cursor, binrw::Endian::Big, ())? as usize;
-                let min_len = NodeId::SIZE + 2 + data_len;
-                let max_len = min_len + 8;
-                if object_length != min_len && object_length != max_len {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "invalid store-req-data object length (length = {}, expected = {} or {})",
-                            object_length, min_len, max_len
-                        ),
-                    )));
-                }
-
-                let mut data = vec![0u8; data_len];
-                payload_cursor.read_exact(&mut data)?;
-
-                let last_accessed_ms = if object_length == min_len {
-                    None
-                } else {
-                    let age_ms = u64::read_options(&mut payload_cursor, binrw::Endian::Big, ())?;
-                    Some(Age::from(age_ms))
-                };
-
-                return Ok(StoreReqData {
-                    handle: NodeId::from(handle),
-                    data: Arc::from(data),
-                    last_accessed_ms,
-                });
-            }
-            _ => {
-                payload_cursor.seek(SeekFrom::Current(object_length as i64))?;
-            }
-        }
-
-        payload_consumed += object_length;
-    }
-
-    Err(Box::new(IoError::new(
-        ErrorKind::InvalidData,
-        "missing store-req-data object",
-    )))
-}
-
-fn parse_store_rsp_data_from_bytes(payload: &[u8]) -> Result<StoreRspData, Box<dyn Error>> {
-    let mut payload_cursor = binrw::io::Cursor::new(payload);
-    let payload_len = payload.len();
-    let mut payload_consumed = 0;
-
-    while payload_consumed < payload_len {
-        let CommonObjectHeader {
-            object_type,
-            object_length,
-        } = read_common_object_header(&mut payload_cursor)?;
-        let object_length = object_length as usize;
-
-        if payload_consumed + 3 + object_length > payload_len {
-            return Err(Box::new(IoError::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "object length exceeds payload (object length = {}, payload length = {}, consumed = {})",
-                    object_length, payload_len, payload_consumed
-                ),
-            )));
-        }
-        payload_consumed += 3;
-
-        match object_type {
-            ProtocolObjectType::StoreRspData => {
-                if object_length != 1 {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "store-rsp-data object must be exactly 1 byte (length = {})",
-                            object_length
-                        ),
-                    )));
-                }
-
-                let status = u8::read_options(&mut payload_cursor, binrw::Endian::Big, ())?;
-                let status = match status {
-                    STORE_STATUS_CREATED => Ok(StoreOk::Created),
-                    STORE_STATUS_INSERTED => Ok(StoreOk::Inserted),
-                    STORE_STATUS_UPDATED => Ok(StoreOk::Updated),
-                    other => {
-                        return Err(Box::new(IoError::new(
-                            ErrorKind::InvalidData,
-                            format!("invalid store-rsp status: {other:#x}"),
-                        )));
-                    }
-                };
-
-                return Ok(StoreRspData { status });
-            }
-            _ => {
-                payload_cursor.seek(SeekFrom::Current(object_length as i64))?;
-            }
-        }
-
-        payload_consumed += object_length;
-    }
-
-    Err(Box::new(IoError::new(
-        ErrorKind::InvalidData,
-        "missing store-rsp-data object",
-    )))
-}
-
-fn parse_fetch_req_data_from_bytes(payload: &[u8]) -> Result<FetchReqData, Box<dyn Error>> {
-    let mut payload_cursor = binrw::io::Cursor::new(payload);
-    let payload_len = payload.len();
-    let mut payload_consumed = 0;
-
-    while payload_consumed < payload_len {
-        let CommonObjectHeader {
-            object_type,
-            object_length,
-        } = read_common_object_header(&mut payload_cursor)?;
-        let object_length = object_length as usize;
-
-        if payload_consumed + 3 + object_length > payload_len {
-            return Err(Box::new(IoError::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "object length exceeds payload (object length = {}, payload length = {}, consumed = {})",
-                    object_length, payload_len, payload_consumed
-                ),
-            )));
-        }
-        payload_consumed += 3;
-
-        match object_type {
-            ProtocolObjectType::FetchReqData => {
-                if object_length != NodeId::SIZE {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "fetch-req-data object has invalid length (length = {}, expected = {})",
-                            object_length,
-                            NodeId::SIZE
-                        ),
-                    )));
-                }
-
-                let mut handle = [0u8; NodeId::SIZE];
-                payload_cursor.read_exact(&mut handle)?;
-
-                return Ok(FetchReqData {
-                    handle: NodeId::from(handle),
-                });
-            }
-            _ => {
-                payload_cursor.seek(SeekFrom::Current(object_length as i64))?;
-            }
-        }
-
-        payload_consumed += object_length;
-    }
-
-    Err(Box::new(IoError::new(
-        ErrorKind::InvalidData,
-        "missing fetch-req-data object",
-    )))
-}
-
-fn parse_fetch_rsp_data_from_bytes(
-    payload: &[u8],
-) -> Result<FetchRspData<LHTOutput>, Box<dyn Error>> {
-    let mut payload_cursor = binrw::io::Cursor::new(payload);
-    let payload_len = payload.len();
-    let mut payload_consumed = 0;
-
-    while payload_consumed < payload_len {
-        let CommonObjectHeader {
-            object_type,
-            object_length,
-        } = read_common_object_header(&mut payload_cursor)?;
-        let object_length = object_length as usize;
-
-        if payload_consumed + 3 + object_length > payload_len {
-            return Err(Box::new(IoError::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "object length exceeds payload (object length = {}, payload length = {}, consumed = {})",
-                    object_length, payload_len, payload_consumed
-                ),
-            )));
-        }
-        payload_consumed += 3;
-
-        match object_type {
-            ProtocolObjectType::FetchRspData => {
-                if object_length < 1 {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "fetch-rsp-data object too short (length = {}, expected at least 1)",
-                            object_length
-                        ),
-                    )));
-                }
-
-                let status = u8::read_options(&mut payload_cursor, binrw::Endian::Big, ())?;
-
-                match status {
-                    FETCH_STATUS_NOT_FOUND => {
-                        if object_length != 1 {
-                            return Err(Box::new(IoError::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "fetch-rsp not-found object must be exactly 1 byte (length = {})",
-                                    object_length
-                                ),
-                            )));
-                        }
-                        return Ok(FetchRspData {
-                            data: Err(FetchErr::NotFoundErr),
-                        });
-                    }
-                    FETCH_STATUS_OK => {
-                        if object_length < 3 {
-                            return Err(Box::new(IoError::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "fetch-rsp ok object too short (length = {}, expected at least 3)",
-                                    object_length
-                                ),
-                            )));
-                        }
-
-                        let entry_count =
-                            u16::read_options(&mut payload_cursor, binrw::Endian::Big, ())?
-                                as usize;
-
-                        let mut consumed_inside = 1 + 2;
-                        let mut entries = Vec::with_capacity(entry_count);
-
-                        for _ in 0..entry_count {
-                            let entry_len =
-                                u16::read_options(&mut payload_cursor, binrw::Endian::Big, ())?
-                                    as usize;
-                            consumed_inside += 2;
-
-                            if consumed_inside + entry_len > object_length {
-                                return Err(Box::new(IoError::new(
-                                    ErrorKind::InvalidData,
-                                    format!(
-                                        "fetch-rsp entry exceeds object length (entry length = {}, object length = {})",
-                                        entry_len, object_length
-                                    ),
-                                )));
-                            }
-
-                            let mut item = vec![0u8; entry_len];
-                            payload_cursor.read_exact(&mut item)?;
-                            consumed_inside += entry_len;
-                            entries.push(Arc::from(item));
-                        }
-
-                        if consumed_inside != object_length {
-                            return Err(Box::new(IoError::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "fetch-rsp-data object has trailing bytes (length = {}, consumed = {})",
-                                    object_length, consumed_inside
-                                ),
-                            )));
-                        }
-
-                        return Ok(FetchRspData { data: Ok(entries) });
-                    }
-                    other => {
-                        return Err(Box::new(IoError::new(
-                            ErrorKind::InvalidData,
-                            format!("invalid fetch-rsp status: {other:#x}"),
-                        )));
-                    }
-                }
-            }
-            _ => {
-                payload_cursor.seek(SeekFrom::Current(object_length as i64))?;
-            }
-        }
-
-        payload_consumed += object_length;
-    }
-
-    Err(Box::new(IoError::new(
-        ErrorKind::InvalidData,
-        format!(
-            "missing fetch-rsp-data object (consumed = {})",
-            payload_consumed
-        ),
-    )))
 }
 
 fn deserialize_uln_disc_rsp<R: Read>(
@@ -1229,10 +790,6 @@ fn parse_req_rsp_payload_from_bytes(
             }
             ProtocolObjectType::RTableUpdateInfo
             | ProtocolObjectType::ErrorData
-            | ProtocolObjectType::StoreReqData
-            | ProtocolObjectType::StoreRspData
-            | ProtocolObjectType::FetchReqData
-            | ProtocolObjectType::FetchRspData
             | ProtocolObjectType::Other(_)
             | _ => {
                 payload_cursor.seek(SeekFrom::Current(object_length as i64))?;
@@ -1349,34 +906,6 @@ fn write_error_data<W: Write>(writer: &mut W, data: &ErrorData) -> Result<usize,
     }
 }
 
-fn serialize_store_req<W: Write>(
-    writer: W,
-    req: &ReqRspMessage<StoreReqData<LHTInput>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    serialize_req_rsp_with_data_obj(writer, req, write_store_req_data_object)
-}
-
-fn serialize_store_rsp<W: Write>(
-    writer: W,
-    req: &ReqRspMessage<StoreRspData>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    serialize_req_rsp_with_data_obj(writer, req, write_store_rsp_data_object)
-}
-
-fn serialize_fetch_req<W: Write>(
-    writer: W,
-    req: &ReqRspMessage<FetchReqData>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    serialize_req_rsp_with_data_obj(writer, req, write_fetch_req_data_object)
-}
-
-fn serialize_fetch_rsp<W: Write>(
-    writer: W,
-    req: &ReqRspMessage<FetchRspData<LHTOutput>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    serialize_req_rsp_with_data_obj(writer, req, write_fetch_rsp_data_object)
-}
-
 fn serialize_req_rsp_no_data<W: Write, T: std::fmt::Debug>(
     mut writer: W,
     req: &ReqRspMessage<T>,
@@ -1387,153 +916,6 @@ fn serialize_req_rsp_no_data<W: Write, T: std::fmt::Debug>(
     write_notvialist_object(&mut payload, &req.not_via)?;
 
     write_header_and_payload(&mut writer, &req.common_header, &payload)
-}
-
-fn serialize_req_rsp_with_data_obj<W: Write, T: std::fmt::Debug, F>(
-    mut writer: W,
-    req: &ReqRspMessage<T>,
-    write_data_object: F,
-) -> Result<(), Box<dyn Error + Send + Sync>>
-where
-    F: FnOnce(&mut Vec<u8>, &T) -> Result<usize, IoError>,
-{
-    let mut payload = Vec::new();
-
-    write_source_route_object(&mut payload, &req.source_route)?;
-    write_notvialist_object(&mut payload, &req.not_via)?;
-    write_data_object(&mut payload, &req.data)?;
-
-    write_header_and_payload(&mut writer, &req.common_header, &payload)
-}
-
-fn write_store_req_data_object<W: Write>(
-    writer: &mut W,
-    data: &StoreReqData<LHTInput>,
-) -> Result<usize, IoError> {
-    let data_len = data.data.len();
-    if data_len > u16::MAX as usize {
-        return Err(IoError::new(
-            ErrorKind::InvalidInput,
-            format!("store data too large: {data_len}"),
-        ));
-    }
-
-    let age_len = data.last_accessed_ms.map_or(0, |_| 8);
-    let object_length = NodeId::SIZE + 2 + data_len + age_len;
-    write_common_object_header(
-        writer,
-        CommonObjectHeader::new(ProtocolObjectType::StoreReqData, object_length as u16),
-    )?;
-
-    writer.write_all(&data.handle.to_be_bytes())?;
-    writer.write_all(&(data_len as u16).to_be_bytes())?;
-    writer.write_all(&data.data)?;
-
-    if let Some(age) = data.last_accessed_ms {
-        let age_ms = u64::try_from(std::time::Duration::from(age).as_millis()).map_err(|_| {
-            IoError::new(
-                ErrorKind::InvalidInput,
-                "last_accessed_ms overflowed u64 milliseconds",
-            )
-        })?;
-        writer.write_all(&age_ms.to_be_bytes())?;
-    }
-
-    Ok(3 + object_length)
-}
-
-fn write_store_rsp_data_object<W: Write>(
-    writer: &mut W,
-    data: &StoreRspData,
-) -> Result<usize, IoError> {
-    write_common_object_header(
-        writer,
-        CommonObjectHeader::new(ProtocolObjectType::StoreRspData, 1),
-    )?;
-
-    let status = match &data.status {
-        Ok(StoreOk::Created) => STORE_STATUS_CREATED,
-        Ok(StoreOk::Inserted) => STORE_STATUS_INSERTED,
-        Ok(StoreOk::Updated) => STORE_STATUS_UPDATED,
-        Err(StoreErr::UnexpectedError(msg)) => {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                format!("Cannot serialize StoreErr: {msg}"),
-            ));
-        }
-    };
-    writer.write_all(&[status])?;
-
-    Ok(4)
-}
-
-fn write_fetch_req_data_object<W: Write>(
-    writer: &mut W,
-    data: &FetchReqData,
-) -> Result<usize, IoError> {
-    write_common_object_header(
-        writer,
-        CommonObjectHeader::new(ProtocolObjectType::FetchReqData, NodeId::SIZE as u16),
-    )?;
-    writer.write_all(&data.handle.to_be_bytes())?;
-    Ok(3 + NodeId::SIZE)
-}
-
-fn write_fetch_rsp_data_object<W: Write>(
-    writer: &mut W,
-    data: &FetchRspData<LHTOutput>,
-) -> Result<usize, IoError> {
-    match &data.data {
-        Ok(values) => {
-            if values.len() > u16::MAX as usize {
-                return Err(IoError::new(
-                    ErrorKind::InvalidInput,
-                    format!("too many fetch values: {}", values.len()),
-                ));
-            }
-
-            let mut values_len = 0usize;
-            for value in values {
-                if value.len() > u16::MAX as usize {
-                    return Err(IoError::new(
-                        ErrorKind::InvalidInput,
-                        format!("fetch value too large: {}", value.len()),
-                    ));
-                }
-                values_len += 2 + value.len();
-            }
-
-            let object_length = 1 + 2 + values_len;
-            if object_length > u16::MAX as usize {
-                return Err(IoError::new(
-                    ErrorKind::InvalidInput,
-                    format!("fetch response too large: {object_length}"),
-                ));
-            }
-
-            write_common_object_header(
-                writer,
-                CommonObjectHeader::new(ProtocolObjectType::FetchRspData, object_length as u16),
-            )?;
-
-            writer.write_all(&[FETCH_STATUS_OK])?;
-            writer.write_all(&(values.len() as u16).to_be_bytes())?;
-            for value in values {
-                writer.write_all(&(value.len() as u16).to_be_bytes())?;
-                writer.write_all(value)?;
-            }
-
-            Ok(3 + object_length)
-        }
-        Err(FetchErr::NotFoundErr) => {
-            write_common_object_header(
-                writer,
-                CommonObjectHeader::new(ProtocolObjectType::FetchRspData, 1),
-            )?;
-            writer.write_all(&[FETCH_STATUS_NOT_FOUND])?;
-            Ok(4)
-        }
-    }
 }
 
 fn write_header_and_payload<W: Write>(

@@ -91,7 +91,7 @@ __Should we introduce a "max entries" setting a root node can hold?__
 
 # Parity with the Existing Module
 
-The existing module (`kira-r2kad/src/use_cases/distributed_hash_table*.rs`) is not a design basis.
+The previous module (`kira-r2kad/src/use_cases/distributed_hash_table*.rs`, removed) was not a design basis.
 Its features are covered as follows.
 
 ## Covered Features
@@ -106,7 +106,7 @@ Its features are covered as follows.
 * Periodic republish with suppression window: [DHT-18](#dht-18-periodic-restore).
 * Expiry with periodic cleanup and jitter: [DHT-21](#dht-21-expiry).
 * Error classes (`Isolated`, `Timeout`, `NotFound`, …): [APP-7](#app-7-errors).
-* Local table dump (`/dht/_dev/local-hashtable`): [APP-8](#app-8-diagnostics).
+* Local table dump (formerly REST `/dht/_dev/local-hashtable`): [APP-8](#app-8-diagnostics).
 
 ## Intentional Behaviour Changes
 

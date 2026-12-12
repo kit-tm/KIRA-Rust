@@ -8,8 +8,6 @@ use serde::{
 #[cfg(feature = "swagger_doc")]
 use utoipa::ToSchema;
 
-pub mod dht;
-
 #[derive(Clone, Serialize, Deserialize, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(feature = "swagger_doc", derive(ToSchema))]
 pub struct NodeId {

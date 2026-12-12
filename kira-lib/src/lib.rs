@@ -38,7 +38,6 @@
 pub mod api;
 #[cfg(feature = "control-socket")]
 pub mod control;
-pub mod dht;
 pub mod domain;
 pub mod format;
 pub mod io;

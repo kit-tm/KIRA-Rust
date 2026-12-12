@@ -20,10 +20,6 @@ const PROTOCOL_MSG_KIND_ERROR: u8 = 0x70;
 const PROTOCOL_MSG_KIND_PATH_SETUP_REQ: u8 = 0x81;
 const PROTOCOL_MSG_KIND_PATH_SETUP_RSP: u8 = 0x82;
 const PROTOCOL_MSG_KIND_PATH_TEARDOWN_REQ: u8 = 0x83;
-const PROTOCOL_MSG_KIND_STORE_REQ: u8 = 0xa1;
-const PROTOCOL_MSG_KIND_STORE_RSP: u8 = 0xa2;
-const PROTOCOL_MSG_KIND_FETCH_REQ: u8 = 0xa3;
-const PROTOCOL_MSG_KIND_FETCH_RSP: u8 = 0xa4;
 
 /// Enumeration containing all supported KIRA protocol messages kinds.
 #[derive(Debug, Display, PartialEq, Eq, Clone, Copy, Hash)]
@@ -53,10 +49,6 @@ pub enum ProtocolMessageKind {
     PathSetupReq,
     PathSetupRsp,
     PathTeardownReq,
-    StoreReq,
-    StoreRsp,
-    FetchReq,
-    FetchRsp,
     Other(u8),
 }
 
@@ -77,10 +69,6 @@ impl From<u8> for ProtocolMessageKind {
             PROTOCOL_MSG_KIND_PATH_SETUP_REQ => ProtocolMessageKind::PathSetupReq,
             PROTOCOL_MSG_KIND_PATH_SETUP_RSP => ProtocolMessageKind::PathSetupRsp,
             PROTOCOL_MSG_KIND_PATH_TEARDOWN_REQ => ProtocolMessageKind::PathTeardownReq,
-            PROTOCOL_MSG_KIND_STORE_REQ => ProtocolMessageKind::StoreReq,
-            PROTOCOL_MSG_KIND_STORE_RSP => ProtocolMessageKind::StoreRsp,
-            PROTOCOL_MSG_KIND_FETCH_REQ => ProtocolMessageKind::FetchReq,
-            PROTOCOL_MSG_KIND_FETCH_RSP => ProtocolMessageKind::FetchRsp,
             other => ProtocolMessageKind::Other(other),
         }
     }
@@ -103,10 +91,6 @@ impl From<ProtocolMessageKind> for u8 {
             ProtocolMessageKind::PathSetupReq => PROTOCOL_MSG_KIND_PATH_SETUP_REQ,
             ProtocolMessageKind::PathSetupRsp => PROTOCOL_MSG_KIND_PATH_SETUP_RSP,
             ProtocolMessageKind::PathTeardownReq => PROTOCOL_MSG_KIND_PATH_TEARDOWN_REQ,
-            ProtocolMessageKind::StoreReq => PROTOCOL_MSG_KIND_STORE_REQ,
-            ProtocolMessageKind::StoreRsp => PROTOCOL_MSG_KIND_STORE_RSP,
-            ProtocolMessageKind::FetchReq => PROTOCOL_MSG_KIND_FETCH_REQ,
-            ProtocolMessageKind::FetchRsp => PROTOCOL_MSG_KIND_FETCH_RSP,
             ProtocolMessageKind::Other(other) => other,
         }
     }
@@ -133,10 +117,6 @@ mod tests {
         assert_eq!(u8::from(ProtocolMessageKind::PathSetupReq), 0x81);
         assert_eq!(u8::from(ProtocolMessageKind::PathSetupRsp), 0x82);
         assert_eq!(u8::from(ProtocolMessageKind::PathTeardownReq), 0x83);
-        assert_eq!(u8::from(ProtocolMessageKind::StoreReq), 0xa1);
-        assert_eq!(u8::from(ProtocolMessageKind::StoreRsp), 0xa2);
-        assert_eq!(u8::from(ProtocolMessageKind::FetchReq), 0xa3);
-        assert_eq!(u8::from(ProtocolMessageKind::FetchRsp), 0xa4);
     }
 
     #[test]
@@ -156,10 +136,6 @@ mod tests {
             ProtocolMessageKind::PathSetupReq,
             ProtocolMessageKind::PathSetupRsp,
             ProtocolMessageKind::PathTeardownReq,
-            ProtocolMessageKind::StoreReq,
-            ProtocolMessageKind::StoreRsp,
-            ProtocolMessageKind::FetchReq,
-            ProtocolMessageKind::FetchRsp,
             ProtocolMessageKind::Other(0x99),
         ];
 

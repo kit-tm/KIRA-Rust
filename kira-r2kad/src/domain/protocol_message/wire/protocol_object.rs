@@ -5,10 +5,6 @@ const PROTOCOL_OBJECT_TYPE_RTABLE_REQUEST: u8 = 0x04;
 const PROTOCOL_OBJECT_TYPE_RTABLE: u8 = 0x05;
 const PROTOCOL_OBJECT_TYPE_RTABLE_UPDATE_INFO: u8 = 0x06;
 const PROTOCOL_OBJECT_TYPE_ERROR_DATA: u8 = 0x07;
-const PROTOCOL_OBJECT_TYPE_STORE_REQ_DATA: u8 = 0x80;
-const PROTOCOL_OBJECT_TYPE_STORE_RSP_DATA: u8 = 0x81;
-const PROTOCOL_OBJECT_TYPE_FETCH_REQ_DATA: u8 = 0x82;
-const PROTOCOL_OBJECT_TYPE_FETCH_RSP_DATA: u8 = 0x83;
 
 /// Object types for protocol message payload objects.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -26,10 +22,6 @@ pub enum ProtocolObjectType {
     RTable,
     RTableUpdateInfo,
     ErrorData,
-    StoreReqData,
-    StoreRspData,
-    FetchReqData,
-    FetchRspData,
     Other(u8),
 }
 
@@ -43,10 +35,6 @@ impl From<u8> for ProtocolObjectType {
             PROTOCOL_OBJECT_TYPE_RTABLE => Self::RTable,
             PROTOCOL_OBJECT_TYPE_RTABLE_UPDATE_INFO => Self::RTableUpdateInfo,
             PROTOCOL_OBJECT_TYPE_ERROR_DATA => Self::ErrorData,
-            PROTOCOL_OBJECT_TYPE_STORE_REQ_DATA => Self::StoreReqData,
-            PROTOCOL_OBJECT_TYPE_STORE_RSP_DATA => Self::StoreRspData,
-            PROTOCOL_OBJECT_TYPE_FETCH_REQ_DATA => Self::FetchReqData,
-            PROTOCOL_OBJECT_TYPE_FETCH_RSP_DATA => Self::FetchRspData,
             _ => Self::Other(value),
         }
     }
@@ -62,10 +50,6 @@ impl From<ProtocolObjectType> for u8 {
             ProtocolObjectType::RTable => PROTOCOL_OBJECT_TYPE_RTABLE,
             ProtocolObjectType::RTableUpdateInfo => PROTOCOL_OBJECT_TYPE_RTABLE_UPDATE_INFO,
             ProtocolObjectType::ErrorData => PROTOCOL_OBJECT_TYPE_ERROR_DATA,
-            ProtocolObjectType::StoreReqData => PROTOCOL_OBJECT_TYPE_STORE_REQ_DATA,
-            ProtocolObjectType::StoreRspData => PROTOCOL_OBJECT_TYPE_STORE_RSP_DATA,
-            ProtocolObjectType::FetchReqData => PROTOCOL_OBJECT_TYPE_FETCH_REQ_DATA,
-            ProtocolObjectType::FetchRspData => PROTOCOL_OBJECT_TYPE_FETCH_RSP_DATA,
             ProtocolObjectType::Other(object_type) => object_type,
         }
     }

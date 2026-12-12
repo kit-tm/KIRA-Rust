@@ -23,22 +23,11 @@ use crate::domain::{
     SourceRoute,
     StateSeqNr,
     node_degree_from_wire,
-    protocol_message::dht::{
-        LHTInput,
-        LHTOutput,
-    },
 };
 
-pub mod dht;
 pub mod wire;
 #[doc(inline)]
 pub use self::{
-    dht::{
-        FetchReqData,
-        FetchRspData,
-        StoreReqData,
-        StoreRspData,
-    },
     wire::WireFormatMessage,
     wire::{
         CommonHeader,
@@ -104,10 +93,6 @@ pub enum ProtocolMessage {
     // TODO: add Rsp for Setup and Teardown and handle them accordingly
     UpdateRouteReq(UpdateRouteReq),
     Error(ReqRspMessage<ErrorData>),
-    StoreReq(ReqRspMessage<StoreReqData<LHTInput>>),
-    StoreRsp(ReqRspMessage<StoreRspData>),
-    FetchReq(ReqRspMessage<FetchReqData>),
-    FetchRsp(ReqRspMessage<FetchRspData<LHTOutput>>),
 }
 
 impl ProtocolMessage {
@@ -125,10 +110,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => Some(&mut req.source_route),
             Self::PathTeardownReq(req) => Some(&mut req.source_route),
             Self::UpdateRouteReq(req) => Some(&mut req.source_route),
-            Self::StoreReq(req) => Some(&mut req.source_route),
-            Self::StoreRsp(req) => Some(&mut req.source_route),
-            Self::FetchReq(req) => Some(&mut req.source_route),
-            Self::FetchRsp(req) => Some(&mut req.source_route),
         }
     }
 
@@ -146,10 +127,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => Some(&req.source_route),
             Self::PathTeardownReq(req) => Some(&req.source_route),
             Self::UpdateRouteReq(req) => Some(&req.source_route),
-            Self::StoreReq(req) => Some(&req.source_route),
-            Self::StoreRsp(req) => Some(&req.source_route),
-            Self::FetchReq(req) => Some(&req.source_route),
-            Self::FetchRsp(req) => Some(&req.source_route),
         }
     }
 
@@ -170,10 +147,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => Some(req.destination()),
             Self::PathTeardownReq(req) => Some(req.destination()),
             Self::UpdateRouteReq(req) => Some(req.source_route.destination()),
-            Self::StoreReq(req) => Some(req.destination()),
-            Self::StoreRsp(req) => Some(req.destination()),
-            Self::FetchReq(req) => Some(req.destination()),
-            Self::FetchRsp(req) => Some(req.destination()),
         }
     }
 
@@ -193,10 +166,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => Some(req.common_header.msg_id()),
             Self::PathTeardownReq(req) => Some(req.common_header.msg_id()),
             Self::UpdateRouteReq(_) => None,
-            Self::StoreReq(req) => Some(req.common_header.msg_id()),
-            Self::StoreRsp(req) => Some(req.common_header.msg_id()),
-            Self::FetchReq(req) => Some(req.common_header.msg_id()),
-            Self::FetchRsp(req) => Some(req.common_header.msg_id()),
         }
     }
 
@@ -228,10 +197,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => req.source(),
             Self::PathTeardownReq(req) => req.source(),
             Self::UpdateRouteReq(req) => req.source_route.source(),
-            ProtocolMessage::StoreReq(req) => req.source(),
-            ProtocolMessage::StoreRsp(req) => req.source(),
-            ProtocolMessage::FetchReq(req) => req.source(),
-            ProtocolMessage::FetchRsp(req) => req.source(),
         }
     }
 
@@ -252,10 +217,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => req.common_header(),
             Self::PathTeardownReq(req) => req.common_header(),
             Self::UpdateRouteReq(req) => req.common_header(),
-            Self::StoreReq(req) => req.common_header(),
-            Self::StoreRsp(req) => req.common_header(),
-            Self::FetchReq(req) => req.common_header(),
-            Self::FetchRsp(req) => req.common_header(),
         }
     }
 
@@ -288,10 +249,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => req.common_header().state_seq_num(),
             Self::PathTeardownReq(req) => req.common_header().state_seq_num(),
             Self::UpdateRouteReq(req) => req.common_header().state_seq_num(),
-            ProtocolMessage::StoreReq(req) => req.common_header().state_seq_num(),
-            ProtocolMessage::StoreRsp(req) => req.common_header().state_seq_num(),
-            ProtocolMessage::FetchReq(req) => req.common_header().state_seq_num(),
-            ProtocolMessage::FetchRsp(req) => req.common_header().state_seq_num(),
         }
     }
 
@@ -309,10 +266,6 @@ impl ProtocolMessage {
             Self::PathSetupRsp(req) => req.not_via.as_ref(),
             Self::PathTeardownReq(req) => req.not_via.as_ref(),
             Self::UpdateRouteReq(req) => req.not_via.as_ref(),
-            Self::StoreReq(req) => req.not_via.as_ref(),
-            Self::StoreRsp(req) => req.not_via.as_ref(),
-            Self::FetchReq(req) => req.not_via.as_ref(),
-            Self::FetchRsp(req) => req.not_via.as_ref(),
         }
     }
 
@@ -360,10 +313,6 @@ impl ProtocolMessage {
             Self::PathTeardownReq(_) => ProtocolMessageKind::PathTeardownReq,
             Self::UpdateRouteReq(_) => ProtocolMessageKind::UpdateRouteReq,
             Self::Error(_) => ProtocolMessageKind::Error,
-            Self::StoreReq(_) => ProtocolMessageKind::StoreReq,
-            Self::StoreRsp(_) => ProtocolMessageKind::StoreRsp,
-            Self::FetchReq(_) => ProtocolMessageKind::FetchReq,
-            Self::FetchRsp(_) => ProtocolMessageKind::FetchRsp,
         }
     }
 }
@@ -457,10 +406,6 @@ impl WireFormatMessage for ProtocolMessage {
             Self::PathSetupRsp(req) => &req.common_header,
             Self::PathTeardownReq(req) => &req.common_header,
             Self::UpdateRouteReq(req) => &req.common_header,
-            Self::StoreReq(req) => &req.common_header,
-            Self::StoreRsp(req) => &req.common_header,
-            Self::FetchReq(req) => &req.common_header,
-            Self::FetchRsp(req) => &req.common_header,
         }
     }
 
@@ -480,10 +425,6 @@ impl WireFormatMessage for ProtocolMessage {
             Self::PathSetupRsp(req) => req.common_header_mut(),
             Self::PathTeardownReq(req) => req.common_header_mut(),
             Self::UpdateRouteReq(req) => req.common_header_mut(),
-            Self::StoreReq(req) => req.common_header_mut(),
-            Self::StoreRsp(req) => req.common_header_mut(),
-            Self::FetchReq(req) => req.common_header_mut(),
-            Self::FetchRsp(req) => req.common_header_mut(),
         }
     }
 }

@@ -11,7 +11,6 @@ use std::{
 };
 
 use kira_r2kad::domain::{
-    IpPrefixes,
     NodeId,
     ProtocolMessageKind,
 };
@@ -49,7 +48,6 @@ pub struct UdpReceiver {
     excluded_interfaces: HashSet<InterfaceId>,
     root_id: NodeId,
     stats: Arc<MessageStats>,
-    ip_prefixes: IpPrefixes,
 }
 
 impl Clone for UdpReceiver {
@@ -63,7 +61,6 @@ impl Clone for UdpReceiver {
             excluded_interfaces: self.excluded_interfaces.clone(),
             root_id: self.root_id,
             stats: Arc::clone(&self.stats),
-            ip_prefixes: self.ip_prefixes,
         }
     }
 }
@@ -77,7 +74,6 @@ impl UdpReceiver {
         excluded_interfaces: HashSet<InterfaceId>,
         root_id: NodeId,
         stats: Arc<MessageStats>,
-        ip_prefixes: IpPrefixes,
     ) -> Self {
         // processing may lag behind receiving under load
         if let Err(err) = super::timestamp::enable(&socket) {
@@ -97,26 +93,7 @@ impl UdpReceiver {
             excluded_interfaces,
             root_id,
             stats,
-            ip_prefixes,
         }
-    }
-
-    /// Accepts a DHT message another node sent to the NodeIP of this node via the forwarding
-    /// tier, returning the sender.
-    fn node_ip_message(
-        &self,
-        source: &std::net::Ipv6Addr,
-        message: &ProtocolMessage,
-    ) -> Option<NodeId> {
-        let sender = self.ip_prefixes.node_id(source)?;
-        let dht_message = matches!(
-            message.kind(),
-            ProtocolMessageKind::StoreReq
-                | ProtocolMessageKind::StoreRsp
-                | ProtocolMessageKind::FetchReq
-                | ProtocolMessageKind::FetchRsp
-        );
-        (dht_message && sender != self.root_id).then_some(sender)
     }
 
     fn deserialize(&self, buffer: &[u8], received_at: Instant) -> Option<ProtocolMessage> {
@@ -167,19 +144,11 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
             };
 
             let Some(interface_id) = NonZeroU32::new(received_from.scope_id()) else {
-                // not from a link-local address: only DHT messages to the NodeIP of this node
-                if self.ip_prefixes.node_id(received_from.ip()).is_some()
-                    && let Some(message) =
-                        self.deserialize(&self.buffer[..received_bytes], received_at)
-                    && let Some(sender) = self.node_ip_message(received_from.ip(), &message)
-                {
-                    self.stats.record_rx(message.kind(), received_bytes);
-                    return Some(Ok((message, MessageSource::NodeIp(sender), received_at)));
-                }
+                // non-link-local or loopback interface
                 tracing::trace!(
                     target: "message_receiver",
                     source = %received_from,
-                    reason = "Ignoring message from a non-link-local address that isn't a DHT message from a NodeIP",
+                    reason = "Ignoring message from a non-link-local address",
                     "Dropping message",
                 );
                 continue;
@@ -246,11 +215,7 @@ impl AsyncProtocolMessageReceiver for UdpReceiver {
                 }
             };
 
-            return Some(Ok((
-                message,
-                MessageSource::UnderlayNeighbor(ulnid),
-                received_at,
-            )));
+            return Some(Ok((message, ulnid, received_at)));
         }
     }
 }

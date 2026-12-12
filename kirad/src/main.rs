@@ -368,7 +368,6 @@ async fn main() {
         handle.clone(),
         excluded_interfaces,
         root_id,
-        ip_prefixes,
     )
     .await
     .expect("socket creation failed");

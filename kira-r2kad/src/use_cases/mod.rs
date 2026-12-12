@@ -12,36 +12,25 @@ use derive_more::derive::{
 };
 use tokio::sync::mpsc; // use tokio::sync::oneshot;
 
-use crate::{
-    domain::{
-        Contact,
-        NodeId,
-        Nonce,
-        ProtocolMessage,
-        SafeStateSeqNr,
-        UnderlayNeighborSource,
-        UnderlayNeighborUpdate,
-        control::{
-            ControlEvent,
-            KeyRouteView,
-            RoutingTableView,
-        },
-        protocol_message::{
-            FindNodeReqData,
-            dht::{
-                LHTInput,
-                LHTOutput,
-            },
-        },
+use crate::domain::{
+    Contact,
+    NodeId,
+    Nonce,
+    ProtocolMessage,
+    SafeStateSeqNr,
+    UnderlayNeighborSource,
+    UnderlayNeighborUpdate,
+    control::{
+        ControlEvent,
+        KeyRouteView,
+        RoutingTableView,
     },
-    use_cases::inject_messages::InjectionResult,
+    protocol_message::FindNodeReqData,
 };
 
 pub mod control_interface;
 pub mod derive_fwd_table_entries;
 pub mod derive_key_routing_entries;
-pub mod distributed_hash_table;
-pub mod distributed_hash_table_injector;
 pub mod explicit_path_management;
 pub mod failure_handling;
 pub mod forward_protocol_message;
@@ -60,22 +49,10 @@ pub use crate::context::UseCaseContext;
 #[doc(inline)]
 pub use crate::runtime::UseCaseRuntime;
 
-/// Callback used to message back an [InjectionResult] to an injector.
-///
-/// This callback channel is usually used if a [ReqRspMessage](crate::domain::protocol_message::ReqRspMessage) is injected
-/// into the network return the respective response message.
-pub type OneshotInjectMessageCallback = mpsc::UnboundedSender<InjectionResult>; // TODO: change back to oneshot after we figured out how to eliminate the need of deriving clone
-
 /// Enumeration representing all events a [UseCase] can handle.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseCaseEvent {
     Message(ProtocolMessage, UnderlayNeighborSource),
-    /// A message the node with the [NodeId] sent to the NodeIP of
-    /// this node via the forwarding tier, e.g., a DHT request from the previous overlay hop.
-    ///
-    /// It didn't come from an underlay neighbor: its source route carries no information
-    /// about paths and isn't followed any further.
-    NodeIpMessage(ProtocolMessage, crate::domain::NodeId),
     Timer(TimerId),
     Contact(Box<ContactEvent>),
     Vicinity(VicinityEvent),
@@ -88,40 +65,13 @@ pub enum UseCaseEvent {
 }
 
 /// Protocol message data to inject into the network.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InjectionMessageData {
     FindNode(FindNodeReqData, NodeId),
-    Store(StoreInjectData<LHTInput>, OneshotInjectMessageCallback),
-    Fetch(FetchInjectData, OneshotInjectMessageCallback),
-}
-
-impl PartialEq for InjectionMessageData {
-    fn eq(&self, other: &Self) -> bool {
-        match self {
-            Self::FindNode(data, target) => {
-                if let Self::FindNode(other_data, other_target) = other {
-                    return data == other_data && target == other_target;
-                }
-            }
-            Self::Store(data, sender) => {
-                if let Self::Store(other_data, other_sender) = other {
-                    return data == other_data && sender.same_channel(other_sender);
-                }
-            }
-            Self::Fetch(data, sender) => {
-                if let Self::Fetch(other_data, other_sender) = other {
-                    return data == other_data && sender.same_channel(other_sender);
-                }
-            }
-        }
-
-        false
-    }
 }
 
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
-    LocalHashTable(mpsc::UnboundedSender<Vec<(NodeId, LHTOutput)>>),
     ULNTable(mpsc::UnboundedSender<String>),
     RoutingTable(mpsc::UnboundedSender<String>),
     VicinityGraph(mpsc::UnboundedSender<String>),
@@ -139,11 +89,6 @@ pub enum ApiEvent {
 impl PartialEq for ApiEvent {
     fn eq(&self, other: &Self) -> bool {
         match self {
-            ApiEvent::LocalHashTable(sender) => {
-                if let ApiEvent::LocalHashTable(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
             ApiEvent::ULNTable(sender) => {
                 if let ApiEvent::ULNTable(other_sender) = other {
                     return sender.same_channel(other_sender);
@@ -183,18 +128,6 @@ impl PartialEq for ApiEvent {
 
         false
     }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct StoreInjectData<D: Debug> {
-    pub handle: NodeId,
-    pub data: D,
-    pub restore: bool,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct FetchInjectData {
-    pub handle: NodeId,
 }
 
 /// Contact Events which can be handled by UseCases.
