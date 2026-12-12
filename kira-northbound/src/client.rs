@@ -63,6 +63,10 @@ pub trait NorthboundProxy {
     async fn get_routing_table(
         &mut self,
     ) -> zlink::Result<Result<wire::RoutingTableReply, wire::KiraError>>;
+    /// `GetUnderlayNeighborTable`.
+    async fn get_underlay_neighbor_table(
+        &mut self,
+    ) -> zlink::Result<Result<wire::UnderlayNeighborTableReply, wire::KiraError>>;
 }
 
 /// This node as reported by kirad.
@@ -207,6 +211,18 @@ impl KiraClient {
             .await?
             .map_err(ClientError::Kira)?;
         Ok(reply.routing_table.0)
+    }
+
+    /// The underlay neighbor table of kirad with the state of the links.
+    pub async fn underlay_neighbor_table(
+        &mut self,
+    ) -> Result<wire::UnderlayNeighborTableView, ClientError> {
+        let reply = self
+            .connection
+            .get_underlay_neighbor_table()
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(reply.underlay_neighbor_table.0)
     }
 
     /// Subscribes to contact notifications.

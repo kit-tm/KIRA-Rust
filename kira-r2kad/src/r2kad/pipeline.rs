@@ -55,7 +55,6 @@ use crate::{
     use_cases::{
         HandlingResult,
         UseCaseState,
-        handle_api::HandleApi,
         handle_contact_update::HandleContactUpdate,
         handle_overlay_discovery::HandleOverlayDiscovery,
     },
@@ -91,7 +90,6 @@ pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
     explicit_path_management: ExplicitPathManagement<C, BUCKET_SIZE>,
     failure_handling: FailureHandling<C, BUCKET_SIZE>,
     forward_message: ForwardProtocolMessage<C, BUCKET_SIZE>,
-    handle_api: HandleApi<C>,
     northbound: NorthboundInterface<C, BUCKET_SIZE>,
     contact_update: HandleContactUpdate<C, BUCKET_SIZE>,
     overlay_disc: HandleOverlayDiscovery<C, BUCKET_SIZE>,
@@ -116,7 +114,6 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
         });
         let failure_handling = FailureHandling::new(Default::default());
         let forward_message = ForwardProtocolMessage::default();
-        let handle_api = HandleApi::default();
         let northbound = NorthboundInterface::default();
         let contact_update = HandleContactUpdate::default();
         let overlay_disc = HandleOverlayDiscovery::default();
@@ -147,7 +144,6 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
             explicit_path_management,
             failure_handling,
             forward_message,
-            handle_api,
             northbound,
             contact_update,
             overlay_disc,
@@ -355,10 +351,6 @@ where
 
         if let Err(e) = self.northbound.handle_event(context, event.clone()) {
             log::error!("Northbound interface returned error handling event: {e}");
-        }
-
-        if let Err(e) = self.handle_api.handle_event(context, event.clone()) {
-            log::error!("Handling API request returned error: {e}");
         }
 
         // Check States as returning an error doesn't show an unrecoverable error

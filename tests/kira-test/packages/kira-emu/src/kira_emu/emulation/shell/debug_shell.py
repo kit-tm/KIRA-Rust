@@ -549,13 +549,12 @@ class DebugShell[T](Cmd):
     def do_uln_table(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.uln_table()
+        res = node.kirad.underlay_neighbor_table()
         if res is None:
-            print("ERR: API call failed")
+            print("ERR: kirad didn't answer")
             self._cmd_failed()
             return
-        res = self.sub_nid_name(res)
-        print(res)
+        print(self.sub_nid_name(json.dumps(res, indent=2)))
 
     @property
     def _vicinity_graph_parser(self) -> argparse.ArgumentParser:

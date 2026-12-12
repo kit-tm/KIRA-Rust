@@ -6,9 +6,11 @@
 //! letting applications modify them.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     fmt::Debug,
     marker::PhantomData,
+    ops::Deref,
 };
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,7 +20,13 @@ use crate::{
         Contact,
         NodeId,
         RoutingTable,
-        control::RoutingTableView,
+        ULNState,
+        ULNTable,
+        UnderlayNeighborId,
+        control::{
+            RoutingTableView,
+            UnderlayNeighborTableView,
+        },
     },
     use_cases::{
         ContactEvent,
@@ -150,6 +158,8 @@ pub enum NorthboundRequest {
     },
     /// The routing table of this node with its buckets, e.g. for diagnostics.
     RoutingTable(Responder<RoutingTableView>),
+    /// The underlay neighbor table of this node, e.g. for diagnostics.
+    UnderlayNeighborTable(Responder<UnderlayNeighborTableView>),
 }
 
 impl PartialEq for NorthboundRequest {
@@ -158,6 +168,7 @@ impl PartialEq for NorthboundRequest {
         match (self, other) {
             (NodeId(a), NodeId(b)) => a.same_channel(b),
             (RoutingTable(a), RoutingTable(b)) => a.same_channel(b),
+            (UnderlayNeighborTable(a), UnderlayNeighborTable(b)) => a.same_channel(b),
             (
                 Closest {
                     key: ka,
@@ -234,6 +245,8 @@ impl<C, const BUCKET_SIZE: usize> NorthboundInterface<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+    C::UnderlayNeighborTable:
+        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
 {
     /// Valid contacts strictly ordered by XOR distance to `key`.
     fn closest(&self, context: &C, key: &NodeId, n: usize) -> Vec<OverlayContact> {
@@ -301,6 +314,11 @@ where
                 );
                 let _ = responder.send(view);
             }
+            NorthboundRequest::UnderlayNeighborTable(responder) => {
+                let view =
+                    super::control_interface::underlay_neighbor_table_view(&*context.uln_table());
+                let _ = responder.send(view);
+            }
         }
     }
 
@@ -321,6 +339,8 @@ impl<C, const BUCKET_SIZE: usize> EventHandler for NorthboundInterface<C, BUCKET
 where
     C: UseCaseContext,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+    C::UnderlayNeighborTable:
+        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
 {
     type Context = C;
     type Error = Infallible;
@@ -341,6 +361,8 @@ impl<C, const BUCKET_SIZE: usize> UseCase for NorthboundInterface<C, BUCKET_SIZE
 where
     C: UseCaseContext,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+    C::UnderlayNeighborTable:
+        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
 {
     type State = ReactiveUseCaseState;
 
@@ -355,8 +377,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -369,18 +389,18 @@ mod tests {
             NotViaStateList,
             Path,
             SafeStateSeqNr,
+            control::{
+                UnderlayNeighborStateView,
+                UnderlayNeighborView,
+            },
             routing_table::SingleBucketRT,
+            underlay_neighbor_table::InMemoryULNTable,
         },
         runtime::testing::TestingUseCaseRuntime,
     };
 
-    type TestContext = SyncContext<
-        SingleBucketRT<20>,
-        TestingUseCaseRuntime,
-        (),
-        Box<HashMap<NodeId, (crate::domain::UnderlayNeighborId, crate::domain::ULNState)>>,
-        (),
-    >;
+    type TestContext =
+        SyncContext<SingleBucketRT<20>, TestingUseCaseRuntime, (), InMemoryULNTable, ()>;
 
     const ROOT: u8 = 0x10;
 
@@ -403,7 +423,7 @@ mod tests {
         SyncContext::new(ContextConfig {
             root_id,
             routing_table,
-            uln_table: Box::new(HashMap::new()),
+            uln_table: InMemoryULNTable::new(),
             insertion_strategy: (),
             runtime: TestingUseCaseRuntime::default(),
             vicinity_graph: (),
@@ -629,5 +649,47 @@ mod tests {
         drop(rx);
         fire(&mut use_case, ContactEvent::Removed(neighbor));
         assert_eq!(use_case.subscribers(), 0);
+    }
+
+    #[test]
+    fn underlay_neighbor_table_view() {
+        let ctx = context([]);
+        let ulnid = |interface: u32, connection: u32| UnderlayNeighborId {
+            interface_id: interface.try_into().unwrap(),
+            connection_id: connection.into(),
+        };
+        {
+            let mut table = ctx.uln_table_mut();
+            table.insert(NodeId::with_lsb(2), ulnid(3, 7));
+            table.insert(NodeId::with_lsb(1), ulnid(4, 0));
+            assert!(table.confirm(NodeId::with_lsb(1), ulnid(4, 0)));
+        }
+        let mut use_case = NorthboundInterface::<_, 20>::default();
+        let view = request(
+            &mut use_case,
+            &ctx,
+            NorthboundRequest::UnderlayNeighborTable,
+        );
+        assert_eq!(
+            view.state_seq_nr,
+            u32::from(*ctx.uln_table().state_seq_nr())
+        );
+        assert_eq!(
+            view.neighbors,
+            [
+                UnderlayNeighborView {
+                    id: NodeId::with_lsb(1),
+                    interface_id: 4,
+                    connection_id: 0,
+                    state: UnderlayNeighborStateView::Bidirectional,
+                },
+                UnderlayNeighborView {
+                    id: NodeId::with_lsb(2),
+                    interface_id: 3,
+                    connection_id: 7,
+                    state: UnderlayNeighborStateView::Tentative,
+                },
+            ]
+        );
     }
 }

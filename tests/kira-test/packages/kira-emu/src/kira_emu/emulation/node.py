@@ -114,10 +114,6 @@ class KIRANodeApi:
         stdout, _ = p.communicate()
         return stdout.decode("utf-8") if p.returncode == 0 else None
 
-    def uln_table(self) -> str | None:
-        path = "_dev/uln-table"
-        return self.call(path)
-
     def vicinity_graph(self) -> str | None:
         path = "_dev/vicinity-graph"
         return self.call(path)
@@ -405,6 +401,17 @@ class KIRANodeKirad(VarlinkService):
         """
         reply = self.call("GetRoutingTable")
         return None if reply is None else reply["routing_table"]
+
+    def underlay_neighbor_table(self) -> dict[str, Any] | None:
+        """The underlay neighbor table of kirad (`GetUnderlayNeighborTable`), None if
+        it doesn't answer.
+
+        Has the `state_seq_nr` of the node and the `neighbors` with their `id`,
+        `interface_id`, `connection_id` and the `state` of the link (`tentative` or
+        `bidirectional`).
+        """
+        reply = self.call("GetUnderlayNeighborTable")
+        return None if reply is None else reply["underlay_neighbor_table"]
 
 
 @dataclass(eq=False)

@@ -30,7 +30,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Starts a REST API-server based on the provided [ApiConfig].
 ///
 /// The routes are defined as follows:
-///   - GET `/_dev/uln-table`, `/_dev/vicinity-graph`: Debug dumps.
+///   - GET `/_dev/vicinity-graph`: Debug dump.
 ///
 /// The routes are documented with the [OpenAPI Specification](https://swagger.io/resources/open-api/).
 /// To view this documentation use the route `/swagger-ui/`.
@@ -54,7 +54,6 @@ pub async fn start_http_server(api_config: ApiConfig) {
     let app = app.merge(swagger);
 
     let app = app
-        .route("/_dev/uln-table", get(dump_un_table))
         .route("/_dev/vicinity-graph", get(dump_vicinity_graph))
         .with_state(api_state);
 
@@ -120,10 +119,6 @@ async fn dump(
         Ok(None) => Err(unavailable("request was not answered")),
         Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "request timed out".to_string())),
     }
-}
-
-async fn dump_un_table(State(state): State<ApiState>) -> Result<String, (StatusCode, String)> {
-    dump(&state, ApiEvent::ULNTable).await
 }
 
 async fn dump_vicinity_graph(

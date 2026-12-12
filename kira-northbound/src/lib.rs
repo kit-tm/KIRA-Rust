@@ -12,7 +12,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use kira_r2kad::domain::control::RoutingTableView;
+pub use kira_r2kad::domain::control::{
+    RoutingTableView,
+    UnderlayNeighborTableView,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -118,6 +121,13 @@ impl<T> introspect::Type for View<T> {
 #[allow(missing_docs)]
 pub struct RoutingTableReply {
     pub routing_table: View<RoutingTableView>,
+}
+
+/// Reply of `GetUnderlayNeighborTable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct UnderlayNeighborTableReply {
+    pub underlay_neighbor_table: View<UnderlayNeighborTableView>,
 }
 
 /// Reply of `MonitorContacts`, one per notification.

@@ -158,6 +158,40 @@ pub struct RoutingTableView {
     pub protected: Vec<ContactView>,
 }
 
+/// The state of the link to an underlay neighbor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnderlayNeighborStateView {
+    /// Only the underlay neighbor's messages were received so far.
+    Tentative,
+    /// The link works in both directions.
+    Bidirectional,
+}
+
+/// An underlay neighbor of the node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderlayNeighborView {
+    /// The [NodeId] of the underlay neighbor.
+    #[serde(with = "hex_id")]
+    pub id: NodeId,
+    /// The index of the network interface the underlay neighbor is reached via.
+    pub interface_id: u32,
+    /// The connection to the underlay neighbor on the interface.
+    pub connection_id: u32,
+    /// The state of the link.
+    pub state: UnderlayNeighborStateView,
+}
+
+/// The underlay neighbor table of the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderlayNeighborTableView {
+    /// The state sequence number of the node, which increases with every change of its
+    /// underlay neighbors (and starts again after a restart).
+    pub state_seq_nr: u32,
+    /// The underlay neighbors, ordered by their [NodeId].
+    pub neighbors: Vec<UnderlayNeighborView>,
+}
+
 /// Where packets to a key are routed, see [key_routing](crate::domain::key_routing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "target", rename_all = "snake_case")]

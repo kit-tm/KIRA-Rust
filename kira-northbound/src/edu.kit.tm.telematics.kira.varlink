@@ -57,6 +57,10 @@ method MonitorContacts(initial: bool) -> (event: ContactEvent)
 # Laid out as `routing_table` of the control socket of kirad (RoutingTableView of kira-r2kad).
 method GetRoutingTable() -> (routing_table: object)
 
+# The underlay neighbor table of this node with the state of the links, for diagnostics.
+# Laid out as UnderlayNeighborTableView of kira-r2kad.
+method GetUnderlayNeighborTable() -> (underlay_neighbor_table: object)
+
 # The given NodeID or key is malformed.
 error InvalidNodeId (node_id: string)
 

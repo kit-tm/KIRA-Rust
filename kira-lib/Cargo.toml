@@ -95,6 +95,8 @@ zlink = { version = "0.9.0", default-features = false, features = [
 
 [dev-dependencies]
 anyhow = "1.0.104"
+# JSON layout of the views of the varlink service
+serde_json = { workspace = true }
 # varlink client and IDL parser for testing the varlink service
 zlink = { version = "0.9.0", default-features = false, features = [
   "tokio",

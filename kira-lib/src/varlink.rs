@@ -52,6 +52,7 @@ pub use kira_northbound::{
     NextHopReply,
     NodeIdReply,
     RoutingTableReply,
+    UnderlayNeighborTableReply,
     View,
 };
 use kira_r2kad::{
@@ -340,6 +341,17 @@ mod service {
                 routing_table: View(view),
             })
         }
+
+        /// The underlay neighbor table of this node with the state of the links, for diagnostics.
+        /// Laid out as UnderlayNeighborTableView of kira-r2kad.
+        async fn get_underlay_neighbor_table(
+            &self,
+        ) -> Result<UnderlayNeighborTableReply, KiraError> {
+            let view = self.query(NorthboundRequest::UnderlayNeighborTable).await?;
+            Ok(UnderlayNeighborTableReply {
+                underlay_neighbor_table: View(view),
+            })
+        }
     }
 }
 
@@ -357,6 +369,9 @@ mod tests {
         BucketView,
         ContactView,
         RoutingTableView,
+        UnderlayNeighborStateView,
+        UnderlayNeighborTableView,
+        UnderlayNeighborView,
     };
     use zlink::varlink_service::Proxy as _;
 
@@ -393,6 +408,19 @@ mod tests {
                 }],
             }],
             protected: vec![],
+        }
+    }
+
+    /// The underlay neighbor table the fake R²/KAD answers with.
+    fn underlay_neighbor_table() -> UnderlayNeighborTableView {
+        UnderlayNeighborTableView {
+            state_seq_nr: 2,
+            neighbors: vec![UnderlayNeighborView {
+                id: NodeId::with_lsb(1),
+                interface_id: 3,
+                connection_id: 0,
+                state: UnderlayNeighborStateView::Bidirectional,
+            }],
         }
     }
 
@@ -444,6 +472,9 @@ mod tests {
                     }
                     NorthboundRequest::RoutingTable(responder) => {
                         responder.send(routing_table()).unwrap();
+                    }
+                    NorthboundRequest::UnderlayNeighborTable(responder) => {
+                        responder.send(underlay_neighbor_table()).unwrap();
                     }
                 }
             }
@@ -562,6 +593,21 @@ mod tests {
 
         let reply = conn.get_routing_table().await.unwrap().unwrap();
         assert_eq!(reply.routing_table.0, routing_table());
+
+        // the view as JSON object
+        let reply = conn.get_underlay_neighbor_table().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({"underlay_neighbor_table": {
+                "state_seq_nr": 2,
+                "neighbors": [{
+                    "id": NodeId::with_lsb(1).to_string(),
+                    "interface_id": 3,
+                    "connection_id": 0,
+                    "state": "bidirectional",
+                }],
+            }})
+        );
         assert_eq!(
             conn.get_contact("2")
                 .await
@@ -636,6 +682,10 @@ mod tests {
         );
         assert_eq!(client.contact(NodeId::with_lsb(0xff)).await.unwrap(), None);
         assert_eq!(client.routing_table().await.unwrap(), routing_table());
+        assert_eq!(
+            client.underlay_neighbor_table().await.unwrap(),
+            underlay_neighbor_table()
+        );
 
         let mut monitor = KiraClient::connect(&address).unwrap();
         let mut events = std::pin::pin!(monitor.monitor_contacts(true).await.unwrap());

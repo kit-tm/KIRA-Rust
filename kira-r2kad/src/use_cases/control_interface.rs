@@ -24,6 +24,9 @@ use crate::{
             ContactView,
             ControlEvent,
             RoutingTableView,
+            UnderlayNeighborStateView,
+            UnderlayNeighborTableView,
+            UnderlayNeighborView,
         },
         key_routing::bucket_subnet,
     },
@@ -69,6 +72,30 @@ fn contact_view(contact: &Contact) -> ContactView {
             .path()
             .map(|path| path.into_iter().copied().collect())
             .unwrap_or_default(),
+    }
+}
+
+/// Builds the [UnderlayNeighborTableView] of the underlay neighbor table.
+pub fn underlay_neighbor_table_view<T>(table: &T) -> UnderlayNeighborTableView
+where
+    T: ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+{
+    let mut neighbors: Vec<_> = table
+        .iter()
+        .map(|(id, (ulnid, state))| UnderlayNeighborView {
+            id: *id,
+            interface_id: ulnid.interface_id.into(),
+            connection_id: ulnid.connection_id.0,
+            state: match state {
+                ULNState::Tentative => UnderlayNeighborStateView::Tentative,
+                ULNState::Bidirectional => UnderlayNeighborStateView::Bidirectional,
+            },
+        })
+        .collect();
+    neighbors.sort_by_key(|neighbor| neighbor.id);
+    UnderlayNeighborTableView {
+        state_seq_nr: (*table.state_seq_nr()).into(),
+        neighbors,
     }
 }
 

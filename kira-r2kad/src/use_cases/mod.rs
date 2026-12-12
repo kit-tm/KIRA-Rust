@@ -34,7 +34,6 @@ pub mod derive_key_routing_entries;
 pub mod explicit_path_management;
 pub mod failure_handling;
 pub mod forward_protocol_message;
-pub mod handle_api;
 pub mod handle_contact_update;
 pub mod handle_overlay_discovery;
 pub mod inject_messages;
@@ -72,7 +71,6 @@ pub enum InjectionMessageData {
 
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
-    ULNTable(mpsc::UnboundedSender<String>),
     VicinityGraph(mpsc::UnboundedSender<String>),
     /// Structured view of the routing table for the control interface.
     RoutingTableView(mpsc::UnboundedSender<RoutingTableView>),
@@ -88,11 +86,6 @@ pub enum ApiEvent {
 impl PartialEq for ApiEvent {
     fn eq(&self, other: &Self) -> bool {
         match self {
-            ApiEvent::ULNTable(sender) => {
-                if let ApiEvent::ULNTable(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
             ApiEvent::VicinityGraph(sender) => {
                 if let ApiEvent::VicinityGraph(other_sender) = other {
                     return sender.same_channel(other_sender);
