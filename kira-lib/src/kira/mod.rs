@@ -65,8 +65,6 @@ use tracing::{
     trace_span,
 };
 
-#[cfg(feature = "api")]
-use crate::api;
 use crate::{
     io::{
         receiver::{
@@ -90,7 +88,7 @@ pub type ControlSocket = std::convert::Infallible;
 
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
-    /// Buffer size of API requests, e.g. of the REST API and the control socket.
+    /// Buffer size of API requests, e.g. of the control socket.
     ///
     /// Kept small to induce back pressure if daemon is busy with other things.
     pub const API: usize = 16;
@@ -121,7 +119,7 @@ mod buffer_size {
 /// 2. [forwarding layer](kira_forwarding::AsyncForwardingTables)
 /// 3. [underlay observer](crate::underlay).
 /// 4. i/o implementation for sending and receiving protocol messages: [io](crate::io).
-/// 5. REST-API debug access of the routing daemon: [api]
+/// 5. local control interface on a Unix domain socket (feature `control-socket`).
 #[derive(Debug)]
 pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
     r2kad: R2Kad<C, BUCKET_SIZE>,
@@ -218,13 +216,6 @@ where
         }
         #[cfg(not(feature = "control-socket"))]
         let _: Option<ControlSocket> = control;
-        #[cfg(feature = "api")]
-        let api_config = api::ApiConfig::new("[::]:8080".parse().unwrap(), api_tx);
-        #[cfg(feature = "api")]
-        tokio::task::Builder::new()
-            .name("API Server")
-            .spawn(api::start_http_server(api_config))
-            .unwrap();
 
         let (pm_receiver_tx, pm_receiver_rx) = mpsc::channel(buffer_size::RECV_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Receiver channel").spawn(async move {

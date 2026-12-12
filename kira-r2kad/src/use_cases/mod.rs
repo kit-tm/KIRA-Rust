@@ -71,7 +71,6 @@ pub enum InjectionMessageData {
 
 #[derive(Debug, Clone)]
 pub enum ApiEvent {
-    VicinityGraph(mpsc::UnboundedSender<String>),
     /// Structured view of the routing table for the control interface.
     RoutingTableView(mpsc::UnboundedSender<RoutingTableView>),
     /// Underlay neighbors with a link working in both directions, with the state sequence
@@ -86,11 +85,6 @@ pub enum ApiEvent {
 impl PartialEq for ApiEvent {
     fn eq(&self, other: &Self) -> bool {
         match self {
-            ApiEvent::VicinityGraph(sender) => {
-                if let ApiEvent::VicinityGraph(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
             ApiEvent::RoutingTableView(sender) => {
                 if let ApiEvent::RoutingTableView(other_sender) = other {
                     return sender.same_channel(other_sender);

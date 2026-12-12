@@ -87,32 +87,9 @@ def require_nft() -> None:
 
 @dataclass(frozen=True)
 class KIRANodeApi:
-    """
-    Raw access to the KIRA debug API of the node.
-
-    Parsed outputs are exposed by the KIRANode class.
-    """
+    """Access to the REST API of kellyd on the node."""
 
     node: KIRANode
-    _api_port: int = 8080
-
-    def call(
-        self,
-        path: str,
-        params: dict[str, str] | None = None,
-        payload: str | None = None,
-    ) -> str | None:
-        cmd = f"curl localhost:{self._api_port}/{path}"
-        if params is not None:
-            # sadly curl doesn't support encoding params inside an url
-            # using --data-urlencode key=value on a POST method-call
-            cmd += "?" + urlencode(params)
-        if payload:
-            cmd += f" --data-raw '{payload}'"
-
-        p = self.node.exec(cmd, logfile=PIPE)
-        stdout, _ = p.communicate()
-        return stdout.decode("utf-8") if p.returncode == 0 else None
 
     def kelly(
         self,

@@ -243,36 +243,6 @@ class DebugShell[T](Cmd):
         print()
 
     @property
-    def _api_parser(self) -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser(
-            description="Issue arbitrary API call to a node."
-        )
-        parser.add_argument(
-            "node",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-            help="identifier of the node (name, NodeId, topology id)",
-        )
-        parser.add_argument(
-            "cmd",
-            help="REST-API path",
-        )
-        return parser
-
-    @with_argparser("_api_parser")
-    def do_api(self, args: argparse.Namespace) -> None:
-        node: KIRANode = args.node
-        path = args.path
-
-        res = node.api.call(path)
-        if res is None:
-            print("ERR: API call failed")
-            self._cmd_failed()
-            return
-        res = self.sub_nid_name(res)
-        print(res)
-
-    @property
     def _node_id_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description="Get the Node-ID of a node.")
         parser.add_argument(
