@@ -2,7 +2,7 @@
  - The [routing daemon](kirad) provides scalable zero-touch IPv6 connectivity,
  i.e., there is no manual configuration required to get connectivity between
  all nodes that run kirad (if the link layer of the nodes is connected).
- - The protocol specification is available at 
+ - The protocol specification is available at
    https://datatracker.ietf.org/doc/draft-bless-rtgwg-kira/
  - This implementation also provides supporting services like a [distributed hash table],
  registering and resolving DNS names using the DHT and scalable topology discovery [KeLLy].
@@ -39,7 +39,7 @@ thus assigned to every network interface (unless excluded by configuration).
 ```sh
 make build-release
 sudo make install                     # or the Debian package, see below
-sudo systemctl enable --now kirad.service
+sudo systemctl enable --now kirad.service kira-dht.service
 ```
 
 See [Running on physical hosts](#running-on-physical-hosts) to exclude
@@ -263,15 +263,17 @@ To run the task on a physical host we recommend using the provided
 
 ### Installation
 
-1. `make build-release`: Build the release version of `kirad`
-2. `sudo make install`: install the daemon and its files to the system
+1. `make build-release`: Build the release version of `kirad` and the DHT module `kira-dht`
+2. `sudo make install`: install both daemons and their files to the system
 
 If you're on a Debian-based system (dpkg), you can also build and install
-the Debian package of your architecture (example on `x86_64`):
+the Debian packages for your architecture (example on `x86_64`):
 ```sh
 make pkg-debian-x86_64
 sudo apt-get install target/x86_64-unknown-linux-musl/debian/kirad_0.1.0-1_amd64.deb
+sudo apt-get install target/x86_64-unknown-linux-musl/debian/kira-dht_0.1.0-1_amd64.deb
 ```
+The package includes the DHT module `kira-dht` (see [DHT Module](#dht-module)).
 
 #### Manage All Interfaces
 
@@ -289,6 +291,23 @@ systemctl enable --now kirad@$(systemd-escape 4,2).service
 
 This will exclude the interface `4` and `2` interface from being managed by the routing daemon.
 You can obtain a list of all your interfaces by running `ip link`.
+
+#### DHT Module
+
+The DHT module `kira-dht` runs next to `kirad` Its functionality can be accessed
+at its varlink socket `/run/edu.kit.tm.telematics.kira.dht`:
+
+```sh
+systemctl enable --now kira-dht.service
+```
+
+Use `systemctl enable --now kira-dht.service` to start it at boot instead.
+`kira-dht` waits for `kirad` and reconnects whenever it restarts.
+
+> [!IMPORTANT]
+> Running the DHT module only on _some nodes of the connected KIRA-network
+> as this would require maintaining a dedicated routing table just for kira-dht.
+> Ensure that you start kira-dht on every node if you use it.
 
 ## Message Statistics
 

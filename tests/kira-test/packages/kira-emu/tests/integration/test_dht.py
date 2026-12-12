@@ -1,19 +1,15 @@
 import random
 
+import pytest
+from kira_emu.emulation.node import DhtError, KIRANodeDht
 from kira_emu.emulation.test import KIRATest
 
 VALUE = "Psssst... This is a secret!"
 KEYS = ["top", "abc", "_key_", "hello world"]
-# responses of kirad to a successful store (StoreOK in kira-lib/src/api/domain/dht.rs)
-STORED = (
-    "Created hashtable entry.",
-    "Updated existing hashtable entry.",
-    "Inserted data into an existing hashtable entry.",
-)
 
 
-def test_dht_store_fetch(kirad_small_k, kira_topo, conn_helpers, subtests):
-    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
+def test_dht_store_fetch(kirad_small_k, kira_dht, kira_topo, conn_helpers, subtests):
+    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht)
     node_list = list(test.topology.nodes)
 
     # Network appears functional
@@ -33,14 +29,46 @@ def test_dht_store_fetch(kirad_small_k, kira_topo, conn_helpers, subtests):
         ns_fetch = filter(lambda n_fetch: comps[n_fetch] == comps[n_store], ns_fetch)
 
         with subtests.test(msg="store", src=str(n_store), key=key, value=VALUE):
-            store_res = n_store.api.store(key, VALUE)
-            # the API returns the error message (e.g., a timeout) instead of None
-            assert store_res in STORED, f"Store failed: {store_res}"
+            n_store.dht.store(key, VALUE)
 
         for n_fetch in ns_fetch:
             with subtests.test(msg="fetch", src=str(n_fetch), key=key, value=VALUE):
-                fetch_res = n_fetch.api.fetch(key)
+                fetch_res = n_fetch.dht.fetch(key)
                 assert len(fetch_res) == 1, "Fetch failed"
                 assert fetch_res[0] == VALUE, (
                     f"Unexpected return: Fetch '{key}'={VALUE} != res('{fetch_res[0]}')"
                 )
+
+
+def test_dht_entry_types(kirad_small_k, kira_dht, kira_topo, conn_helpers, subtests):
+    test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht)
+    node_list = list(test.topology.nodes)
+
+    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.converge(test)
+    conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
+    comps = dict(test.topology.connected_components())
+
+    n_store = random.choice(node_list)
+    n_store.dht.store("list", "zero", "array", 0)
+    n_store.dht.store("list", "one", "array", 1)
+    n_store.dht.store("dict", "A", "dictionary", "a")
+    n_store.dht.store("dict", "B", "dictionary", "b")
+    n_store.dht.store("single", VALUE)
+
+    ns_fetch = [n for n in node_list if comps[n] == comps[n_store]]
+    for n_fetch in random.sample(ns_fetch, min(5, len(ns_fetch))):
+        with subtests.test(msg="whole entries", src=str(n_fetch)):
+            assert n_fetch.dht.get("list") == ("array", [(0, "zero"), (1, "one")])
+            assert n_fetch.dht.get("dict") == ("dictionary", [("a", "A"), ("b", "B")])
+            assert n_fetch.dht.get("single") == ("single", [(None, VALUE)])
+
+        with subtests.test(msg="elements", src=str(n_fetch)):
+            assert n_fetch.dht.get("list", "array", 1) == ("array", [(1, "one")])
+            assert n_fetch.dht.get("dict", None, "b") == ("dictionary", [("b", "B")])
+
+        with subtests.test(msg="type mismatch", src=str(n_fetch)):
+            with pytest.raises(DhtError) as e:
+                n_fetch.dht.get("dict", "array")
+            assert e.value.error == f"{KIRANodeDht.INTERFACE}.Unsupported"
+            assert n_fetch.dht.entry_type("dict") == "dictionary"

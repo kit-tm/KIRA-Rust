@@ -1,0 +1,1105 @@
+//! Clusters of DHT cores in a deterministic simulation: an in-memory network delivering
+//! datagrams in order and without delay, and a virtual clock.
+
+use std::{
+    collections::{
+        BTreeMap,
+        BTreeSet,
+        VecDeque,
+    },
+    net::Ipv6Addr,
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+use kira_r2kad::domain::NodeId;
+
+use super::*;
+use crate::{
+    api::{
+        self,
+        Answer,
+    },
+    overlay::Contact,
+    rpc::{
+        Bytes,
+        Millis,
+        WireEntryType,
+        WireSelector,
+        WireStoreMode,
+    },
+    token::Token,
+};
+
+/// The address of the node `id`.
+fn address(id: u128) -> Ipv6Addr {
+    Ipv6Addr::from_bits(0xfc00 << 112 | id)
+}
+
+fn contact(id: u128) -> Contact {
+    Contact {
+        id: NodeId::from(id),
+        address: address(id),
+        valid: true,
+    }
+}
+
+/// The secret of the node `id`, unless given.
+fn secret(id: u128) -> Secret {
+    Secret::from([id as u8; crate::token::SIZE])
+}
+
+/// Upper bound of datagrams delivered by one [Sim::settle], against endless ping-pong.
+const MAX_DELIVERIES: usize = 100_000;
+
+/// Upper bound of the virtual time a call may take.
+const MAX_CALL_TIME: Duration = Duration::from_secs(3600);
+
+/// DHT cores on an in-memory network with a virtual clock.
+///
+/// Also a client injecting raw requests into the network ([Sim::rpc]).
+struct Sim {
+    now: Instant,
+    nodes: BTreeMap<Ipv6Addr, Dht>,
+    /// Addresses whose datagrams get lost.
+    down: BTreeSet<Ipv6Addr>,
+    /// Datagrams sent per address, including lost ones.
+    sent: BTreeMap<Ipv6Addr, usize>,
+    /// Datagrams on the way: to, datagram.
+    in_flight: VecDeque<(Ipv6Addr, Vec<u8>)>,
+    /// Answers of the cores to [Sim::submit].
+    responses: BTreeMap<RequestId, Response>,
+    next_request: u64,
+    /// Responses to the client by nonce.
+    client: BTreeMap<u64, Body>,
+    next_nonce: u64,
+}
+
+impl Sim {
+    const CLIENT: u128 = 0xff;
+
+    fn new() -> Self {
+        Self {
+            now: Instant::now(),
+            nodes: BTreeMap::new(),
+            down: BTreeSet::new(),
+            sent: BTreeMap::new(),
+            in_flight: VecDeque::new(),
+            responses: BTreeMap::new(),
+            next_request: 0,
+            client: BTreeMap::new(),
+            next_nonce: 0,
+        }
+    }
+
+    /// Starts the core `id`, replacing a running one (a restart).
+    ///
+    /// It's connected to kirad without contacts.
+    fn spawn(&mut self, id: u128, config: &Config) {
+        self.spawn_with(id, config, secret(id));
+    }
+
+    /// Starts the core `id` with the token secret `secret`.
+    fn spawn_with(&mut self, id: u128, config: &Config, secret: Secret) {
+        let dht = Dht::new(config.clone(), secret, id as u64, self.now);
+        self.nodes.insert(address(id), dht);
+        self.event(
+            id,
+            KiraEvent::Connected(Node {
+                id: NodeId::from(id),
+                address: address(id),
+            }),
+        );
+    }
+
+    /// Hands `input` to the core at `address` and takes its outputs.
+    fn input(&mut self, address: Ipv6Addr, input: Input) {
+        let Some(dht) = self.nodes.get_mut(&address) else {
+            return;
+        };
+        dht.handle_input(input, self.now);
+        self.take_outputs(address);
+    }
+
+    fn take_outputs(&mut self, from: Ipv6Addr) {
+        let dht = self.nodes.get_mut(&from).expect("running");
+        while let Some(output) = dht.poll_output() {
+            match output {
+                Output::Datagram { to, datagram } => {
+                    *self.sent.entry(from).or_default() += 1;
+                    if !self.down.contains(&from) && !self.down.contains(&to) {
+                        self.in_flight.push_back((to, datagram));
+                    }
+                }
+                Output::Response { id, response } => {
+                    assert!(
+                        self.responses.insert(id, response).is_none(),
+                        "answered twice"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Delivers the datagrams on the way, and those sent in turn.
+    fn settle(&mut self) {
+        let mut delivered = 0;
+        while let Some((to, datagram)) = self.in_flight.pop_front() {
+            delivered += 1;
+            assert!(delivered < MAX_DELIVERIES, "the network doesn't settle");
+            if to == address(Self::CLIENT) {
+                let message = Message::decode(&datagram).unwrap();
+                self.client.insert(message.nonce, message.body);
+            } else {
+                self.input(to, Input::Datagram(datagram));
+            }
+        }
+    }
+
+    /// The earliest timeout of all cores.
+    fn next_timeout(&self) -> Option<Instant> {
+        self.nodes.values().filter_map(Dht::poll_timeout).min()
+    }
+
+    /// Runs the clock until `deadline`, handling all timeouts until then.
+    fn run_until(&mut self, deadline: Instant) {
+        self.settle();
+        while let Some(due) = self.next_timeout().filter(|due| *due <= deadline) {
+            self.now = self.now.max(due);
+            let addresses: Vec<Ipv6Addr> = self.nodes.keys().copied().collect();
+            for address in addresses {
+                let dht = self.nodes.get_mut(&address).expect("running");
+                if dht.poll_timeout().is_some_and(|due| due <= self.now) {
+                    dht.handle_timeout(self.now);
+                    self.take_outputs(address);
+                }
+            }
+            self.settle();
+        }
+        self.now = self.now.max(deadline);
+    }
+
+    /// Advances the clock by `duration`.
+    fn advance(&mut self, duration: Duration) {
+        self.run_until(self.now + duration);
+    }
+
+    fn event(&mut self, id: u128, event: KiraEvent) {
+        self.input(address(id), Input::Kira(event));
+        self.settle();
+    }
+
+    /// Adds valid contacts to the node `id`.
+    fn knows(&mut self, id: u128, ids: &[u128]) {
+        for other in ids {
+            self.event(id, KiraEvent::Contact(ContactEvent::Valid(contact(*other))));
+        }
+    }
+
+    /// Cuts the node `id` off the network, or attaches it again.
+    fn set_down(&mut self, id: u128, down: bool) {
+        if down {
+            self.down.insert(address(id));
+        } else {
+            self.down.remove(&address(id));
+        }
+    }
+
+    /// Number of datagrams sent so far, including lost ones.
+    fn sent(&self) -> usize {
+        self.sent.values().sum()
+    }
+
+    /// Number of datagrams sent by `id` so far, including lost ones.
+    fn sent_by(&self, id: u128) -> usize {
+        self.sent.get(&address(id)).copied().unwrap_or(0)
+    }
+
+    /// Hands `request` to the node `id` without waiting for the answer.
+    fn submit(&mut self, id: u128, request: Request) -> RequestId {
+        let request_id = RequestId(self.next_request);
+        self.next_request += 1;
+        self.input(address(id), Input::Request(request_id, request));
+        request_id
+    }
+
+    /// The answer to `request`, running the clock until it arrives.
+    fn response(&mut self, request: RequestId) -> Response {
+        let deadline = self.now + MAX_CALL_TIME;
+        loop {
+            self.settle();
+            if let Some(response) = self.responses.remove(&request) {
+                return response;
+            }
+            let due = self
+                .next_timeout()
+                .filter(|due| *due <= deadline)
+                .expect("the request is answered in time");
+            self.run_until(due);
+        }
+    }
+
+    fn call(&mut self, id: u128, request: Request) -> Response {
+        let request = self.submit(id, request);
+        self.response(request)
+    }
+
+    /// Sends a raw request from the client to `via` and returns its response; `None` if
+    /// there's none once the network settled.
+    fn rpc(&mut self, via: u128, body: Body) -> Option<Body> {
+        let nonce = self.next_nonce;
+        self.next_nonce += 1;
+        let datagram = Message::new(nonce, body).encode().unwrap();
+        if !self.down.contains(&address(via)) {
+            self.input(address(via), Input::Datagram(datagram));
+        }
+        self.settle();
+        self.client.remove(&nonce)
+    }
+
+    fn client_origin() -> Origin {
+        Origin {
+            id: NodeId::from(Self::CLIENT),
+            address: address(Self::CLIENT),
+        }
+    }
+
+    /// A Store of the client via `via`.
+    fn store(&mut self, via: u128, key: u128, revision: u64, mode: WireStoreMode) -> Body {
+        let request = Body::Store(StoreReq {
+            origin: Self::client_origin(),
+            hops: 0,
+            key: NodeId::from(key),
+            entry_type: WireEntryType::Single,
+            selector: WireSelector::None,
+            revision,
+            lifetime: Millis(60_000),
+            token: Token([1; 32]),
+            mode,
+        });
+        self.rpc(via, request).expect("a response")
+    }
+
+    /// A Fetch of the client via `via`.
+    fn fetch(&mut self, via: u128, key: u128) -> Option<Body> {
+        let request = Body::Fetch(FetchReq {
+            origin: Self::client_origin(),
+            hops: 0,
+            key: NodeId::from(key),
+            entry_type: WireOption(None),
+            selector: WireSelector::None,
+            mode: FetchMode::Values,
+        });
+        self.rpc(via, request)
+    }
+}
+
+// API methods of the nodes (see Sim::rpc for sending raw requests to the network)
+impl Sim {
+    fn put(
+        &mut self,
+        id: u128,
+        key: u128,
+        entry_type: EntryType,
+        selector: Option<api::Selector>,
+        value: &[u8],
+    ) -> Result<Duration, api::Error> {
+        self.put_with(id, key, entry_type, selector, value, false)
+    }
+
+    fn put_request(
+        key: u128,
+        entry_type: EntryType,
+        selector: Option<api::Selector>,
+        value: &[u8],
+        keep_alive: bool,
+    ) -> Request {
+        Request::Put(api::Put {
+            key: NodeId::from(key),
+            entry_type,
+            selector,
+            value: value.to_vec(),
+            lifetime: Some(Duration::from_secs(600)),
+            keep_alive,
+        })
+    }
+
+    fn put_with(
+        &mut self,
+        id: u128,
+        key: u128,
+        entry_type: EntryType,
+        selector: Option<api::Selector>,
+        value: &[u8],
+        keep_alive: bool,
+    ) -> Result<Duration, api::Error> {
+        let request = Self::put_request(key, entry_type, selector, value, keep_alive);
+        match self.call(id, request)? {
+            Answer::Put(granted) => Ok(granted),
+            other => panic!("expected a put answer, got {other:?}"),
+        }
+    }
+
+    fn get(
+        &mut self,
+        id: u128,
+        key: u128,
+        selector: Option<api::Selector>,
+    ) -> Result<api::Entry, api::Error> {
+        let request = Request::Get(api::Get {
+            key: NodeId::from(key),
+            entry_type: None,
+            selector,
+        });
+        match self.call(id, request)? {
+            Answer::Get(entry) => Ok(entry),
+            other => panic!("expected a get answer, got {other:?}"),
+        }
+    }
+
+    /// The values of the entry `key`, or the error.
+    fn values(&mut self, id: u128, key: u128) -> Result<Vec<Vec<u8>>, api::Error> {
+        let entry = self.get(id, key, None)?;
+        Ok(entry
+            .elements
+            .into_iter()
+            .map(|element| element.value)
+            .collect())
+    }
+
+    fn stat(
+        &mut self,
+        id: u128,
+        key: u128,
+        selector: Option<api::Selector>,
+    ) -> Result<api::Metadata, api::Error> {
+        let request = Request::Stat(api::Stat {
+            key: NodeId::from(key),
+            entry_type: None,
+            selector,
+        });
+        match self.call(id, request)? {
+            Answer::Stat(metadata) => Ok(metadata),
+            other => panic!("expected a stat answer, got {other:?}"),
+        }
+    }
+
+    fn delete(
+        &mut self,
+        id: u128,
+        key: u128,
+        entry_type: EntryType,
+        selector: Option<api::Selector>,
+    ) -> Result<Duration, api::Error> {
+        let request = Request::Delete(api::Delete {
+            key: NodeId::from(key),
+            entry_type,
+            selector,
+        });
+        match self.call(id, request)? {
+            Answer::Delete(lifetime) => Ok(lifetime),
+            other => panic!("expected a delete answer, got {other:?}"),
+        }
+    }
+
+    fn dump(&mut self, id: u128) -> Vec<api::LocalEntry> {
+        match self.call(id, Request::DumpLocal) {
+            Ok(Answer::DumpLocal(entries)) => entries,
+            other => panic!("expected the local entries, got {other:?}"),
+        }
+    }
+
+    /// Whether the entry `key` is stored on the node `id`.
+    fn holds(&mut self, id: u128, key: u128) -> bool {
+        self.dump(id)
+            .iter()
+            .any(|entry| entry.key == NodeId::from(key))
+    }
+
+    /// Starts nodes that all know each other.
+    fn mesh(&mut self, ids: &[u128], config: &Config) {
+        for id in ids {
+            self.spawn(*id, config);
+        }
+        for id in ids {
+            let others: Vec<u128> = ids.iter().copied().filter(|other| other != id).collect();
+            self.knows(*id, &others);
+        }
+    }
+}
+
+fn identifier(id: &str) -> Option<api::Selector> {
+    Some(api::Selector::Identifier(id.to_string()))
+}
+
+fn value(body: Option<Body>) -> Vec<u8> {
+    match body {
+        Some(Body::Values(values)) => values.elements.0[0].value.0.clone(),
+        other => panic!("expected values, got {other:?}"),
+    }
+}
+
+const KEY: u128 = 0;
+
+/// The chain 8 -> 2 -> 1 towards [KEY]: 1 is the root, 2 a replica (k = 2).
+fn chain(sim: &mut Sim, config: Config) {
+    let config = Config {
+        redundancy: 2,
+        ..config
+    };
+    for id in [8, 2, 1] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(8, &[2]);
+    sim.knows(2, &[8, 1]);
+    sim.knows(1, &[2]);
+}
+
+#[test]
+fn store_is_routed_to_root_and_replicated() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+
+    let sent_by_root = sim.sent_by(1);
+    let response = sim.store(8, KEY, 1, WireStoreMode::Write(Bytes(b"v".to_vec())));
+    assert_eq!(
+        response,
+        Body::Stored(StoreRsp {
+            created: true,
+            lifetime: Millis(60_000),
+        })
+    );
+    // the response and one direct store to the other replica, no digest round trip
+    assert_eq!(sim.sent_by(1) - sent_by_root, 2);
+
+    // the root replicated to 2, which answers fetches on the path (DHT-6)
+    assert_eq!(value(sim.fetch(2, KEY)), b"v");
+    sim.set_down(1, true);
+    assert_eq!(value(sim.fetch(8, KEY)), b"v");
+}
+
+#[test]
+fn root_answers_not_found_and_errors() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+
+    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::NotFound)));
+    sim.store(8, KEY, 5, WireStoreMode::Write(Bytes(b"v".to_vec())));
+    assert_eq!(
+        sim.store(8, KEY, 4, WireStoreMode::Refresh),
+        Body::Error(RpcError::Outdated { revision: 5 })
+    );
+    assert_eq!(
+        sim.store(8, KEY, 6, WireStoreMode::Delete),
+        Body::Stored(StoreRsp {
+            created: false,
+            lifetime: Millis(60_000),
+        })
+    );
+    // the tombstone reached the replica, which answers NotFound on the path
+    sim.set_down(1, true);
+    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::NotFound)));
+}
+
+/// A replica on the path answers from its live entry, the whole Single, Array or
+/// Dictionary, even if the selected element is missing: it eventually holds the state of
+/// the root (DHT-11), so lookups of missing elements are spread across the replicas
+/// (DHT-6).
+#[test]
+fn replicas_answer_missing_elements_of_their_entries() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+    // the root of both keys is 1, 2 is a replica on the path from 8
+    const ARRAY: u128 = 1;
+    let index = |i| Some(api::Selector::Index(i));
+    sim.put(8, KEY, EntryType::Dictionary, identifier("x"), b"1")
+        .unwrap();
+    sim.put(8, ARRAY, EntryType::Array, index(0), b"1").unwrap();
+
+    let sent_by_root = sim.sent_by(1);
+    assert_eq!(sim.get(8, KEY, identifier("z")), Err(api::Error::NotFound));
+    assert_eq!(sim.get(8, ARRAY, index(5)), Err(api::Error::NotFound));
+    assert_eq!(sim.sent_by(1), sent_by_root);
+}
+
+#[test]
+fn hop_limit_stops_routing() {
+    let mut sim = Sim::new();
+    chain(
+        &mut sim,
+        Config {
+            max_hops: 1,
+            ..Config::default()
+        },
+    );
+
+    // 8 forwards (hop 1), 2 must not forward again
+    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::HopLimit)));
+    // 2 is one hop closer
+    assert_eq!(sim.fetch(2, KEY), Some(Body::Error(RpcError::NotFound)));
+}
+
+#[test]
+fn disconnected_node_answers_routed_requests() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+    sim.event(8, KiraEvent::Disconnected);
+    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::NotFound)));
+}
+
+#[test]
+fn restores_are_chunked() {
+    let unit = |size| WireUnit {
+        key: WireOption(None),
+        revision: 1,
+        exists: true,
+        remaining: Millis(1000),
+        token: Token([0; 32]),
+        value: WireOption(Some(WireUnitValue::Bytes(Bytes(vec![0; size])))),
+    };
+    assert_eq!(chunks(Vec::new()).len(), 0);
+    assert_eq!(chunks(vec![unit(10); 3]).len(), 1);
+    let sizes: Vec<usize> = chunks(vec![unit(20_000); 5]).iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![2, 2, 1]);
+    // every chunk fits into a datagram
+    for chunk in chunks(vec![unit(16 * 1024); 7]) {
+        let message = Message::new(
+            1,
+            Body::Restore(RestoreReq {
+                origin: Origin {
+                    id: NodeId::from(1),
+                    address: address(1),
+                },
+                key: NodeId::from(1),
+                entry_type: WireEntryType::Single,
+                acknowledge: true,
+                units: List(chunk),
+            }),
+        );
+        assert!(message.encode().unwrap().len() <= crate::rpc::MAX_DATAGRAM);
+    }
+}
+
+/// k = 3
+fn config3() -> Config {
+    Config {
+        redundancy: 3,
+        ..Config::default()
+    }
+}
+
+/// 6 nodes, k = 3; [KEY] is closest to 1, 2 and 3.
+fn six(sim: &mut Sim) {
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config3());
+}
+
+#[test]
+fn put_and_get_across_nodes() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+
+    let granted = sim.put(6, KEY, EntryType::Single, None, b"hello").unwrap();
+    assert_eq!(granted, Duration::from_secs(600));
+    for id in 1..=6 {
+        assert_eq!(sim.values(id, KEY), Ok(vec![b"hello".to_vec()]));
+    }
+    // stored at the root and its k closest contacts to the key only
+    let holders: Vec<u128> = (1..=6).filter(|id| sim.holds(*id, KEY)).collect();
+    assert_eq!(holders, vec![1, 2, 3, 4]);
+    assert_eq!(sim.dump(1)[0].role, api::Role::Root);
+    assert_eq!(sim.dump(2)[0].role, api::Role::Replica);
+
+    let stat = sim.stat(6, KEY, None).unwrap();
+    assert!(stat.owned && stat.exists);
+    assert_eq!(stat.entry_type, EntryType::Single);
+    assert!(!sim.stat(4, KEY, None).unwrap().owned);
+    assert_eq!(sim.values(4, 9), Err(api::Error::NotFound));
+}
+
+#[test]
+fn only_the_owner_changes_an_entry() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    let (owner, other) = (5, 6);
+
+    sim.put(owner, KEY, EntryType::Single, None, b"a").unwrap();
+    assert_eq!(
+        sim.put(other, KEY, EntryType::Single, None, b"b"),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(
+        sim.delete(other, KEY, EntryType::Single, None),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(
+        sim.put(
+            other,
+            KEY,
+            EntryType::Array,
+            Some(api::Selector::Index(0)),
+            b"b"
+        ),
+        Err(api::Error::Unsupported)
+    );
+
+    let granted = sim.put(owner, KEY, EntryType::Single, None, b"c").unwrap();
+    // the tombstone expires with the entry (DHT-5)
+    let tombstone = sim.delete(owner, KEY, EntryType::Single, None).unwrap();
+    assert!(Duration::ZERO < tombstone && tombstone <= granted);
+    assert_eq!(sim.values(other, KEY), Err(api::Error::NotFound));
+    // the tombstone keeps the key until it expires (APP-5)
+    assert_eq!(
+        sim.put(other, KEY, EntryType::Single, None, b"d"),
+        Err(api::Error::PermissionDenied)
+    );
+    sim.put(owner, KEY, EntryType::Single, None, b"e").unwrap();
+    assert_eq!(sim.values(other, KEY), Ok(vec![b"e".to_vec()]));
+}
+
+#[test]
+fn calls_take_effect_in_call_order() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    let owner = 6;
+
+    let requests: Vec<RequestId> = [b"1", b"2", b"3"]
+        .into_iter()
+        .map(|value| {
+            let put = Sim::put_request(KEY, EntryType::Single, None, value, false);
+            sim.submit(owner, put)
+        })
+        .collect();
+    for request in requests {
+        assert!(sim.response(request).is_ok());
+    }
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"3".to_vec()]));
+}
+
+#[test]
+fn owner_relearns_its_revision_after_a_restart() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4, 5], &config);
+    sim.spawn(6, &config);
+    sim.knows(6, &[1, 2, 3, 4, 5]);
+    for id in 1..=5 {
+        sim.knows(id, &[6]);
+    }
+    for value in [b"a", b"b", b"c"] {
+        sim.put(6, KEY, EntryType::Single, None, value).unwrap();
+    }
+
+    // restarted with the same secret but without revisions
+    sim.spawn(6, &config);
+    sim.knows(6, &[1, 2, 3, 4, 5]);
+    sim.put(6, KEY, EntryType::Single, None, b"d").unwrap();
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"d".to_vec()]));
+    sim.delete(6, KEY, EntryType::Single, None).unwrap();
+}
+
+#[test]
+fn dictionaries_and_arrays() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    let (alice, bob, reader) = (4, 5, 6);
+
+    sim.put(alice, KEY, EntryType::Dictionary, identifier("a"), b"1")
+        .unwrap();
+    sim.put(bob, KEY, EntryType::Dictionary, identifier("b"), b"2")
+        .unwrap();
+    assert_eq!(
+        sim.put(bob, KEY, EntryType::Dictionary, identifier("a"), b"x"),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(
+        sim.values(reader, KEY),
+        Ok(vec![b"1".to_vec(), b"2".to_vec()])
+    );
+    let pair = sim.get(reader, KEY, identifier("b")).unwrap();
+    assert_eq!(pair.elements[0].selector, identifier("b"));
+    let stat = sim.stat(bob, KEY, identifier("b")).unwrap();
+    assert!(stat.owned && stat.element.is_some_and(|element| element.exists));
+
+    // deleting the whole dictionary deletes only the own pairs
+    sim.delete(alice, KEY, EntryType::Dictionary, None).unwrap();
+    assert_eq!(sim.values(reader, KEY), Ok(vec![b"2".to_vec()]));
+
+    let index = |i| Some(api::Selector::Index(i));
+    sim.put(alice, 7, EntryType::Array, index(2), b"x").unwrap();
+    sim.put(alice, 7, EntryType::Array, index(0), b"y").unwrap();
+    assert_eq!(
+        sim.values(reader, 7),
+        Ok(vec![b"y".to_vec(), b"x".to_vec()])
+    );
+    sim.delete(alice, 7, EntryType::Array, index(0)).unwrap();
+    assert_eq!(sim.values(reader, 7), Ok(vec![b"x".to_vec()]));
+}
+
+/// Without contacts or kirad, a node is the root of every key for its own operations
+/// (DHT-21).
+#[test]
+fn isolated_node_is_root_of_every_key() {
+    let mut sim = Sim::new();
+    sim.spawn(1, &Config::default());
+    sim.put(1, KEY, EntryType::Single, None, b"a").unwrap();
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"a".to_vec()]));
+    let dump = sim.dump(1);
+    assert_eq!(dump.len(), 1);
+    assert_eq!(dump[0].role, api::Role::Root);
+
+    sim.event(1, KiraEvent::Disconnected);
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"a".to_vec()]));
+    sim.put(1, 7, EntryType::Single, None, b"b").unwrap();
+    assert_eq!(sim.values(1, 7), Ok(vec![b"b".to_vec()]));
+    sim.delete(1, KEY, EntryType::Single, None).unwrap();
+    assert_eq!(sim.values(1, KEY), Err(api::Error::NotFound));
+    assert!(
+        sim.dump(1)
+            .iter()
+            .all(|entry| entry.role == api::Role::Root)
+    );
+    // answered without a single datagram
+    assert_eq!(sim.sent(), 0);
+}
+
+/// An entry stored while disconnected reaches its root once the node reconnects
+/// (DHT-13, DHT-21).
+#[test]
+fn entries_stored_while_disconnected_reach_the_root() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    sim.spawn(9, &config3());
+    sim.event(9, KiraEvent::Disconnected);
+    sim.put(9, KEY, EntryType::Single, None, b"a").unwrap();
+    assert_eq!(sim.values(5, KEY), Err(api::Error::NotFound));
+
+    sim.event(
+        9,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(9),
+            address: address(9),
+        }),
+    );
+    // 1 is the root of KEY and appears first
+    sim.knows(9, &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(sim.values(5, KEY), Ok(vec![b"a".to_vec()]));
+    // 1 is among the 3 closest contacts of 9 (1, 3 and 2), so 9 is a replica
+    assert_eq!(sim.dump(9)[0].role, api::Role::Replica);
+}
+
+/// A node that isn't a replica of a key anymore never restores its entry and deletes it
+/// with the next collect (DHT-17).
+#[test]
+fn dislodged_entries_are_collected_without_restores() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(20),
+        // the first collect runs after 120 s at the earliest
+        collect_interval: Duration::from_secs(240),
+        ..Config::default()
+    };
+    sim.mesh(&[129, 130, 131], &config);
+    sim.spawn(128, &config);
+    sim.event(128, KiraEvent::Disconnected);
+    sim.put(128, KEY, EntryType::Single, None, b"a").unwrap();
+
+    sim.event(
+        128,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+        }),
+    );
+    // 1 is the closest node to the key; it isn't running, so the restore to it (DHT-13)
+    // gets lost and this node stays the only holder
+    sim.knows(128, &[1, 129, 130, 131]);
+    // the restore to 1 gives up
+    sim.advance(Duration::from_secs(30));
+    // 1 isn't among the 3 closest contacts of this node (129, 130 and 131)
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+
+    let sent = sim.sent_by(128);
+    sim.advance(config.restore_interval * 3);
+    assert_eq!(sim.sent_by(128), sent);
+    for neighbor in [129, 130, 131] {
+        assert!(!sim.holds(neighbor, KEY));
+    }
+    // kept until the next collect, which deletes it before it expires after 600 s
+    assert!(sim.holds(128, KEY));
+    sim.advance(Duration::from_secs(400));
+    assert!(!sim.holds(128, KEY));
+}
+
+/// A dislodged entry may be outdated, so the node forwards Fetches instead of answering
+/// them with it (DHT-6, DHT-17).
+#[test]
+fn dislodged_entries_answer_no_fetches() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 129, 130, 131], &config);
+    sim.put(3, KEY, EntryType::Single, None, b"net").unwrap();
+
+    // another owner stores the key while disconnected
+    sim.spawn(128, &config);
+    sim.event(128, KiraEvent::Disconnected);
+    sim.put(128, KEY, EntryType::Single, None, b"own").unwrap();
+
+    sim.event(
+        128,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+        }),
+    );
+    // the replicas 1, 2 and 3 reject its restore: the entry has another owner
+    sim.knows(128, &[1, 2, 3, 129, 130, 131]);
+    // 200 reaches the key via 128
+    sim.spawn(200, &config);
+    sim.knows(200, &[128]);
+
+    // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131)
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+    assert!(sim.holds(128, KEY));
+    assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
+    assert_eq!(sim.values(200, KEY), Ok(vec![b"net".to_vec()]));
+}
+
+#[test]
+fn unreachable_root() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    sim.set_down(1, true);
+    let start = sim.now;
+    assert_eq!(
+        sim.put(6, KEY, EntryType::Single, None, b"a"),
+        Err(api::Error::Timeout)
+    );
+    // a routed request is sent once
+    assert_eq!(sim.now - start, Config::default().rpc_timeout);
+    assert_eq!(
+        sim.put(6, KEY, EntryType::Single, None, &[0; 20_000]),
+        Err(api::Error::TooLarge)
+    );
+}
+
+#[test]
+fn entries_move_to_a_closer_new_node() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[2, 3, 4, 5, 6], &config);
+    sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // 1 is closer than the root 2 and gets the entry from it (DHT-13)
+    sim.spawn(1, &config);
+    sim.knows(1, &[2, 3, 4, 5, 6]);
+    for id in 2..=6 {
+        sim.knows(id, &[1]);
+    }
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(1)[0].role, api::Role::Root);
+
+    // 4 knows 3 nodes closer to the key now, but stays a replica: 1, the closest node
+    // to the key, is among its 3 closest contacts (5, 6 and 1)
+    sim.advance(config.collect_interval * 2);
+    assert_eq!(sim.dump(4)[0].role, api::Role::Replica);
+    assert!(sim.holds(2, KEY) && sim.holds(3, KEY));
+    assert_eq!(sim.values(6, KEY), Ok(vec![b"v".to_vec()]));
+}
+
+#[test]
+fn periodic_restores_repair_a_replica() {
+    let mut sim = Sim::new();
+    // well below the lifetime of the entry
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // replica 3 restarts empty; the others keep it as contact, so no proactive restore
+    sim.spawn(3, &config);
+    sim.knows(3, &[1, 2, 4, 5, 6]);
+    assert!(!sim.holds(3, KEY));
+
+    let sent = sim.sent();
+    sim.advance(config.restore_interval * 2);
+    assert!(sim.holds(3, KEY));
+    // digests suppress each other: far fewer than every replica restoring every round
+    assert!(sim.sent() - sent < 30, "{}", sim.sent() - sent);
+}
+
+#[test]
+fn entries_expire_everywhere() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4], &config);
+    sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // granted 600 s; restores and reads don't extend it
+    sim.advance(Duration::from_secs(300));
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"v".to_vec()]));
+    sim.advance(Duration::from_secs(301));
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+    sim.advance(config.collect_interval * 2);
+    for id in 1..=4 {
+        assert!(!sim.holds(id, KEY));
+    }
+}
+
+#[test]
+fn keep_alive_outlives_the_granted_lifetime() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    let owner = 6;
+    sim.put_with(owner, KEY, EntryType::Single, None, b"kept", true)
+        .unwrap();
+    sim.put_with(owner, 7, EntryType::Single, None, b"not", false)
+        .unwrap();
+
+    // granted 600 s, refreshed at least every 300 s
+    sim.advance(Duration::from_secs(2000));
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"kept".to_vec()]));
+    assert_eq!(sim.values(1, 7), Err(api::Error::NotFound));
+    let lifetime = sim.get(1, KEY, None).unwrap().elements[0].lifetime;
+    assert!(lifetime > Duration::from_secs(300), "{lifetime:?}");
+
+    // deleting stops it
+    sim.delete(owner, KEY, EntryType::Single, None).unwrap();
+    sim.advance(Duration::from_secs(2000));
+    assert_eq!(sim.values(1, KEY), Err(api::Error::NotFound));
+}
+
+#[test]
+fn keep_alive_stores_a_lost_entry_again() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    sim.put_with(6, KEY, EntryType::Single, None, b"kept", true)
+        .unwrap();
+
+    // the root and its k closest contacts restart empty
+    for id in [1, 2, 3, 4] {
+        sim.spawn(id, &config);
+        let others: Vec<u128> = (1..=6).filter(|other| *other != id).collect();
+        sim.knows(id, &others);
+    }
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+
+    sim.advance(Duration::from_secs(400));
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"kept".to_vec()]));
+}
+
+#[test]
+fn keep_alive_stops_when_another_node_owns_the_key() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    sim.put_with(6, KEY, EntryType::Single, None, b"first", true)
+        .unwrap();
+
+    // the replicas lose the entry and another node claims the key meanwhile
+    for id in [1, 2, 3] {
+        sim.spawn(id, &config);
+        let others: Vec<u128> = (1..=6).filter(|other| *other != id).collect();
+        sim.knows(id, &others);
+    }
+    sim.put_with(5, KEY, EntryType::Single, None, b"second", true)
+        .unwrap();
+
+    // the first owner's refresh is rejected, so it gives up and sends nothing anymore
+    sim.advance(Duration::from_secs(400));
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"second".to_vec()]));
+    let sent = sim.sent_by(6);
+    sim.advance(Duration::from_secs(2000));
+    assert_eq!(sim.sent_by(6), sent);
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"second".to_vec()]));
+}
+
+/// The values of a large Dictionary don't fit into one Pulled response: the receiver of
+/// the Restore pulls the remaining pairs again (DHT-15).
+#[test]
+fn large_entries_are_pulled_in_rounds() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[2, 3, 4, 5], &config);
+    // two pairs of the largest value fit into one response
+    let value = vec![7; config.max_value_size];
+    for id in 0..8 {
+        sim.put(
+            5,
+            KEY,
+            EntryType::Dictionary,
+            identifier(&id.to_string()),
+            &value,
+        )
+        .unwrap();
+    }
+
+    sim.spawn(1, &config);
+    sim.knows(1, &[2, 3, 4, 5]);
+    for id in 2..=5 {
+        sim.knows(id, &[1]);
+    }
+    assert_eq!(sim.dump(1)[0].elements.len(), 8);
+    // the acknowledgement of the proactive restore and one Pull per round
+    assert_eq!(sim.sent_by(1), 1 + 4);
+}
+
+/// The proactive restore (DHT-13) is acknowledged and repeated until the new contact's
+/// DHT module answers.
+#[test]
+fn restores_reach_a_contact_whose_dht_starts_late() {
+    let mut sim = Sim::new();
+    // no periodic restore within the test
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // kirad of 1 is up and reported as contact, its DHT module isn't yet
+    sim.spawn(1, &config);
+    sim.knows(1, &[2, 3, 4, 5]);
+    sim.set_down(1, true);
+    for id in 2..=5 {
+        sim.knows(id, &[1]);
+    }
+    sim.advance(Duration::from_secs(2));
+    sim.set_down(1, false);
+    assert!(!sim.holds(1, KEY));
+
+    sim.advance(config.rpc_timeout * 3);
+    assert!(sim.holds(1, KEY));
+}
+
+/// The cores are deterministic: the same inputs at the same times give the same
+/// datagrams.
+#[test]
+fn simulations_repeat_exactly() {
+    fn run() -> (Vec<(Ipv6Addr, usize)>, Vec<api::LocalEntry>) {
+        let mut sim = Sim::new();
+        let config = Config {
+            redundancy: 3,
+            restore_interval: Duration::from_secs(60),
+            ..Config::default()
+        };
+        sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+        sim.put_with(6, KEY, EntryType::Single, None, b"v", true)
+            .unwrap();
+        sim.put(5, 7, EntryType::Dictionary, identifier("a"), b"w")
+            .unwrap();
+        sim.spawn(3, &config);
+        sim.knows(3, &[1, 2, 4, 5, 6]);
+        sim.advance(Duration::from_secs(3000));
+        let sent = sim.sent.iter().map(|(a, n)| (*a, *n)).collect();
+        (sent, sim.dump(3))
+    }
+    assert_eq!(run(), run());
+}

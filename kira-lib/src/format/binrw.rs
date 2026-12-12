@@ -7,7 +7,7 @@
 // 2. Create dedicated ProtocolObjectType structs
 // 3. Provide Serialization and Deserialization on structs by trait
 // 5. Either utilize binrw macros on the ProtocolObjectType structs
-//    or even support zerocopy (crate, pro: zero-copy, encodes endianess in type system,
+//    or even support zerocopy (crate, pro: zero-copy, encodes endianness in type system,
 //    struct size == bytesize => less magic numbers)
 // 6. Don't iterate over whole payload to find each ProtocolObjectType
 //    but deserialize them as they come (possibly Vec<ProtocolObject>).

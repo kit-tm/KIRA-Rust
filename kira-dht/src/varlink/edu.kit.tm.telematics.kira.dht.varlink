@@ -1,0 +1,135 @@
+# Distributed hash table (DHT) of KIRA.
+#
+# A key-value store with ownership, see the application interface (APP-*)
+# of the DHT specification (docs/dht-draft.md).
+#
+# Values are byte strings encoded as base64 (RFC 4648, with padding).
+# Lifetimes are durations in seconds.
+interface edu.kit.tm.telematics.kira.dht
+
+# Identifies an entry (APP-DM-4). Exactly one field must be set.
+type Key (
+  # Application key, mapped to a key ID by SHAKE-256 (ADR-0004).
+  name: ?string,
+  # Key ID as hexadecimal string of up to 28 characters (112 bit).
+  id: ?string
+)
+
+# Type of an entry (APP-DM-1 to APP-DM-3).
+type EntryType (single, array, dictionary)
+
+# Selects an element of an entry (APP-DM-5). At most one field may be set.
+# Single entries take no selector.
+type Selector (
+  # Index of an element of an array.
+  index: ?int,
+  # Identifier of an element of a dictionary.
+  identifier: ?string
+)
+
+# An element of an entry.
+type Element (
+  # Selector of the element; null for single entries.
+  selector: ?Selector,
+  # The value, base64 encoded.
+  value: string,
+  # Remaining lifetime in seconds.
+  lifetime_secs: int
+)
+
+# Metadata of an element of a dictionary.
+type ElementStat (
+  # False if the element has been deleted.
+  exists: bool,
+  # Remaining lifetime in seconds.
+  lifetime_secs: int
+)
+
+# Role of this node for an entry stored locally.
+type Role (root, replica, dislodged, cache)
+
+# An element of an entry stored locally.
+# Single and array entries share one set of metadata among their elements.
+type LocalElement (
+  # Selector of the element; null for single entries.
+  selector: ?Selector,
+  # Revision set by the data owner.
+  revision: int,
+  # False for a tombstone.
+  exists: bool,
+  # Remaining lifetime in seconds.
+  lifetime_secs: int,
+  # Size of the value in bytes.
+  size: int
+)
+
+# An entry stored locally on this node (APP-7).
+type LocalEntry (
+  # Key ID as hexadecimal string.
+  key_id: string,
+  entry_type: EntryType,
+  role: Role,
+  elements: []LocalElement
+)
+
+# Stores a value (APP-OP-1). Creates the entry or element, or overwrites it.
+# Only the data owner may update an existing entry.
+# `lifetime_secs` is the requested lifetime; null requests the default lifetime.
+# With `keep_alive`, this node refreshes the entry before it expires (APP-3).
+# Returns the granted lifetime, which may be shorter than requested.
+method Put(
+  key: Key,
+  entry_type: EntryType,
+  selector: ?Selector,
+  value: string,
+  lifetime_secs: ?int,
+  keep_alive: ?bool
+) -> (lifetime_secs: int)
+
+# Fetches the value of an entry (APP-OP-2).
+# Without a selector, all elements of an array or dictionary are returned.
+# If `entry_type` is given, it must match the type of the entry.
+method Get(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
+  entry_type: EntryType,
+  elements: []Element
+)
+
+# Fetches the metadata of an entry (APP-OP-3).
+# `owned` is set if this node is the data owner.
+# `element` is only set for dictionaries with a selector.
+# If `entry_type` is given, it must match the type of the entry.
+method Stat(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
+  entry_type: EntryType,
+  exists: bool,
+  owned: bool,
+  lifetime_secs: int,
+  element: ?ElementStat
+)
+
+# Deletes an entry, or an element of it with a selector (APP-OP-4).
+# Only the data owner may delete an entry.
+method Delete(key: Key, entry_type: EntryType, selector: ?Selector) -> ()
+
+# The entries stored locally on this node for diagnostics (APP-7).
+method DumpLocal() -> (entries: []LocalEntry)
+
+# There is no live entry or element under the key.
+error NotFound ()
+
+# This node is not the data owner of the entry.
+error PermissionDenied ()
+
+# A newer version of the entry exists.
+error Conflict ()
+
+# The operation or selector does not fit the type of the entry.
+error Unsupported ()
+
+# The key, value or entry exceeds a limit of a node.
+error TooLarge ()
+
+# An argument is malformed, e.g. the key, selector, value or lifetime.
+error InvalidArgument (argument: string)
+
+# The operation has not been answered in time.
+error Timeout ()

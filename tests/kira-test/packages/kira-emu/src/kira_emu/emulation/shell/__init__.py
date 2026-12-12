@@ -80,6 +80,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--dht-binary",
+        default=REPO_ROOT / "target" / "debug" / "kira-dht",
+        type=Path,
+        help="path to the binary of the DHT module (kira-dht) started on every node",
+    )
+    parser.add_argument(
+        "--no-dht",
+        action="store_true",
+        help="don't start the DHT module (kira-dht) on the nodes",
+    )
+    parser.add_argument(
         "-l",
         "--log-processing",
         action="store_true",
@@ -202,6 +213,12 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
     parser = build_arg_parser()
     args = parser.parse_args()
     ip_prefixes = ip_prefixes_from_args(parser, args)
+    dht_binary: Path | None = None if args.no_dht else args.dht_binary
+    if dht_binary is not None and not dht_binary.is_file():
+        parser.error(
+            f"kira-dht binary '{dht_binary}' not found:"
+            " build it with `cargo build` or pass --no-dht"
+        )
     if args.seed is not None:
         random.seed(args.seed)
 
@@ -243,6 +260,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         kirad_binary=args.binary,
         perf=args.flamegraph,
         ip_prefixes=ip_prefixes,
+        dht_binary=dht_binary,
         cluster=cluster,
         start_interval=args.start_interval,
         start_batch=args.start_batch,

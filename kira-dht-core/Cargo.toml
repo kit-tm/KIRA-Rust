@@ -1,0 +1,28 @@
+[package]
+name = "kira-dht-core"
+version = "0.1.0"
+description = "Sans-IO core of the distributed hash table (DHT) module of KIRA"
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+
+[lib]
+name = "kira_dht_core"
+path = "src/lib.rs"
+
+
+# No IO, no async runtime and no clock: the core is driven by its caller (see kira-dht).
+[dependencies]
+kira-r2kad = { path = "../kira-r2kad", default-features = false }
+
+# Encoding of the RPCs between DHT modules
+binrw = { workspace = true }
+derive_more = { workspace = true }
+# Hash function of key IDs, tokens and fingerprints: SHAKE-256
+digest = { workspace = true }
+shake = { workspace = true }
+# Seeded randomness of the core: RPC nonces and timer jitter
+rand = { workspace = true }
+tracing = { workspace = true }

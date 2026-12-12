@@ -25,25 +25,40 @@ a second after a link came up.
 
 # Usage
 
-You can test topologies interactively using a shell called _kiratest_ (formerly _nesttest_, when it was built on NeST).
-To start the shell run the following command
+You can test topologies interactively using a shell called _kiratest_.
+Instructions on how to use the shell can be acquired by typing `help` inside the
+shell. To start the shell on the minimal topology (20 nodes):
 ```sh
 uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 ```
 
 It is recommended to automatically create the directory `/var/run/netns` on boot.
 Otherwise, you have to manually create the directory once before running
-_kiratest_ in unshare(2) isolation.
-This can be achieved using tmpfiles.d(5):
+_kiratest_ in unshare(2) isolation. This can be achieved using tmpfiles.d(5):
 ```sh
 printf "d /run/netns 0755 root root -\n" | sudo install -m 0644 /dev/stdin /etc/tmpfiles.d/netns.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/netns.conf
 ```
 
-**Note:** Currently, unshare(2) isolation of _kiratest_ isn't supported if you want to collect OpenTelemetry data
-(`--otel` option). You have to ensure to have `CAP_SYS_ADMIN`[^cap_sys_admin] to create the namespaces.
+**Note:** Currently, unshare(2) isolation of _kiratest_ isn't supported if you want
+to collect OpenTelemetry data (`--otel` option). You have to ensure to have
+`CAP_SYS_ADMIN`[^cap_sys_admin] to create namespaces (and manage networking).
 
-Instructions on how to use the shell can be acquired by typing `help` inside the shell.
+### Distributed Hash Table
+
+The shell starts the DHT module `kira-dht` next to `kirad` on every node.
+The shell commands `store`, `fetch` and `local_hashtable` use the varlink interface
+of `kira-dht`.
+The log is written next to the one of `kirad` (`log/<node>.dht.log`). Its options
+can be set by the `KIRA_DHT_*` environment variables (see `cargo run -p kira-dht -- --help`).
+
+The `kira-dht` binary can be built using
+```
+cargo build -p kira-dht
+```
+By default, `target/debug/kira-dht` is used. Another binary can be passed with
+`--dht-binary` (none with `--no-dht`). The `check` shell-command shows if a working
+DHT was detected at the node.
 
 ## `kirad` integration tests
 
@@ -52,7 +67,7 @@ They are using the [pytest] framework.
 
 The required `kirad` binaries are automatically compiled by pytest.
 Alternatively you can provide paths to already compiled binaries
-using the environment variables `KIRAD_BIN` and `KIRAD_BIN_SMALL-K`.
+using the environment variables `KIRAD_BIN`, `KIRAD_BIN_SMALL-K` and `KIRA_DHT_BIN`.
 You can specify a list of special topology files separated by colons
 using the `KIRA_TOPOS` environment variable.
 Otherwise, generic tests run on `tiny.gml`, `triangle.gml`, `minimal.gml` and

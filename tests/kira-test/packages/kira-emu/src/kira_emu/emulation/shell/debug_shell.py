@@ -33,7 +33,13 @@ from kira_emu import netns
 from kira_emu.emulation.imager import KIRAImager
 from kira_emu.emulation.kelly_gui import KellyGuiProxy, component_topology, netns_path
 from kira_emu.emulation.link import ForeignLink, KIRALink, VxlanLink
-from kira_emu.emulation.node import KIRANode
+from kira_emu.emulation.node import (
+    DhtError,
+    EntryType,
+    KIRANode,
+    KIRANodeDht,
+    Selector,
+)
 from kira_emu.emulation.shell.util import (
     StoreKIRAIP,
     StoreNode,
@@ -49,6 +55,16 @@ BLUE = "\x01\033[94m\x02"
 
 BOLD = "\x01\033[1m\x02"
 RESET = "\x01\033[0m\x02"
+
+
+def _type_name(entry_type: EntryType) -> str:
+    """The name of the entry type in the shell."""
+    return {"single": "single entry", "array": "list", "dictionary": "dict"}[entry_type]
+
+
+def _element_name(key: str, selector: Selector) -> str:
+    """The key of the entry, followed by the selector of an element."""
+    return key if selector is None else f"{key}[{selector}]"
 
 
 @init_argparser
@@ -217,6 +233,7 @@ class DebugShell[T](Cmd):
     def do_exec(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
         cmd = args.cmd
+        print(cmd)
 
         p = node.exec(cmd, logfile=sys.stdout)
         exit_code = p.wait()
@@ -275,10 +292,64 @@ class DebugShell[T](Cmd):
         else:
             print(node_id)
 
+    @staticmethod
+    def _add_entry_args(parser: argparse.ArgumentParser) -> None:
+        """Adds the type and selector of an entry of the DHT to the parser."""
+        types = parser.add_mutually_exclusive_group()
+        for flag, entry_type in (
+            ("--single", "single"),
+            ("--list", "array"),
+            ("--dict", "dictionary"),
+        ):
+            types.add_argument(
+                flag,
+                dest="entry_type",
+                action="store_const",
+                const=entry_type,
+            )
+
+        selectors = parser.add_mutually_exclusive_group()
+        selectors.add_argument(
+            "--idx",
+            type=int,
+            help="index of an element of a list (implies --list)",
+        )
+        selectors.add_argument(
+            "--key",
+            dest="identifier",
+            help="key of an element of a dictionary (implies --dict)",
+        )
+
+    def _entry_args(
+        self, args: argparse.Namespace
+    ) -> tuple[EntryType | None, Selector] | None:
+        """The type and selector of the entry; `None` if they contradict each other.
+
+        The type is inferred from the selector if not given.
+        """
+
+        if args.idx is not None:
+            implied, selector = "array", args.idx
+        elif args.identifier is not None:
+            implied, selector = "dictionary", args.identifier
+        else:
+            return args.entry_type, None
+
+        # check that supplied entry_type matches entry_type implied by selector
+        if args.entry_type not in {None, implied}:
+            flag = "--idx" if implied == "array" else "--key"
+            print(f"ERR: {flag} selects an element of a {_type_name(implied)}")
+            self._cmd_failed()
+            return None
+        return implied, selector
+
     @property
     def _store_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description="Store a key-value pair in the Distributed Hash Table."
+            description=(
+                "Store a value in the Distributed Hash Table: a single entry,"
+                " or an element of a list or dictionary."
+            )
         )
         parser.add_argument(
             "node",
@@ -287,25 +358,63 @@ class DebugShell[T](Cmd):
             help="identifier of the node to store from",
         )
         parser.add_argument(
-            "key",
-            help="Key",
+            "entry_key",
+            metavar="key",
+            help="key of the entry",
         )
         parser.add_argument(
             "value",
             help="Value",
+        )
+        self._add_entry_args(parser)
+        parser.add_argument(
+            "-l",
+            "--lifetime",
+            type=int,
+            help="requested lifetime in seconds (default: of the DHT module)",
+        )
+        parser.add_argument(
+            "--keep-alive",
+            action="store_true",
+            help="the node refreshes the entry before it expires",
         )
         return parser
 
     @with_argparser("_store_parser")
     def do_store(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
-        # TODO: parse result of store to catch failure
-        print(node.api.store(args.key, args.value))
+        entry = self._entry_args(args)
+        if entry is None:
+            return
+        entry_type, selector = entry
+        entry_type = entry_type or "single"
+        if entry_type != "single" and selector is None:
+            flag = "--idx" if entry_type == "array" else "--key"
+            print(f"ERR: storing in a {_type_name(entry_type)} needs {flag}")
+            self._cmd_failed()
+            return
+
+        try:
+            lifetime = node.dht.store(
+                args.entry_key,
+                args.value,
+                entry_type,
+                selector,
+                args.lifetime,
+                args.keep_alive,
+            )
+        except DhtError as e:
+            self._dht_failed(node, e, args.entry_key, entry_type)
+            return
+        print(f"Stored {_element_name(args.entry_key, selector)} for {lifetime} s")
 
     @property
     def _fetch_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description="Obtain the value of a key in the Distributed Hash Table."
+            description=(
+                "Obtain an entry of the Distributed Hash Table, whatever its type,"
+                " or an element of it."
+            )
         )
         parser.add_argument(
             "node",
@@ -314,27 +423,66 @@ class DebugShell[T](Cmd):
             help="identifier of the node to start the fetch query",
         )
         parser.add_argument(
-            "key",
-            help="Key",
+            "entry_key",
+            metavar="key",
+            help="key of the entry",
         )
+        self._add_entry_args(parser)
         return parser
 
     @with_argparser("_fetch_parser")
     def do_fetch(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
-        key = args.key
+        key = args.entry_key
+        entry = self._entry_args(args)
+        if entry is None:
+            return
+        entry_type, selector = entry
 
-        res = node.api.fetch(key)
-        if len(res) == 0:
-            print(f"No value with key {key} found!")
-            self._cmd_failed()
-        elif len(res) == 1:
-            print(f"{key}={res[0]}")
-        else:
-            print(f"{key}=[")
-            for value in res:
-                print(f"    {value},")
-            print("]")
+        try:
+            entry_type, elements = node.dht.get(key, entry_type, selector)
+        except DhtError as e:
+            if e.not_found:
+                print(f"No value with key {_element_name(key, selector)} found!")
+                self._cmd_failed()
+            else:
+                self._dht_failed(node, e, key, entry_type)
+            return
+
+        if entry_type == "single" or selector is not None:
+            for element_selector, value in elements:
+                print(f"{_element_name(key, element_selector)}={value}")
+            return
+        brackets = "[]" if entry_type == "array" else "{}"
+        print(f"{key} ({_type_name(entry_type)}) = {brackets[0]}")
+        for element_selector, value in elements:
+            print(f"    {element_selector}: {value}")
+        print(brackets[1])
+
+    def _dht_failed(
+        self,
+        node: KIRANode,
+        error: DhtError,
+        key: str,
+        entry_type: EntryType | None,
+    ) -> None:
+        """Reports a failed call of the DHT.
+
+        Names the actual type on a mismatch.
+        """
+        self._cmd_failed()
+        if error.error == f"{KIRANodeDht.INTERFACE}.Unsupported" and entry_type:
+            try:
+                actual = node.dht.entry_type(key)
+            except DhtError:
+                actual = None
+            if actual is not None and actual != entry_type:
+                print(
+                    f"ERR: {key} is a {_type_name(actual)},"
+                    f" not a {_type_name(entry_type)}"
+                )
+                return
+        print(f"ERR: {error}")
 
     @property
     def _routing_table_parser(self) -> argparse.ArgumentParser:
@@ -437,7 +585,7 @@ class DebugShell[T](Cmd):
     @property
     def _local_hashtable_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description="Dumps the local hashtable (part of the DHT) of a node."
+            description="Dumps the entries of the DHT stored locally on a node."
         )
         parser.add_argument(
             "node",
@@ -451,12 +599,28 @@ class DebugShell[T](Cmd):
     def do_local_hashtable(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.local_hashtable()
-        if res is None:
-            print("ERR: API call failed")
+        try:
+            entries = node.dht.local_entries()
+        except DhtError as e:
+            print(f"ERR: {e}")
             self._cmd_failed()
             return
-        print(res)
+        if not entries:
+            print("No entries stored locally.")
+        for entry in entries:
+            print(f"{entry['key_id']} {entry['entry_type']} ({entry['role']})")
+            for element in entry["elements"]:
+                selector = element.get("selector") or {}
+                name = selector.get("index", selector.get("identifier"))
+
+                prefix = f"[{name}] " if name is not None else ""
+                state = "" if element["exists"] else ", deleted"
+                revision = element["revision"]
+
+                print(
+                    f"    {prefix}revision {revision},"
+                    f" {element['size']} B, {element['lifetime_secs']} s left{state}"
+                )
 
     @property
     def _checkup_parser(self) -> argparse.ArgumentParser:
@@ -480,17 +644,28 @@ class DebugShell[T](Cmd):
                     print(f"Node {n} is down.")
                     all_up = False
                     self._cmd_failed()
+                elif self._dht_down(n):
+                    print(f"DHT module of node {n} is down.")
+                    all_up = False
+                    self._cmd_failed()
             if all_up:
                 print("All nodes are up!")
 
             return
 
         node: KIRANode = args.node
-        if node.is_up():
-            print(f"Node {node} is up")
-        else:
+        if node.is_down():
             print(f"Node {node} is not up")
             self._cmd_failed()
+        elif self._dht_down(node):
+            print(f"Node {node} is up, but not its DHT module")
+            self._cmd_failed()
+        else:
+            print(f"Node {node} is up")
+
+    def _dht_down(self, node: KIRANode) -> bool:
+        """Returns if the DHT module of the node is down although it was started."""
+        return self.test.dht_binary is not None and not node.dht.is_up()
 
     @property
     def _next_ip_parser(self) -> argparse.ArgumentParser:
@@ -1215,6 +1390,7 @@ class DebugShell[T](Cmd):
             print("p = Paths inside the vicinity radius setup (nftables, known)")
             print("r = Paths of Contacts inside the Routing Table setup (known)")
             print("a = Additional nodes in Vicinity Graph")
+            print("d = DHT module (kira-dht) serves its varlink interface")
 
         if fail:
             if not self.quiet:
@@ -1225,7 +1401,7 @@ class DebugShell[T](Cmd):
     @property
     def _closest_to(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description=("Get the closest node to a key (SHA1).")
+            description=("Get the closest node to the key ID of a DHT key.")
         )
         parser.add_argument(
             "key",
@@ -1235,10 +1411,11 @@ class DebugShell[T](Cmd):
 
     @with_argparser("_closest_to")
     def do_closest_to(self, args: argparse.Namespace) -> None:
-        hash_key = hashlib.sha256(args.key.encode("utf-8")).digest()[: NodeID.LENGTH]
+        # the key ID of kira-dht (ADR-0004)
+        hash_key = hashlib.shake_256(args.key.encode("utf-8")).digest(NodeID.LENGTH)
         key_int = int.from_bytes(hash_key, byteorder="big")
 
-        print(f"SHA-256 Hash: {key_int:0{NodeID.LENGTH}x}")
+        print(f"SHAKE-256 Hash: {key_int:0{NodeID.LENGTH}x}")
         print(f"    {key_int:0{NodeID.LENGTH * 8}b}")
         print()
 
@@ -1377,12 +1554,15 @@ class DebugShell[T](Cmd):
 
         in_netns = netns.pids(self.test.topology.nodes)
         for node in self.test.topology.nodes:
+            node.dht.close()
             for pid in in_netns[node.id]:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGTERM)
 
             if self.post_process_log_files:
                 self.process_log_file(node.logfile)
+                if node.dht_logfile.exists():
+                    self.process_log_file(node.dht_logfile)
 
         # TODO: still partially broken, python processes are not killed for some reason
 
@@ -1418,7 +1598,6 @@ class DebugShell[T](Cmd):
             self.cmdqueue.extend(f.read().splitlines())
 
     def precmd(self, line: str) -> str:
-        line = line.lower()
         if self.file and "playback" not in line:
             print(line, file=self.file)
         if self.print_cmd:

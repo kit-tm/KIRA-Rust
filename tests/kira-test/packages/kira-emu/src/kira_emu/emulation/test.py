@@ -73,6 +73,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         daemons, so not all nodes contend for the CPU while they come up.
     start_batch : int, optional
         Number of daemons started at once with `start_interval` (default: 1).
+    dht_binary : path to kira-dht, optional
+        The DHT module started next to kirad on every node.
+        Without it, the nodes have no DHT.
 
     The daemons and namespaces exist until `close()` (also on leaving a `with` block).
     Tests that are still running at interpreter exit are closed then.
@@ -94,6 +97,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         start_batch: int | None = None,
         kellyd_binary: pathlib.Path | None = None,
         key_routing: bool | None = None,
+        dht_binary: pathlib.Path | None = None,
     ) -> None:
         self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
@@ -119,6 +123,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             logger.info(f"Cluster hosts: {cluster.describe()}")
 
         self.kirad_binary = kirad_binary
+        self.dht_binary = dht_binary
         self.processes: list[Popen] = []
         # arguments and wrapper of each node's kirad to start it again
         self._daemons: dict = {}
@@ -235,6 +240,12 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 # kellyd waits for the control socket of kirad
                 self.processes.append(node.start_kellyd(kellyd_binary))
 
+        # after kirad, so the DHT modules find it without waiting for a retry
+        if dht_binary is not None:
+            logger.info("Starting DHT modules ...")
+            for node in self.topology.nodes:
+                self.processes.append(node.start_dht(dht_binary))
+
     def _setup_cluster_links(self, cluster: Cluster) -> None:
         """Sets up the links to nodes on other hosts and between them."""
         graph = self.topology.topology
@@ -285,17 +296,21 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             del self.__dict__["_otel_node"]
 
     def stop_all_daemons(self, timeout: float = 10.0) -> bool:
-        """Stops kirad and kellyd of all nodes, killing those still running then.
+        """Stops kirad, kellyd and kira-dht of all nodes, killing those still running
+        then.
 
         All daemons are signalled at once, so the time doesn't grow with the network.
         Returns if no kirad is running anymore.
         """
+        for node in self.topology.nodes:
+            node.dht.close()
         # one scan of the processes for all nodes
         in_netns = netns.pids(self.topology.nodes)
         pids = [
             pid
             for node in self.topology.nodes
             for pid in (
+                *node.select_dht(in_netns[node.id]),
                 *node.select_kellyd(in_netns[node.id]),
                 *node.select_kirad(in_netns[node.id]),
             )

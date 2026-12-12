@@ -31,6 +31,7 @@ use kira_r2kad::domain::{
     protocol_event::{
         DebugEvent,
         DroppedPacket,
+        NorthboundRequest,
     },
 };
 pub use kira_r2kad::{
@@ -69,6 +70,10 @@ pub type DebugReceiver = Receiver<DebugEvent>;
 /// constructed using [crate::underlay::observe_underlay].
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::UnderlayUpdate] events.
 pub type UnderlayReceiver = Receiver<UnderlayNeighborUpdate>;
+/// [Receiver] of [NorthboundRequests](NorthboundRequest) of overlay applications.
+///
+/// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::Northbound] events.
+pub type NorthboundReceiver = Receiver<NorthboundRequest>;
 
 /// [Receiver] of the data packets the forwarding tier dropped because of an unknown PathIP.
 ///
@@ -91,6 +96,8 @@ pub struct R2KadInputChannels {
     pub debug: DebugReceiver,
     pub protocol_input: MessageReceiver,
     pub underlay: UnderlayReceiver,
+    /// Requests of overlay applications (optional).
+    pub northbound: Option<NorthboundReceiver>,
     /// Only forwarding tiers reporting dropped packets provide it.
     pub dropped_packets: Option<DroppedPacketReceiver>,
 }
@@ -124,6 +131,9 @@ pub(super) async fn input_fan_in(
                 MessageSource::NodeIp(sender) => Input::NodeIpMessage(msg, sender),
             };
             return Some((input, received_at));
+        }
+        Some(request) = recv_optional(&mut input_channels.northbound) => {
+            Input::Northbound(request)
         }
         Some(api) = input_channels.debug.recv() => {
             Input::Debug(api)

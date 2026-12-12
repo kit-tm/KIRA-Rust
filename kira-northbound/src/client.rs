@@ -1,0 +1,333 @@
+//! Client of the northbound interface of kirad (`edu.kit.tm.telematics.kira`).
+//!
+//! [KiraClient] provides what overlay applications require from KIRA in domain types.
+//! [NorthboundProxy] offers the raw calls with the wire types.
+//!
+//! A [KiraClient] owns one connection and handles one call at a time.
+//! [monitor_contacts](KiraClient::monitor_contacts) occupies the connection for as long
+//! as the stream lives, so use a separate client for it.
+
+use std::{
+    io,
+    net::Ipv6Addr,
+    str::FromStr,
+};
+
+use derive_more::{
+    Display,
+    Error,
+    From,
+};
+use futures::{
+    Stream,
+    StreamExt,
+};
+use kira_r2kad::domain::NodeId;
+
+// the wire types are named like the domain types of the client
+use crate::{
+    self as wire,
+    Address,
+};
+
+/// Calls of `edu.kit.tm.telematics.kira`, implemented for [zlink::Connection].
+#[zlink::proxy("edu.kit.tm.telematics.kira")]
+pub trait NorthboundProxy {
+    /// `GetNodeId`.
+    async fn get_node_id(&mut self) -> zlink::Result<Result<wire::NodeIdReply, wire::KiraError>>;
+    /// `Closest`.
+    async fn closest(
+        &mut self,
+        key: &str,
+        n: i64,
+    ) -> zlink::Result<Result<wire::ClosestReply, wire::KiraError>>;
+    /// `NextHop`.
+    async fn next_hop(
+        &mut self,
+        key: &str,
+    ) -> zlink::Result<Result<wire::NextHopReply, wire::KiraError>>;
+    /// `GetContact`.
+    async fn get_contact(
+        &mut self,
+        node_id: &str,
+    ) -> zlink::Result<Result<wire::GetContactReply, wire::KiraError>>;
+    /// `MonitorContacts` with the `more` flag.
+    #[zlink(more)]
+    async fn monitor_contacts(
+        &mut self,
+        initial: bool,
+    ) -> zlink::Result<
+        impl Stream<Item = zlink::Result<Result<wire::MonitorContactsReply, wire::KiraError>>>,
+    >;
+}
+
+/// This node as reported by kirad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    /// NodeID of this node.
+    pub id: NodeId,
+    /// IPv6 address of this node.
+    pub address: Ipv6Addr,
+}
+
+/// An overlay contact of the routing table of kirad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    /// NodeID of the contact.
+    pub id: NodeId,
+    /// IPv6 address of the contact, reachable via the fast-forwarding tier.
+    pub address: Ipv6Addr,
+    /// Whether the contact is currently valid (reachable).
+    pub valid: bool,
+    /// Overlay path to the contact: starts with an underlay neighbor, ends with the contact.
+    pub path: Vec<NodeId>,
+}
+
+/// Contact notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContactEvent {
+    /// The contact became valid, or is valid (initial events).
+    Valid(Contact),
+    /// The contact became invalid.
+    Invalid(Contact),
+    /// The contact was removed from the routing table.
+    Removed(Contact),
+    /// The contact `old` was replaced by `new`.
+    Replaced {
+        /// The replaced contact.
+        old: Contact,
+        /// The new contact.
+        new: Contact,
+    },
+}
+
+/// Next overlay hop towards a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextHop {
+    /// This node is the closest node to the key (root).
+    Local,
+    /// Forward to the contact.
+    Contact(Contact),
+}
+
+/// Errors of a [KiraClient].
+#[derive(Debug, Display, Error, From)]
+pub enum ClientError {
+    /// Connecting failed.
+    #[display("connecting to kirad failed: {_0}")]
+    Connect(io::Error),
+    /// The connection failed, e.g. kirad stopped.
+    #[display("connection to kirad failed: {_0}")]
+    #[from]
+    Connection(zlink::Error),
+    /// kirad answered with an error.
+    #[display("kirad answered with an error: {_0:?}")]
+    Kira(#[error(not(source))] wire::KiraError),
+    /// kirad answered with a malformed value.
+    #[display("invalid reply from kirad: {_0}")]
+    InvalidReply(#[error(not(source))] String),
+}
+
+/// Client of the northbound interface of kirad.
+#[derive(Debug)]
+pub struct KiraClient {
+    connection: zlink::Connection<zlink::tokio::unix::Stream>,
+}
+
+impl KiraClient {
+    /// Connects to kirad at `address` (`unix:PATH` or `unix:@NAME`).
+    ///
+    /// Must be called within a tokio runtime.
+    pub fn connect(address: &str) -> Result<Self, ClientError> {
+        let connection = Address::try_from(address)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+            .and_then(Address::connect_varlink)
+            .map_err(ClientError::Connect)?;
+        Ok(Self { connection })
+    }
+
+    /// NodeID and IPv6 address of this node.
+    pub async fn node(&mut self) -> Result<Node, ClientError> {
+        let reply = self
+            .connection
+            .get_node_id()
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(Node {
+            id: parse_node_id(&reply.node_id)?,
+            address: parse_address(&reply.address)?,
+        })
+    }
+
+    /// Up to `n` valid contacts strictly ordered by XOR distance to `key`.
+    pub async fn closest(&mut self, key: NodeId, n: usize) -> Result<Vec<Contact>, ClientError> {
+        let n = i64::try_from(n).unwrap_or(i64::MAX);
+        let reply = self
+            .connection
+            .closest(&key.to_string(), n)
+            .await?
+            .map_err(ClientError::Kira)?;
+        reply.contacts.into_iter().map(Contact::try_from).collect()
+    }
+
+    /// The next overlay hop towards `key`.
+    pub async fn next_hop(&mut self, key: NodeId) -> Result<NextHop, ClientError> {
+        let reply = self
+            .connection
+            .next_hop(&key.to_string())
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(match reply.next_hop {
+            Some(contact) => NextHop::Contact(contact.try_into()?),
+            None => NextHop::Local,
+        })
+    }
+
+    /// The contact with the given NodeID.
+    ///
+    /// [`None`] if it is unknown.
+    pub async fn contact(&mut self, id: NodeId) -> Result<Option<Contact>, ClientError> {
+        let reply = self
+            .connection
+            .get_contact(&id.to_string())
+            .await?
+            .map_err(ClientError::Kira)?;
+        reply.contact.map(Contact::try_from).transpose()
+    }
+
+    /// Subscribes to contact notifications.
+    ///
+    /// If `initial` is set, a [ContactEvent::Valid] is sent for every currently valid
+    /// contact first. The stream ends with an error once kirad stops or the connection
+    /// fails.
+    ///
+    /// __The connection of this client is occupied until it's dropped.__
+    pub async fn monitor_contacts(
+        &mut self,
+        initial: bool,
+    ) -> Result<impl Stream<Item = Result<ContactEvent, ClientError>> + '_, ClientError> {
+        let events = self.connection.monitor_contacts(initial).await?;
+        Ok(events.map(|reply| match reply {
+            Ok(Ok(reply)) => ContactEvent::try_from(reply.event),
+            Ok(Err(e)) => Err(ClientError::Kira(e)),
+            Err(e) => Err(ClientError::Connection(e)),
+        }))
+    }
+}
+
+fn parse_node_id(value: &str) -> Result<NodeId, ClientError> {
+    NodeId::from_str(value).map_err(|_| ClientError::InvalidReply(format!("NodeID `{value}`")))
+}
+
+fn parse_address(value: &str) -> Result<Ipv6Addr, ClientError> {
+    value
+        .parse()
+        .map_err(|_| ClientError::InvalidReply(format!("IPv6 address `{value}`")))
+}
+
+impl TryFrom<wire::Contact> for Contact {
+    type Error = ClientError;
+
+    fn try_from(contact: wire::Contact) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: parse_node_id(&contact.node_id)?,
+            address: parse_address(&contact.address)?,
+            valid: contact.valid,
+            path: contact
+                .path
+                .iter()
+                .map(|id| parse_node_id(id))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl TryFrom<wire::ContactEvent> for ContactEvent {
+    type Error = ClientError;
+
+    fn try_from(event: wire::ContactEvent) -> Result<Self, Self::Error> {
+        let contact = event.contact.try_into()?;
+        Ok(match event.kind {
+            wire::ContactEventKind::Valid => Self::Valid(contact),
+            wire::ContactEventKind::Invalid => Self::Invalid(contact),
+            wire::ContactEventKind::Removed => Self::Removed(contact),
+            wire::ContactEventKind::Replaced => {
+                let old = event.replaced.ok_or_else(|| {
+                    ClientError::InvalidReply("`replaced` event without old contact".to_string())
+                })?;
+                Self::Replaced {
+                    old: old.try_into()?,
+                    new: contact,
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use futures::TryStreamExt;
+
+    use super::*;
+
+    /// The contact stream ends once kirad closes the connection, e.g. as it stopped.
+    #[tokio::test]
+    async fn monitor_ends_when_kirad_stops() {
+        use std::os::{
+            linux::net::SocketAddrExt,
+            unix::net::{
+                SocketAddr,
+                UnixListener,
+            },
+        };
+
+        use tokio::io::{
+            AsyncReadExt,
+            AsyncWriteExt,
+        };
+
+        let name = format!("kira-dht-test-stops-{}", std::process::id());
+        let listener =
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        // fake kirad: answers the call with one event, then stops
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut call = vec![0u8; 4096];
+            let _ = stream.read(&mut call).await.unwrap();
+            let reply = br#"{"parameters":{"event":{"kind":"valid","contact":{"node_id":"1","address":"fc00::1","valid":true,"path":["1"]},"replaced":null}},"continues":true}"#;
+            stream.write_all(reply).await.unwrap();
+            stream.write_all(&[0]).await.unwrap();
+            // dropping the stream closes the connection
+        });
+
+        let mut client = KiraClient::connect(&format!("unix:@{name}")).unwrap();
+        let mut events = pin!(client.monitor_contacts(true).await.unwrap());
+        let first = events.try_next().await.unwrap().unwrap();
+        assert!(matches!(first, ContactEvent::Valid(_)));
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+            .await
+            .expect("stream doesn't end after kirad closed the connection");
+        assert!(!matches!(end, Some(Ok(_))), "{end:?}");
+    }
+
+    #[test]
+    fn connect_fails_without_kirad() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt = rt.enter();
+        assert!(matches!(
+            KiraClient::connect("unix:@kira-dht-test-nobody-listens"),
+            Err(ClientError::Connect(_))
+        ));
+        assert!(matches!(
+            KiraClient::connect("tcp:[::1]:1"),
+            Err(ClientError::Connect(_))
+        ));
+    }
+}

@@ -7,13 +7,15 @@ import logging
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import socket
 import sys
+import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, cached_property, singledispatchmethod
 from ipaddress import (
     AddressValueError,
@@ -22,10 +24,11 @@ from ipaddress import (
 )
 from itertools import chain
 from subprocess import PIPE, Popen, TimeoutExpired, run
-from typing import Any
+from typing import Any, ClassVar, Literal
 from urllib.parse import urlencode
 
 import networkx as nx
+import varlink
 from kira_common.domain import (
     ENV_NO_KEY_ROUTING,
     VICINITY_RADIUS,
@@ -120,23 +123,6 @@ class KIRANodeApi:
         stdout, _ = p.communicate()
         return stdout.decode("utf-8") if p.returncode == 0 else None
 
-    def store(self, key: str, data: str) -> str | None:
-        path = "dht/store"
-        return self.call(path, {"key": key}, data)
-
-    def fetch(self, key: str) -> list[str]:
-        path = "dht/fetch"
-        res = self.call(path, {"key": key})
-        if res is None:
-            return []
-
-        # decode
-        try:
-            res = json.loads(res)
-        except json.decoder.JSONDecodeError:
-            return []
-        return [base64.b64decode(value).decode("utf-8") for value in res]
-
     def routing_table(self) -> str | None:
         path = "_dev/routing-table"
         return self.call(path)
@@ -147,10 +133,6 @@ class KIRANodeApi:
 
     def vicinity_graph(self) -> str | None:
         path = "_dev/vicinity-graph"
-        return self.call(path)
-
-    def local_hashtable(self) -> str | None:
-        path = "dht/_dev/local-hashtable"
         return self.call(path)
 
     def kelly(
@@ -202,10 +184,259 @@ class KIRANodeApi:
         return NodeID.fromhex(res.get("node-id"))
 
 
+type EntryType = Literal["single", "array", "dictionary"]
+# Index of an element of a list or identifier of an element of a dictionary
+type Selector = int | str | None
+
+
+def varlink_selector(selector: Selector) -> dict[str, int | str] | None:
+    """The selector as parameter of the DHT interface."""
+    match selector:
+        case None:
+            return None
+        case int():
+            return {"index": selector}
+        case str():
+            return {"identifier": selector}
+
+
+def python_selector(selector: dict[str, Any] | None) -> Selector:
+    """The selector of a reply of the DHT interface."""
+    if selector is None:
+        return None
+    return selector.get("index", selector.get("identifier"))
+
+
+class DhtError(Exception):
+    """A failed call of the DHT module of a node.
+
+    `error` is the varlink error, e.g. `edu.kit.tm.telematics.kira.dht.NotFound`,
+    if the DHT module answered at all, and `parameters` its parameters.
+    """
+
+    def __init__(
+        self, message: str, error: str | None = None, parameters: Any = None
+    ) -> None:
+        super().__init__(message)
+        self.error = error
+        self.parameters = parameters
+
+    @property
+    def not_found(self) -> bool:
+        return self.error == f"{KIRANodeDht.INTERFACE}.NotFound"
+
+
+def connect_in_netns(ns: Namespace, address: str) -> socket.socket:
+    """Connects to the unix socket `address` in the network namespace.
+
+    Abstract sockets are scoped per network namespace, so the socket is created
+    while the calling thread entered it: The socket stays in it.
+    """
+    with ns.entered():
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(address)
+        except BaseException:
+            sock.close()
+            raise
+    return sock
+
+
+@dataclass(eq=False)
+class KIRANodeDht:
+    """
+    Access to the DHT module (kira-dht) of the node via its varlink interface.
+
+    Keys are application keys (names), values are UTF-8 strings.
+    The connection is kept open for all calls and reopened after it failed,
+    e.g. after kira-dht restarted. Calls are serialized.
+    """
+
+    INTERFACE = "edu.kit.tm.telematics.kira.dht"
+    # Fetches may wait for several timeouts of the DHT modules in a row
+    TIMEOUT = 30.0
+    # Answering `is_up` takes no time of the DHT
+    UP_TIMEOUT = 1.0
+    # Shared by all nodes: caches the parsed description of the interface
+    _client: ClassVar[varlink.Client] = varlink.Client()
+
+    node: KIRANode
+    _socket: socket.socket | None = field(default=None, init=False, repr=False)
+    # Handlers of the DHT interface and `org.varlink.service`, sharing the socket
+    _dht: Any = field(default=None, init=False, repr=False)
+    _service: Any = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+
+    def _connect(self) -> socket.socket:
+        """The socket connected to the DHT module; opened if there is none."""
+        if self._socket is None:
+            sock = connect_in_netns(
+                self.node,
+                KIRANode.DHT_VARLINK.removeprefix("unix:").replace("@", "\0", 1),
+            )
+            try:
+                sock.settimeout(self.UP_TIMEOUT)
+                self._dht = self._client.open(self.INTERFACE, connection=sock)
+                self._service = self._client.open(
+                    "org.varlink.service", connection=sock
+                )
+            except BaseException:
+                sock.close()
+                raise
+            self._socket = sock
+        return self._socket
+
+    def close(self) -> None:
+        """Closes the connection to the DHT module
+
+        The next call reopens it.
+        """
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.shutdown(socket.SHUT_RDWR)
+            self._socket.close()
+            self._socket = self._dht = self._service = None
+
+    def _call(
+        self, method: str, timeout: float, /, *, service: bool = False, **params: Any
+    ) -> dict[str, Any]:
+        """Calls a method of the DHT interface, or of `org.varlink.service`."""
+        with self._lock:  # parallel socket calls to varlink are bad
+            reused = self._socket is not None
+            while True:
+                try:
+                    self._connect().settimeout(timeout)
+                    handler = self._service if service else self._dht
+                    return getattr(handler, method)(**params)
+                except varlink.VarlinkError:
+                    # Error reply of the called method
+                    # The reply has been read completely: Connection can be reused
+                    raise
+                except OSError as e:
+                    # Close connection as reply may still be in-flight
+                    self.close()
+
+                    # Fresh connection failed, only try connecting once
+                    if not reused or isinstance(e, TimeoutError):
+                        raise
+
+                    # Try reconnecting to failed connection
+                    reused = False
+                except BaseException:
+                    self.close()
+                    raise
+
+    def call(self, method: str, **params: Any) -> dict[str, Any]:
+        """Calls a method of the DHT interface and returns the parameters of the reply.
+
+        Raises `DhtError` if the call fails.
+        """
+        try:
+            return self._call(method, self.TIMEOUT, **params)
+        except varlink.VarlinkError as e:
+            error = e.error()
+            message = f"{method} failed: {error.removeprefix(self.INTERFACE + '.')}"
+            if parameters := e.parameters():
+                message += f" {parameters}"
+            raise DhtError(message, error, parameters) from e
+        except OSError as e:
+            raise DhtError(f"{method} failed: {e}") from e
+
+    def is_up(self) -> bool:
+        """Returns if the DHT module serves its varlink interface."""
+        try:
+            self._call("GetInfo", self.UP_TIMEOUT, service=True)
+        except (OSError, varlink.VarlinkError):
+            return False
+        return True
+
+    def store(  # noqa: PLR0913, PLR0917
+        self,
+        key: str,
+        value: str,
+        entry_type: EntryType = "single",
+        selector: Selector = None,
+        lifetime: int | None = None,
+        keep_alive: bool = False,
+    ) -> int:
+        """Stores the value; returns the granted lifetime in seconds.
+
+        Elements of lists and dictionaries need a selector.
+        """
+        reply = self.call(
+            "Put",
+            key={"name": key},
+            entry_type=entry_type,
+            selector=varlink_selector(selector),
+            value=base64.b64encode(value.encode("utf-8")).decode("ascii"),
+            lifetime_secs=lifetime,
+            keep_alive=keep_alive,
+        )
+        return reply["lifetime_secs"]
+
+    def get(
+        self,
+        key: str,
+        entry_type: EntryType | None = None,
+        selector: Selector = None,
+    ) -> tuple[EntryType, list[tuple[Selector, str]]]:
+        """Returns the type of the entry and its elements with their selectors.
+
+        Without a selector, all elements are returned. If `entry_type` is given,
+        the entry must be of that type. Raises `DhtError`, also if there is no entry.
+        """
+        reply = self.call(
+            "Get",
+            key={"name": key},
+            entry_type=entry_type,
+            selector=varlink_selector(selector),
+        )
+        return reply["entry_type"], [
+            (
+                python_selector(element.get("selector")),
+                base64.b64decode(element["value"]).decode("utf-8", "backslashreplace"),
+            )
+            for element in reply["elements"]
+        ]
+
+    def entry_type(self, key: str) -> EntryType | None:
+        """Returns the type of the entry
+
+        `None` if there is none.
+        """
+        try:
+            return self.call("Stat", key={"name": key})["entry_type"]
+        except DhtError as e:
+            if e.not_found:
+                return None
+            raise
+
+    def fetch(self, key: str) -> list[str]:
+        """Returns the values of the entry"""
+        try:
+            _, elements = self.get(key)
+        except DhtError as e:
+            if e.not_found:
+                return []
+            raise
+        return [value for _, value in elements]
+
+    def local_entries(self) -> list[dict[str, Any]]:
+        """Returns the entries stored locally on the node."""
+        return self.call("DumpLocal")["entries"]
+
+
 class KIRANode(Namespace):
     """An emulated node: kirad in a network namespace of its own."""
 
     ENV_LOG_PATH = "KIRAD_LOG_PATH"
+    # All nodes share the host's file system:
+    # A socket file would be claimed by a single node.
+    # _Abstract sockets_ are scoped per network namespace.
+    KIRAD_VARLINK = "unix:@edu.kit.tm.telematics.kira"
+    DHT_VARLINK = "unix:@edu.kit.tm.telematics.kira.dht"
     # directory for the message statistics of kirad (`<node>.json`, see kira_emu.stats)
     ENV_STATS_DIR = "KIRA_STATS_DIR"
     DNS_ZONE = "kira.internal"
@@ -222,6 +453,7 @@ class KIRANode(Namespace):
         # binary of the last started kirad, which identifies its processes
         self.__kirad_binary: pathlib.Path | None = None
         self.__kellyd_binary: pathlib.Path | None = None
+        self.__dht_binary: pathlib.Path | None = None
         # whether kirad routes packets to KeyIPs (key-based routing)
         self.key_routing = True
         self.__node_id: NodeID | None = None
@@ -285,6 +517,10 @@ class KIRANode(Namespace):
         return KIRANodeApi(self)
 
     @cached_property
+    def dht(self) -> KIRANodeDht:
+        return KIRANodeDht(self)
+
+    @cached_property
     def logfile(self) -> pathlib.Path:
         raw_log_path = os.environ.get(self.ENV_LOG_PATH)
         if raw_log_path is None:
@@ -293,6 +529,10 @@ class KIRANode(Namespace):
             log_path = pathlib.Path(raw_log_path).resolve()
         log_path.mkdir(parents=True, exist_ok=True)
         return log_path / f"{self:02}.log"
+
+    @property
+    def dht_logfile(self) -> pathlib.Path:
+        return self.logfile.with_suffix(".dht.log")
 
     def start(
         self,
@@ -303,13 +543,15 @@ class KIRANode(Namespace):
     ) -> Popen:
         """Starts kirad in the node's namespace.
 
-        With `append`, the log file is continued (e.g., on a restart) instead of truncated.
+        With `append`, the log file is continued (e.g., on a restart) instead
+        of truncated.
         """
         env_vars = os.environ.copy()
         env_vars["RUST_LOG_STYLE"] = "never"
         env_vars["NO_COLOR"] = "1"
         env_vars["RUST_LOG"] = env_vars.get("RUST_LOG", "info")
         env_vars["RUST_BACKTRACE"] = "1"
+        env_vars["KIRAD_VARLINK"] = self.KIRAD_VARLINK
         # message statistics of kirad (STATS_INTERVAL is passed through as well)
         stats_dir = env_vars.get(self.ENV_STATS_DIR)
         if stats_dir:
@@ -333,6 +575,28 @@ class KIRANode(Namespace):
             # the shell is replaced by kirad (or the wrapper)
             return self.exec(
                 f"exec {wrapper}'{binary}' --root-id '{self.config.node_id}' {arg}",
+                logfile=f,
+                env_vars=env_vars,
+            )
+
+    def start_dht(self, binary: pathlib.Path, *args: str) -> Popen:
+        """Starts the DHT module (kira-dht) in the node's namespace.
+
+        It follows kirad of the node on its own, also across restarts of kirad.
+        Its other options can be set by the `KIRA_DHT_*` environment variables.
+        """
+        env_vars = os.environ.copy()
+        env_vars["RUST_LOG_STYLE"] = "never"
+        env_vars["NO_COLOR"] = "1"
+        env_vars["RUST_LOG"] = env_vars.get("RUST_LOG", "info")
+        env_vars["RUST_BACKTRACE"] = "1"
+        env_vars["KIRA_DHT_KIRAD"] = self.KIRAD_VARLINK
+        env_vars["KIRA_DHT_VARLINK"] = self.DHT_VARLINK
+        self.__dht_binary = binary.resolve()
+
+        with open(self.dht_logfile, "w") as f:
+            return self.exec(
+                shlex.join([str(binary), *args]) + " && exit",
                 logfile=f,
                 env_vars=env_vars,
             )
@@ -396,6 +660,10 @@ class KIRANode(Namespace):
         """Returns the processes of kirad among the processes in the namespace."""
         return self._select(pids, self.__kirad_binary, "kirad")
 
+    def select_dht(self, pids: list[int]) -> list[int]:
+        """Returns the processes of kira-dht among the processes in the namespace."""
+        return self._select(pids, self.__dht_binary, "kira-dht")
+
     def select_kellyd(self, pids: list[int]) -> list[int]:
         """Returns the processes of kellyd among the processes in the namespace."""
         return self._select(pids, self.__kellyd_binary, "kellyd")
@@ -443,10 +711,8 @@ class KIRANode(Namespace):
         signals = (signal.SIGKILL,) if kill else (signal.SIGTERM, signal.SIGKILL)
         for sig in signals:
             for pid in self.kirad_pids():
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if not self.kirad_pids():

@@ -204,7 +204,7 @@ kirad (release):
     - cargo build --release --package kirad --target $TARGET_TRIPLE
     - m4 -D BIN_DIR=/usr/local/bin pkg/kirad.service.m4 > kirad.service
     - m4 -D BIN_DIR=/usr/local/bin pkg/kirad@.service.m4 > kirad@.service
-    - tar -czvf kirad-$TARGET_TRIPLE.tar.gz LICENSE kirad.service kirad@.service pkg/kira-resolved.conf -C target/$TARGET_TRIPLE/release kirad
+    - tar -czvf kirad_$TARGET_TRIPLE.tar.gz LICENSE kirad.service kirad@.service pkg/kira-resolved.conf -C target/$TARGET_TRIPLE/release kirad
 
   parallel:
     matrix:
@@ -214,7 +214,41 @@ kirad (release):
 
   artifacts:
     paths:
-      - kirad-$TARGET_TRIPLE.tar.gz
+      - kirad_$TARGET_TRIPLE.tar.gz
+    expire_in: 1 day
+
+kira-dht:
+  stage: build
+  extends:
+    - .rust-defaults
+    - .rust-only-ci-rules
+
+  script:
+    - cargo build --package kira-dht
+
+kira-dht (release):
+  stage: build
+  extends:
+    - .rust-defaults
+    - .semver_release_rule_forcible
+
+  before_script:
+    - rustup target add $TARGET_TRIPLE
+  script:
+    - cargo build --release --package kira-dht --target $TARGET_TRIPLE
+    - m4 -D BIN_DIR=/usr/local/bin pkg/kira-dht/kira-dht.service.m4 > kira-dht.service
+    - cp pkg/kira-dht/kira-dht.socket kira-dht.socket
+    - tar -czvf kira-dht_$TARGET_TRIPLE.tar.gz LICENSE kira-dht.service kira-dht.socket -C target/$TARGET_TRIPLE/release kira-dht
+
+  parallel:
+    matrix:
+      - TARGET_TRIPLE:
+        - x86_64-unknown-linux-musl
+        # TODO: support cross-compilation for aarch64-unknown-linux-musl
+
+  artifacts:
+    paths:
+      - kira-dht_$TARGET_TRIPLE.tar.gz
     expire_in: 1 day
 
 rustdoc (release):

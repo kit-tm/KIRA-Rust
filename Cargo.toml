@@ -8,8 +8,13 @@ members = [
   "kira-forwarding-common",
   "kira-forwarding-ebpf",
   "kirad",
+  "kira-dht",
+  "kira-dht-core",
+  "kira-northbound",
 ]
-default-members = ["kirad", "kira-lib", "kira-kelly"]
+# Excludes crates with infrequent changes, but include all binary crates.
+# Use --workspace to target all workspace members
+default-members = ["kirad", "kira-dht", "kira-r2kad", "kira-kelly"]
 resolver = "2"
 
 # Profile which optimizes the compiled binary for performance
@@ -31,7 +36,7 @@ authors = [
   "Jakob Müllner <uifnz@student.kit.edu>",
   "Paul Seehofer <paul.seehofer@kit.edu>",
   "Roland Bless <roland.bless@kit.edu>",
-  "Daniel Jagodic <uzqnx@student.kit.edu>"
+  "Daniel Jagodic <uzqnx@student.kit.edu>",
 ]
 homepage = "https://gitlab.kit.edu/kit/tm/telematics/kira/kira-rust"
 edition = "2024"

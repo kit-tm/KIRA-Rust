@@ -2,8 +2,11 @@ INSTALL ?= install
 
 BIN_NAME = kirad
 BIN_PATH = target/release/$(BIN_NAME)
+DHT_BIN_PATH = target/release/kira-dht
 
 PKG_PREFIX = pkg
+KIRAD_PKG_PREFIX = $(PKG_PREFIX)/$(BIN_NAME)
+DHT_PKG_PREFIX = $(PKG_PREFIX)/kira-dht
 
 PREFIX ?= /usr/local
 SYSTEMD_DIR = $(PREFIX)/lib/systemd/system
@@ -18,7 +21,7 @@ default: build
 build:
 	cargo build
 
-$(BIN_PATH):
+$(BIN_PATH) $(DHT_BIN_PATH):
 	cargo build --release
 
 .PHONY: build-release
@@ -34,7 +37,7 @@ build-srv6:
 
 DOCFLAGS = --all-features --open --no-deps
 .PHONY: doc
-doc: lib-doc r2kad-doc forwarding-doc
+doc: lib-doc r2kad-doc forwarding-doc dht-doc dht-core-doc
 %-doc:
 	cargo doc --package=kira-$* $(DOCFLAGS)
 
@@ -47,12 +50,14 @@ $(PKG_PREFIX)/%: $(PKG_PREFIX)/%.m4 FORCE
 FORCE:
 
 .PHONY: install
-install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(BIN_PATH)
+install: $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(BIN_PATH) $(DHT_BIN_PATH)
 	$(INSTALL) -m 755 $(BIN_PATH) $(BIN_DIR)
+	$(INSTALL) -m 755 $(DHT_BIN_PATH) $(BIN_DIR)
 
-	$(INSTALL) -m 755 -d $(SYSTEMD_DIR)
-	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad.service $(SYSTEMD_DIR)/kirad.service
-	$(INSTALL) -m 644 $(PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
+	$(INSTALL) -Dm 644 $(KIRAD_PKG_PREFIX)/kirad.service $(SYSTEMD_DIR)/kirad.service
+	$(INSTALL) -Dm 644 $(KIRAD_PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
+	$(INSTALL) -Dm 644 $(DHT_PKG_PREFIX)/kira-dht.service $(SYSTEMD_DIR)/kira-dht.service
+	$(INSTALL) -Dm 644 $(DHT_PKG_PREFIX)/kira-dht.socket $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
 	$(INSTALL) -m 755 -d $(RESOLVED_DIR)
@@ -63,9 +68,12 @@ install: $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(BIN_PATH)
 .PHONY: uninstall
 uninstall:
 	rm $(BIN_DIR)/kirad
+	rm $(BIN_DIR)/kira-dht
 
 	rm $(SYSTEMD_DIR)/kirad.service
 	rm $(SYSTEMD_DIR)/kirad@.service
+	rm $(SYSTEMD_DIR)/kira-dht.service
+	rm $(SYSTEMD_DIR)/kira-dht.socket
 	systemctl daemon-reload
 
 	rm -f $(RESOLVED_DIR)/kira.conf
@@ -91,16 +99,17 @@ cargo-%:
 
 .PHONY: build-debian-%
 build-debian-%: override PREFIX = /usr
-build-debian-%: cargo-cross $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service
-	cross build --target $*-unknown-linux-musl --release
+build-debian-%: cargo-cross $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service
+	cross build --target $*-unknown-linux-musl --release --package kirad --package kira-dht
 
 .PHONY: pkg-debian-%
 pkg-debian-%: build-debian-% cargo-cargo-deb
 	cargo deb --target $*-unknown-linux-musl -p kirad --no-build --no-strip
+	cargo deb --target $*-unknown-linux-musl -p kira-dht --no-build --no-strip
 
 
 .PHONY: test
-test: test-lib test-r2kad test-forwarding
+test: test-lib test-r2kad test-forwarding test-dht test-dht-core
 test-%:
 	cargo test --package=kira-$*
 

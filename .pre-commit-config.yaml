@@ -11,7 +11,13 @@ repos:
       - id: no-commit-to-branch
         args: [--branch, main]
       - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
       - id: check-added-large-files
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.53.0
+    hooks:
+      - id: typos
+        args: []       # default `--write-changes` rewrites files => report only
 
   # Rust (cargo managed)
   - repo: local
@@ -40,11 +46,15 @@ repos:
 
       - id: cargo-check
         name: cargo check
-        entry: cargo check --workspace --all-targets --all-features
+        # Only the crates affected by the changed files and their dependents.
+        # With all features except srv6 unless the forwarding crates changed:
+        #   srv6 builds the eBPF program with nightly and bpf-linker (see .pre-commit/cargo_affected.py)
+        #   `KIRA_CHECK_SRV6=1` or `=0` forces srv6 on or off. CI checks with --all-features.
+        entry: .pre-commit/cargo_affected.py -- check {packages} --all-targets {features} --
         language: system
         types: [file]
         files: ^.*(Cargo\.toml|Cargo\.lock|.*\.rs)$
-        pass_filenames: false
+        require_serial: true
         stages:
           - pre-commit
           - pre-merge-commit
@@ -53,10 +63,12 @@ repos:
 
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        # `---` stands for the `--` before clippy's lints
+        entry: .pre-commit/cargo_affected.py -- clippy {packages} --all-targets {features} --- -D warnings --
         language: system
-        types: [file, rust]
-        pass_filenames: false
+        types: [file]
+        files: ^.*(Cargo\.toml|Cargo\.lock|.*\.rs)$
+        require_serial: true
         stages:
           - pre-commit
           - pre-merge-commit
@@ -65,10 +77,11 @@ repos:
 
       - id: cargo-test
         name: cargo test
-        entry: cargo test --workspace --all-features
+        entry: .pre-commit/cargo_affected.py -- test {packages} {features} --
         language: system
-        types: [rust]
-        pass_filenames: false
+        types: [file]
+        files: ^.*(Cargo\.toml|Cargo\.lock|.*\.rs)$
+        require_serial: true
         stages:
           - pre-push
           - pre-merge-commit

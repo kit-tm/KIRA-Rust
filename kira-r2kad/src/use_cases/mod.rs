@@ -49,6 +49,7 @@ pub mod handle_api;
 pub mod handle_contact_update;
 pub mod handle_overlay_discovery;
 pub mod inject_messages;
+pub mod northbound;
 pub mod overlay_neighborhood_discovery;
 pub mod path_probing;
 pub mod precompute_paths_and_path_ids;
@@ -81,6 +82,7 @@ pub enum UseCaseEvent {
     InjectMessage(Option<Nonce>, InjectionMessageData),
     UnderlayUpdate(UnderlayNeighborUpdate),
     API(ApiEvent),
+    Northbound(northbound::NorthboundRequest),
     /// The forwarding tier dropped a data packet with an obsolete path.
     DroppedPacket(crate::domain::protocol_event::DroppedPacket),
 }

@@ -1,0 +1,79 @@
+[package]
+name = "kira-dht"
+version = "0.1.0"
+description = "Distributed hash table (DHT) module of KIRA"
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+edition.workspace = true
+
+
+[lib]
+name = "kira_dht"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kira-dht"
+path = "src/main.rs"
+
+
+[dependencies]
+kira-dht-core = { path = "../kira-dht-core" }
+kira-northbound = { path = "../kira-northbound" }
+kira-r2kad = { path = "../kira-r2kad", default-features = false }
+
+base64 = "0.23.0"
+clap = { version = "4.6.5", features = ["derive", "env"] }
+derive_more = { workspace = true }
+futures = { workspace = true }
+# Token secret and the seed of the core
+rand = { workspace = true }
+# Taking the socket passed by systemd socket activation
+rustix = { version = "1.1.6", default-features = false, features = [
+  "std",
+  "net",
+] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt",
+  "signal",
+  "sync",
+  "time",
+] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+# Varlink client of kirad's northbound interface and service of the DHT interface
+zlink = { version = "0.9.0", default-features = false, features = [
+  "tokio",
+  "service",
+  "proxy",
+  "tracing",
+] }
+
+
+[dev-dependencies]
+# The northbound varlink service, to test the client against
+kira-lib = { path = "../kira-lib", default-features = false, features = [
+  "format-binrw",
+  "varlink",
+] }
+# IDL parser for checking the interface description
+zlink = { version = "0.9.0", default-features = false, features = [
+  "tokio",
+  "idl-parse",
+] }
+
+
+[package.metadata.deb]
+name = "kira-dht"
+maintainer = "Roland Bless <roland.bless@kit.edu>"
+copyright = "Karlsruhe Institute of Technology (c) 2026. All rights reserved."
+license-file = ["../LICENSE", "4"]
+depends = "$auto"
+extended-description = "kira-dht has to run on every node in the KIRA-network"
+section = "net"
+assets = [["target/release/kira-dht", "/usr/bin/kira-dht", "755"]]
+maintainer-scripts = "../pkg/kira-dht"
+systemd-units = { enable = false }

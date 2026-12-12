@@ -62,7 +62,6 @@ use signal_hook::consts::{
     SIGHUP,
     SIGINT,
     SIGKILL,
-    SIGPIPE,
     SIGQUIT,
     SIGTERM,
 };
@@ -184,6 +183,13 @@ struct Args {
 
     #[arg(short, long, env = "KIRAD_FORMAT", value_enum, default_value_t)]
     format: R2KadMessageFormat,
+
+    /// Varlink address of the northbound interface (`edu.kit.tm.telematics.kira`),
+    /// e.g. `unix:/run/edu.kit.tm.telematics.kira` or `tcp:[::1]:12345`.
+    /// Use `none` to disable the service.
+    #[cfg(feature = "varlink")]
+    #[arg(long, env = "KIRAD_VARLINK", default_value = kira_lib::varlink::DEFAULT_ADDRESS)]
+    varlink: String,
 
     /// Encapsulation used by the fast forwarding of data packets.
     ///
@@ -367,6 +373,18 @@ async fn main() {
         key_routing = !args.no_key_routing,
         "Starting node..."
     );
+
+    // Refuse to start before touching the system if another kirad already serves the
+    // varlink address, e.g. a second instance on the same host.
+    #[cfg(feature = "varlink")]
+    if args.varlink != "none"
+        && let Err(e) = kira_lib::varlink::Address::try_from(args.varlink.as_str())
+            .map_err(Box::<dyn std::error::Error>::from)
+            .and_then(|addr| addr.ensure_unused().map_err(Into::into))
+    {
+        tracing::error!(error = %e, "Refusing to start");
+        std::process::exit(1);
+    }
 
     let excluded_interfaces = args.excluded_interfaces.as_ref().map_or_else(
         // DEFAULT: ignore loopback
@@ -563,6 +581,8 @@ async fn main() {
                 control.take(),
             )
             .with_dropped_packets(dropped_rx);
+            #[cfg(feature = "varlink")]
+            let kira = serve_varlink(kira, &args.varlink, ip_prefixes);
             let dht = kira.dht_client();
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
@@ -630,6 +650,8 @@ async fn main() {
                 control.take(),
             )
             .with_dropped_packets(dropped_rx);
+            #[cfg(feature = "varlink")]
+            let kira = serve_varlink(kira, &args.varlink, ip_prefixes);
             let dht = kira.dht_client();
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
@@ -647,8 +669,10 @@ async fn main() {
     let _: Option<DhtClient> = dht;
 
     log::debug!("Waiting for stop signal");
-    let mut signals: Signals = Signals::new([SIGHUP, SIGTERM, SIGINT, SIGQUIT, SIGPIPE])
-        .expect("failed to create signals");
+    // not SIGPIPE: handling it replaces Rust's default of ignoring it, so every write to a
+    // disconnected varlink client would stop kirad instead of failing with EPIPE
+    let mut signals: Signals =
+        Signals::new([SIGHUP, SIGTERM, SIGINT, SIGQUIT]).expect("failed to create signals");
 
     let signal = tokio::task::Builder::new()
         .name("Signal handler")
@@ -658,7 +682,6 @@ async fn main() {
                     SIGHUP => println!("Received SIGHUP"),
                     SIGTERM => println!("Received SIGTERM"),
                     SIGINT => println!("Received SIGQUIT"),
-                    SIGPIPE => println!("Received SIGPIPE"),
                     SIGKILL => println!("Received SIGKILL"),
                     signal => {
                         log::debug!("Received unsupported signal: {signal}");
@@ -711,6 +734,28 @@ async fn main() {
             }
         }
     }
+}
+
+/// Serves the northbound interface of `kira` via varlink at `address`, unless it is `none`.
+///
+/// Exits the process if the varlink service cannot be started.
+#[cfg(feature = "varlink")]
+fn serve_varlink<C, const BUCKET_SIZE: usize, FT>(
+    kira: Kira<C, BUCKET_SIZE, FT>,
+    address: &str,
+    ip_prefixes: IpPrefixes,
+) -> Kira<C, BUCKET_SIZE, FT> {
+    if address == "none" {
+        return kira;
+    }
+    kira.serve_varlink(kira_lib::varlink::VarlinkConfig {
+        address: address.to_owned(),
+        ip_prefixes,
+    })
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "Starting varlink service failed");
+        std::process::exit(1);
+    })
 }
 
 /// What is needed to remove the forwarding state on shutdown.
