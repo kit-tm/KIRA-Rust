@@ -126,9 +126,6 @@ pub(super) async fn input_fan_in(
         Some(request) = recv_optional(&mut input_channels.northbound) => {
             Input::Northbound(request)
         }
-        Some(api) = input_channels.debug.recv() => {
-            Input::Debug(api)
-        }
         Some(dropped) = recv_optional(&mut input_channels.dropped_packets) => {
             Input::DroppedPacket(dropped)
         }

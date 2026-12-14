@@ -14,7 +14,6 @@ use derive_more::derive::{
 use crate::domain::{
     Contact,
     NodeId,
-    Nonce,
     ProtocolMessage,
     UnderlayNeighborSource,
     UnderlayNeighborUpdate,
@@ -28,7 +27,6 @@ pub mod failure_handling;
 pub mod forward_protocol_message;
 pub mod handle_contact_update;
 pub mod handle_overlay_discovery;
-pub mod inject_messages;
 pub mod northbound;
 pub mod overlay_neighborhood_discovery;
 pub mod path_probing;
@@ -48,7 +46,6 @@ pub enum UseCaseEvent {
     Timer(TimerId),
     Contact(Box<ContactEvent>),
     Vicinity(VicinityEvent),
-    InjectMessage(Option<Nonce>, InjectionMessageData),
     UnderlayUpdate(UnderlayNeighborUpdate),
     Northbound(northbound::NorthboundRequest),
     /// The forwarding tier dropped a data packet with an obsolete path.

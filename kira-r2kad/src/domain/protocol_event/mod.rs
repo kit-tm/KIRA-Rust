@@ -38,8 +38,6 @@ pub enum Input {
     /// Received a new protocol message via the specified
     /// [underlay neighbor connection](UnderlayNeighborId).
     Message(ProtocolMessage, UnderlayNeighborId),
-    /// Debug the routing protocol instance.
-    Debug(DebugEvent),
     /// Some underlay connections where changed.
     UnderlayUpdate(UnderlayNeighborUpdate),
     /// Request of an overlay application (e.g., the DHT module) via the
@@ -86,9 +84,6 @@ impl From<Input> for UseCaseEvent {
     fn from(value: Input) -> Self {
         match value {
             Input::Message(pm, ulnid) => Self::Message(pm, ulnid.into()),
-            Input::Debug(DebugEvent::InjectMessage(nonce, data)) => {
-                Self::InjectMessage(nonce, data)
-            }
             Input::UnderlayUpdate(up) => Self::UnderlayUpdate(up),
             Input::Northbound(request) => Self::Northbound(request),
             Input::DroppedPacket(dropped) => Self::DroppedPacket(dropped),

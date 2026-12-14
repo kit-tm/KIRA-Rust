@@ -39,7 +39,6 @@
 //! - `forward_protocol_message`: Use case [ForwardProtocolMessage](use_cases::forward_protocol_message::ForwardProtocolMessage)
 //! - `handle_contact_update`: Use case [HandleContactUpdate](use_cases::handle_contact_update::HandleContactUpdate)
 //! - `handle_overlay_discovery`: Use case [HandleOverlayDiscovery](use_cases::handle_overlay_discovery::HandleOverlayDiscovery)
-//! - `inject_messages`: Use case [InjectMessages](use_cases::inject_messages::InjectMessages)
 //! - `northbound`: Use case [NorthboundInterface](use_cases::northbound::NorthboundInterface)
 //! - `overlay_neighborhood_discovery`: Use case [OverlayNeighborhoodDiscovery](use_cases::overlay_neighborhood_discovery::OverlayNeighborhoodDiscovery)
 //! - `path_probing`: Use case [PathProbing](use_cases::path_probing::PathProbing)
