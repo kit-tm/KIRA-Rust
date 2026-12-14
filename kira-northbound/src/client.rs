@@ -54,13 +54,13 @@ pub trait NorthboundProxy {
         &mut self,
         node_id: &str,
     ) -> zlink::Result<Result<wire::GetContactReply, wire::KiraError>>;
-    /// `MonitorContacts` with the `more` flag.
+    /// `MonitorRoutingTable` with the `more` flag.
     #[zlink(more)]
-    async fn monitor_contacts(
+    async fn monitor_routing_table(
         &mut self,
         initial: bool,
     ) -> zlink::Result<
-        impl Stream<Item = zlink::Result<Result<wire::MonitorContactsReply, wire::KiraError>>>,
+        impl Stream<Item = zlink::Result<Result<wire::MonitorRoutingTableReply, wire::KiraError>>>,
     >;
     /// `GetRoutingTable`.
     async fn get_routing_table(
@@ -331,7 +331,7 @@ impl KiraClient {
         &mut self,
         initial: bool,
     ) -> Result<impl Stream<Item = Result<ContactEvent, ClientError>> + '_, ClientError> {
-        let events = self.connection.monitor_contacts(initial).await?;
+        let events = self.connection.monitor_routing_table(initial).await?;
         Ok(events.map(|reply| match reply {
             Ok(Ok(reply)) => ContactEvent::try_from(reply.event),
             Ok(Err(e)) => Err(ClientError::Kira(e)),

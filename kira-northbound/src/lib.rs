@@ -185,10 +185,10 @@ pub struct KeyRouteReply {
     pub key_route: View<KeyRouteView>,
 }
 
-/// Reply of `MonitorContacts`, one per notification.
+/// Reply of `MonitorRoutingTable`, one per notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 #[allow(missing_docs)]
-pub struct MonitorContactsReply {
+pub struct MonitorRoutingTableReply {
     pub event: ContactEvent,
 }
 

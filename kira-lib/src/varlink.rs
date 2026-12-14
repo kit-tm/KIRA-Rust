@@ -11,7 +11,7 @@
 //! The service runs on a single dedicated thread with its own single-threaded [tokio]
 //! runtime, as the server of [zlink] can't be spawned on a multi-threaded runtime.
 //! All connections are served concurrently by this thread: a client waiting for
-//! contact notifications (`MonitorContacts` with `more`) only occupies a pending stream
+//! contact notifications (`MonitorRoutingTable` with `more`) only occupies a pending stream
 //! and doesn't block other clients.
 //! Requests are forwarded to the R²/KAD instance via a [NorthboundSender].
 //!
@@ -21,7 +21,7 @@
 //! varlinkctl call unix:/run/edu.kit.tm.telematics.kira \
 //!     edu.kit.tm.telematics.kira.Closest '{"key": "0123456789abcdef0123456789ab", "n": 3}'
 //! varlinkctl call --more --timeout=infinity unix:/run/edu.kit.tm.telematics.kira \
-//!     edu.kit.tm.telematics.kira.MonitorContacts '{"initial": true}'
+//!     edu.kit.tm.telematics.kira.MonitorRoutingTable '{"initial": true}'
 //! ```
 
 use std::{
@@ -49,7 +49,7 @@ pub use kira_northbound::{
     INTERFACE,
     KeyRouteReply,
     KiraError,
-    MonitorContactsReply,
+    MonitorRoutingTableReply,
     NextHopReply,
     NodeIdReply,
     NodeInfoReply,
@@ -319,16 +319,17 @@ mod service {
         // R²/KAD stops; a disconnected client is noticed on the next notification, which
         // drops the stream and thereby the subscription.
         #[zlink(more)]
-        async fn monitor_contacts(
+        async fn monitor_routing_table(
             &self,
             more: bool,
             initial: bool,
-        ) -> impl Stream<Item = Result<Reply<MonitorContactsReply>, KiraError>> + Unpin {
+        ) -> impl Stream<Item = Result<Reply<MonitorRoutingTableReply>, KiraError>> + Unpin
+        {
             if !more {
                 return stream::iter([Err(KiraError::ExpectedMore)]).boxed();
             }
             let (subscriber, mut events) = mpsc::unbounded_channel();
-            let request = NorthboundRequest::MonitorContacts {
+            let request = NorthboundRequest::MonitorRoutingTable {
                 initial,
                 subscriber,
             };
@@ -340,7 +341,8 @@ mod service {
             stream::poll_fn(move |cx| events.poll_recv(cx))
                 .map(move |event| {
                     let event = wire_contact_event(&ip_prefixes, event);
-                    Ok(Reply::new(Some(MonitorContactsReply { event })).set_continues(Some(true)))
+                    Ok(Reply::new(Some(MonitorRoutingTableReply { event }))
+                        .set_continues(Some(true)))
                 })
                 // R²/KAD drops the subscriber once it stops
                 .chain(stream::iter([Err(KiraError::Unavailable)]))
@@ -454,12 +456,12 @@ mod tests {
     /// Calls the client doesn't make.
     #[zlink::proxy("edu.kit.tm.telematics.kira")]
     trait TestProxy {
-        /// `MonitorContacts` without the `more` flag.
-        #[zlink(rename = "MonitorContacts")]
-        async fn monitor_contacts_once(
+        /// `MonitorRoutingTable` without the `more` flag.
+        #[zlink(rename = "MonitorRoutingTable")]
+        async fn monitor_routing_table_once(
             &mut self,
             initial: bool,
-        ) -> zlink::Result<Result<MonitorContactsReply, KiraError>>;
+        ) -> zlink::Result<Result<MonitorRoutingTableReply, KiraError>>;
     }
 
     /// The routing table the fake R²/KAD answers with.
@@ -554,7 +556,7 @@ mod tests {
                         let lsb = id.to_be_bytes()[13];
                         responder.send((lsb != 0xff).then(|| contact(lsb))).unwrap();
                     }
-                    NorthboundRequest::MonitorContacts {
+                    NorthboundRequest::MonitorRoutingTable {
                         initial,
                         subscriber,
                     } => {
@@ -639,7 +641,7 @@ mod tests {
             .unwrap();
         let raw = description.as_raw().unwrap();
         assert!(
-            raw.contains("# [Supports 'more' flag]\nmethod MonitorContacts("),
+            raw.contains("# [Supports 'more' flag]\nmethod MonitorRoutingTable("),
             "{raw}"
         );
 
@@ -740,12 +742,12 @@ mod tests {
         );
 
         assert_eq!(
-            conn.monitor_contacts_once(true).await.unwrap(),
+            conn.monitor_routing_table_once(true).await.unwrap(),
             Err(KiraError::ExpectedMore)
         );
 
         let events: Vec<_> = conn
-            .monitor_contacts(true)
+            .monitor_routing_table(true)
             .await
             .unwrap()
             .take(2)
@@ -871,7 +873,7 @@ mod tests {
         assert_eq!(client.node().await.unwrap().id, NodeId::with_lsb(0x10));
     }
 
-    /// Open `MonitorContacts` streams don't block other clients.
+    /// Open `MonitorRoutingTable` streams don't block other clients.
     #[tokio::test]
     async fn monitors_dont_block() {
         const MONITORS: usize = 100;
@@ -884,7 +886,7 @@ mod tests {
         for _ in 0..MONITORS {
             let mut conn = connect(&address);
             let first = {
-                let mut stream = std::pin::pin!(conn.monitor_contacts(true).await.unwrap());
+                let mut stream = std::pin::pin!(conn.monitor_routing_table(true).await.unwrap());
                 stream.try_next().await.unwrap().unwrap().unwrap()
             };
             assert_eq!(first.event.kind, ContactEventKind::Valid);
@@ -895,7 +897,7 @@ mod tests {
         let mut conn = connect(&address);
         let node = tokio::time::timeout(Duration::from_secs(5), conn.get_node_id())
             .await
-            .expect("GetNodeId blocked by open MonitorContacts streams")
+            .expect("GetNodeId blocked by open MonitorRoutingTable streams")
             .unwrap()
             .unwrap();
         assert_eq!(node.node_id, NodeId::with_lsb(0x10).to_string());

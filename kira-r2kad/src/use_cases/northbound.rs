@@ -155,7 +155,7 @@ pub enum NorthboundRequest {
     /// If `initial` is set, a [Valid](OverlayContactEvent::Valid) event is sent
     /// for every currently valid contact first.
     /// The subscription ends as soon as the receiver is dropped.
-    MonitorContacts {
+    MonitorRoutingTable {
         initial: bool,
         subscriber: UnboundedSender<OverlayContactEvent>,
     },
@@ -226,11 +226,11 @@ impl PartialEq for NorthboundRequest {
                 },
             ) => ia == ib && a.same_channel(b),
             (
-                MonitorContacts {
+                MonitorRoutingTable {
                     initial: ia,
                     subscriber: a,
                 },
-                MonitorContacts {
+                MonitorRoutingTable {
                     initial: ib,
                     subscriber: b,
                 },
@@ -314,7 +314,7 @@ where
                     .map(OverlayContact::from);
                 let _ = responder.send(contact);
             }
-            NorthboundRequest::MonitorContacts {
+            NorthboundRequest::MonitorRoutingTable {
                 initial,
                 subscriber,
             } => {
@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn monitor_contacts() {
+    fn monitor_routing_table() {
         let _clock = crate::tests::TestClock::new();
         let neighbor = contact(&[0x01]);
         let context = context([neighbor.clone()]);
@@ -595,7 +595,7 @@ mod tests {
         use_case
             .handle_event(
                 &context,
-                UseCaseEvent::Northbound(NorthboundRequest::MonitorContacts {
+                UseCaseEvent::Northbound(NorthboundRequest::MonitorRoutingTable {
                     initial: true,
                     subscriber: tx,
                 }),
