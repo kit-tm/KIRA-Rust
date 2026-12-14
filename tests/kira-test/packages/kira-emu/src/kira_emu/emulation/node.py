@@ -414,6 +414,44 @@ class KIRANodeKirad(VarlinkService):
         reply = self.call("KeyRoute", key=key.hex())
         return None if reply is None else reply["key_route"]
 
+    @contextlib.contextmanager
+    def monitor(
+        self,
+        contacts: bool = False,
+        buckets: bool = False,
+        underlay: bool = False,
+        initial: bool = True,
+        timeout: float = 10.0,
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        """Subscribes to the changes of kirad's routing state (`MonitorRoutingTable`),
+        on a connection of its own, which is closed on exit.
+
+        Yields the notifications selected by `contacts`, `buckets` and `underlay`.
+        Each has exactly one of `contact`, `routing_table`, `bucket` and
+        `underlay_neighbor_table`. With `initial`, the current state comes first.
+        Waiting longer than `timeout` seconds for a notification raises
+        `TimeoutError`.
+        """
+        sock = connect_in_netns(
+            self.node, self.ADDRESS.removeprefix("unix:").replace("@", "\0", 1)
+        )
+        try:
+            sock.settimeout(timeout)
+            interface = self._client.open(self.INTERFACE, connection=sock)
+            notifications = interface.MonitorRoutingTable(
+                initial=initial,
+                contacts=contacts,
+                buckets=buckets,
+                underlay=underlay,
+                _more=True,
+            )
+            yield (
+                {field: value for field, value in n.items() if value is not None}
+                for n in notifications
+            )
+        finally:
+            sock.close()
+
     def vicinity_graph(self) -> dict[str, Any] | None:
         """The vicinity graph of kirad (`GetVicinityGraph`), None if it doesn't answer.
 
@@ -759,17 +797,6 @@ class KIRANode(Namespace):
             with sock.makefile("rb") as lines:
                 return json.loads(lines.readline())
 
-    def subscribe(self, timeout: float = 5.0) -> socket.socket:
-        """Subscribes to changes of kirad's routing state.
-
-        Returns the connected socket, from which events can be read line by line.
-        """
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect(str(self.control_socket))
-        sock.sendall(b'{"request":"subscribe"}\n')
-        return sock
-
     def _qualify(self, name: str) -> str:
         """The name relative to the DNS zone or ending with it, fully qualified."""
         name = name.rstrip(".")
@@ -850,8 +877,8 @@ class KIRANode(Namespace):
         return selected
 
     def start_kellyd(self, binary: pathlib.Path, *args: str) -> Popen:
-        """Starts kellyd in the node's namespace, connected to kirad's varlink interface
-        and control socket."""
+        """Starts kellyd in the node's namespace, connected to kirad's varlink
+        interface."""
         env_vars = os.environ.copy()
         env_vars["NO_COLOR"] = "1"
         env_vars["RUST_LOG"] = env_vars.get("KELLY_LOG", "info")
@@ -859,8 +886,7 @@ class KIRANode(Namespace):
         arg = " ".join(args)
         with open(self.logfile.with_name(f"{self:02}-kellyd.log"), "w") as f:
             return self.exec(
-                f"'{binary}' --kirad '{self.KIRAD_VARLINK}' "
-                f"--control-socket '{self.control_socket}' {arg} && exit",
+                f"'{binary}' --kirad '{self.KIRAD_VARLINK}' {arg} && exit",
                 logfile=f,
                 env_vars=env_vars,
             )

@@ -1,6 +1,7 @@
-"""The local control interface of kirad on a Unix domain socket."""
+"""The routing state of kirad via its northbound varlink interface, as read by kellyd
+and diagnostics: node info, routing table, underlay neighbors, key routes and the
+notifications of MonitorRoutingTable."""
 
-import json
 import random
 import time
 
@@ -135,16 +136,16 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
     # a subscriber learns about a failing link
     a, b = next(iter(test.topology.edges()))
     node = test.topology.nodes[a]
-    events = node.subscribe()
-    with events.makefile("rb") as lines:
-        assert json.loads(lines.readline()) == {"response": "subscribed"}
+    neighbor = test.topology.nodes[b].node_id.hex()
+
+    def bidirectional(notification: dict) -> set[str]:
+        table = notification["underlay_neighbor_table"]
+        return {n["id"] for n in table["neighbors"] if n["state"] == "bidirectional"}
+
+    with node.kirad.monitor(underlay=True) as notifications:
+        assert neighbor in bidirectional(next(notifications))
         test.topology.links.get(a, b).down()
-        deadline = time.time() + 10
-        seen = []
-        while time.time() < deadline:
-            event = json.loads(lines.readline())
-            seen.append(event["event"])
-            if event["event"] == "underlay_changed":
+        # raises TimeoutError if no notification arrives in time
+        for notification in notifications:
+            if neighbor not in bidirectional(notification):
                 break
-        assert "underlay_changed" in seen, seen
-    events.close()

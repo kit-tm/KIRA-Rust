@@ -9,12 +9,14 @@ It runs as a separate process next to `kirad` on every node:
 ```
  kellyd ── UDP (KeLLy messages) ──> kellyd of other nodes
    │
-   └── Unix socket (control interface) ──> kirad
+   └── varlink edu.kit.tm.telematics.kira (northbound interface) ──> kirad
 ```
 
-- **Routing state** is read from the local `kirad` through its control socket
-  (`--control-socket`, default `/run/kirad/kirad.sock`): routing table with bucket
-  ranges, underlay neighbors, and change notifications.
+- **Routing state** is read from the local `kirad` through its northbound varlink interface
+  (`--kirad` or `KIRAD_VARLINK`, default `unix:/run/edu.kit.tm.telematics.kira`):
+  `GetNodeInfo`, the routing table with bucket ranges (`GetRoutingTable`), the
+  bidirectional underlay neighbors (`GetUnderlayNeighborTable`), and the notifications of
+  `MonitorRoutingTable` about changes of the contacts, buckets and underlay neighbors.
 - **Own messages** (CBOR over UDP, port 19220) are exchanged with the `kellyd`s of other nodes.
   Queries are sent to the *KeyIP* of the queried identifier (`fcbb::/16` + key), so that
   KIRA's key-based routing in the data plane delivers them to the node owning the key.

@@ -21,6 +21,7 @@ kira-r2kad = { path = "../kira-r2kad", default-features = false, features = [
 ] }
 kira-northbound = { path = "../kira-northbound" }
 derive_more = { workspace = true }
+futures = { workspace = true }
 log = { workspace = true }
 nix = { version = "0.32", features = ["socket"] }
 rand = { workspace = true }
