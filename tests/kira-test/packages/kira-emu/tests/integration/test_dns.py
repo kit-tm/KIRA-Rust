@@ -123,7 +123,7 @@ def test_dns_resolve_node_names(  # noqa: PLR0917
 
         with subtests.test(msg="unknown name"):
             src = random.choice(nodes)
-            assert src.resolve(f"does-not-exist.{src.DNS_ZONE}") == []
+            assert src.resolve(f"does-not-exist.{src.dns_zone}") == []
 
 
 def test_dns_service_names(  # noqa: PLR0917
