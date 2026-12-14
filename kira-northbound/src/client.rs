@@ -22,7 +22,10 @@ use futures::{
     Stream,
     StreamExt,
 };
-use kira_r2kad::domain::NodeId;
+use kira_r2kad::domain::{
+    Ipv6Prefix16,
+    NodeId,
+};
 
 // the wire types are named like the domain types of the client
 use crate::{
@@ -71,6 +74,10 @@ pub trait NorthboundProxy {
     async fn get_vicinity_graph(
         &mut self,
     ) -> zlink::Result<Result<wire::VicinityGraphReply, wire::KiraError>>;
+    /// `GetNodeInfo`.
+    async fn get_node_info(
+        &mut self,
+    ) -> zlink::Result<Result<wire::NodeInfoReply, wire::KiraError>>;
 }
 
 /// This node as reported by kirad.
@@ -80,6 +87,23 @@ pub struct Node {
     pub id: NodeId,
     /// IPv6 address of this node.
     pub address: Ipv6Addr,
+}
+
+/// This node and how KIRA is configured on it, as reported by kirad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeInfo {
+    /// NodeID of this node.
+    pub id: NodeId,
+    /// IPv6 address (NodeIP) of this node.
+    pub address: Ipv6Addr,
+    /// Prefix of the NodeIPs.
+    pub node_ip_prefix: Ipv6Prefix16,
+    /// Prefix of the PathIPs.
+    pub path_ip_prefix: Ipv6Prefix16,
+    /// Prefix of the KeyIPs.
+    pub key_ip_prefix: Ipv6Prefix16,
+    /// Whether the node routes packets to KeyIPs (key-based routing).
+    pub key_routing: bool,
 }
 
 /// An overlay contact of the routing table of kirad.
@@ -168,6 +192,23 @@ impl KiraClient {
         Ok(Node {
             id: parse_node_id(&reply.node_id)?,
             address: parse_address(&reply.address)?,
+        })
+    }
+
+    /// This node and how KIRA is configured on it.
+    pub async fn node_info(&mut self) -> Result<NodeInfo, ClientError> {
+        let reply = self
+            .connection
+            .get_node_info()
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(NodeInfo {
+            id: parse_node_id(&reply.node_id)?,
+            address: parse_address(&reply.address)?,
+            node_ip_prefix: parse_prefix(&reply.node_ip_prefix)?,
+            path_ip_prefix: parse_prefix(&reply.path_ip_prefix)?,
+            key_ip_prefix: parse_prefix(&reply.key_ip_prefix)?,
+            key_routing: reply.key_routing,
         })
     }
 
@@ -267,6 +308,12 @@ fn parse_address(value: &str) -> Result<Ipv6Addr, ClientError> {
     value
         .parse()
         .map_err(|_| ClientError::InvalidReply(format!("IPv6 address `{value}`")))
+}
+
+fn parse_prefix(value: &str) -> Result<Ipv6Prefix16, ClientError> {
+    value
+        .parse()
+        .map_err(|_| ClientError::InvalidReply(format!("IPv6 prefix `{value}`")))
 }
 
 impl TryFrom<wire::Contact> for Contact {

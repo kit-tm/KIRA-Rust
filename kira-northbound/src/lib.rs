@@ -138,6 +138,18 @@ pub struct VicinityGraphReply {
     pub vicinity_graph: View<VicinityGraphView>,
 }
 
+/// Reply of `GetNodeInfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct NodeInfoReply {
+    pub node_id: String,
+    pub address: String,
+    pub node_ip_prefix: String,
+    pub path_ip_prefix: String,
+    pub key_ip_prefix: String,
+    pub key_routing: bool,
+}
+
 /// Reply of `MonitorContacts`, one per notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 #[allow(missing_docs)]

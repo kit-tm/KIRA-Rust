@@ -1,6 +1,7 @@
 //! `kellyd`: KeLLy topology discovery daemon running next to `kirad`.
 //!
-//! - Reads the routing state of the local `kirad` through its control socket.
+//! - Reads the routing state of the local `kirad` through its northbound varlink interface
+//!   and its control socket.
 //! - Exchanges KeLLy messages with the `kellyd`s of other nodes over UDP, sending queries to
 //!   KeyIPs (key-based routing) and all other messages to NodeIPs.
 //! - Offers a REST API to start a discovery and to read the discovered topology.
@@ -60,6 +61,7 @@ use kira_kelly::{
     },
     table::TableInfo,
 };
+use kira_northbound::client::KiraClient;
 use kira_r2kad::domain::{
     Ipv6Prefix16,
     NodeId,
@@ -100,6 +102,9 @@ use tokio::{
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
+    /// Varlink address of the northbound interface of kirad (`unix:PATH` or `unix:@NAME`).
+    #[clap(long, env = "KIRAD_VARLINK", default_value = kira_northbound::DEFAULT_ADDRESS)]
+    kirad: String,
     /// Path of the control socket of kirad.
     #[clap(
         long,
@@ -263,6 +268,19 @@ impl StateReader {
         }
         if self.neighbors_at.is_some() {
             self.read_neighbors(kelly).await;
+        }
+    }
+}
+
+/// Connects to the northbound interface of kirad, retrying until kirad serves it.
+async fn connect_kirad(address: &str) -> KiraClient {
+    loop {
+        match KiraClient::connect(address) {
+            Ok(client) => return client,
+            Err(e) => {
+                tracing::info!(address, error = %e, "waiting for kirad's varlink interface");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 }
@@ -591,34 +609,28 @@ async fn main() {
         .init();
     let args = Args::parse();
 
-    let mut control = ControlClient::connect_retrying(&args.control_socket).await;
-    let (root, node_ip_prefix, key_ip_prefix) =
-        match control.request(ControlRequest::NodeInfo).await {
-            Ok(ControlResponse::NodeInfo {
-                node_id,
-                node_ip_prefix,
-                key_ip_prefix,
-                key_routing,
-                ..
-            }) => {
-                if !key_routing {
-                    // the queries to KeyIPs are dropped by nodes without key routes
-                    tracing::error!(
-                        "kirad runs without key-based routing (--no-key-routing), \
-                         which KeLLy needs on all nodes"
-                    );
-                    std::process::exit(1);
-                }
-                (
-                    node_id,
-                    node_ip_prefix
-                        .parse::<Ipv6Prefix16>()
-                        .expect("valid prefix"),
-                    key_ip_prefix.parse::<Ipv6Prefix16>().expect("valid prefix"),
-                )
+    let mut kirad = connect_kirad(&args.kirad).await;
+    // kirad answers late while it is busy, e.g., during its startup
+    let info = loop {
+        match kirad.node_info().await {
+            Ok(info) => break info,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the node info failed, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                kirad = connect_kirad(&args.kirad).await;
             }
-            other => panic!("unexpected node info {other:?}"),
-        };
+        }
+    };
+    if !info.key_routing {
+        // the queries to KeyIPs are dropped by nodes without key routes
+        tracing::error!(
+            "kirad runs without key-based routing (--no-key-routing), \
+             which KeLLy needs on all nodes"
+        );
+        std::process::exit(1);
+    }
+    let (root, node_ip_prefix, key_ip_prefix) = (info.id, info.node_ip_prefix, info.key_ip_prefix);
+    let mut control = ControlClient::connect_retrying(&args.control_socket).await;
     let addressing = Addressing {
         node_ip_prefix,
         key_ip_prefix,

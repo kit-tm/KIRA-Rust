@@ -76,11 +76,11 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
 
     for node in nodes:
         with subtests.test(msg="node_info", node=str(node)):
-            info = node.control({"request": "node_info"})
-            assert info["response"] == "node_info"
+            info = node.kirad.node_info()
+            assert info is not None
             assert info["node_id"] == node.node_id.hex()
-            assert info["bucket_size"] == 3
             assert info["key_ip_prefix"] == "fcbb::/16"
+            assert info["key_routing"]
 
         with subtests.test(msg="routing_table", node=str(node)):
             table = node.control({"request": "routing_table"})

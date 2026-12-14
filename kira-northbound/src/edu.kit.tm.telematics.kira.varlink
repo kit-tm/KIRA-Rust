@@ -65,6 +65,18 @@ method GetUnderlayNeighborTable() -> (underlay_neighbor_table: object)
 # For diagnostics. Laid out as VicinityGraphView of kira-r2kad.
 method GetVicinityGraph() -> (vicinity_graph: object)
 
+# This node and how KIRA is configured on it, e.g. for applications addressing nodes and keys
+# by their IPv6 addresses: the /16 prefixes of the NodeIPs, PathIPs and KeyIPs (e.g.
+# `fc00::/16`), and whether the node routes packets to KeyIPs (key-based routing).
+method GetNodeInfo() -> (
+  node_id: string,
+  address: string,
+  node_ip_prefix: string,
+  path_ip_prefix: string,
+  key_ip_prefix: string,
+  key_routing: bool
+)
+
 # The given NodeID or key is malformed.
 error InvalidNodeId (node_id: string)
 

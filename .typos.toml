@@ -16,4 +16,5 @@ ofr = "ofr"         # Optional Feature Requirement (hyperlink target)
 UPDATEs = "UPDATEs"
 
 [default.extend-words]
-ond = "ond" # Overlay Neighborhood Discovery
+ond = "ond"             # Overlay Neighborhood Discovery
+requeried = "requeried"

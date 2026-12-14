@@ -364,6 +364,16 @@ class KIRANodeKirad(VarlinkService):
         reply = self.call("GetNodeId")
         return None if reply is None else NodeID.fromhex(reply["node_id"])
 
+    def node_info(self) -> dict[str, Any] | None:
+        """The node and how KIRA is configured on it (`GetNodeInfo`), None if kirad
+        doesn't answer.
+
+        Has the `node_id`, the `address` (NodeIP), the `node_ip_prefix`,
+        `path_ip_prefix` and `key_ip_prefix` (e.g. `fc00::/16`) and whether the node
+        routes packets to KeyIPs (`key_routing`).
+        """
+        return self.call("GetNodeInfo")
+
     def routing_table(self) -> dict[str, Any] | None:
         """The routing table of kirad (`GetRoutingTable`), None if it doesn't answer.
 
@@ -822,7 +832,8 @@ class KIRANode(Namespace):
         return selected
 
     def start_kellyd(self, binary: pathlib.Path, *args: str) -> Popen:
-        """Starts kellyd in the node's namespace, connected to the socket of kirad."""
+        """Starts kellyd in the node's namespace, connected to kirad's varlink interface
+        and control socket."""
         env_vars = os.environ.copy()
         env_vars["NO_COLOR"] = "1"
         env_vars["RUST_LOG"] = env_vars.get("KELLY_LOG", "info")
@@ -830,7 +841,8 @@ class KIRANode(Namespace):
         arg = " ".join(args)
         with open(self.logfile.with_name(f"{self:02}-kellyd.log"), "w") as f:
             return self.exec(
-                f"'{binary}' --control-socket '{self.control_socket}' {arg} && exit",
+                f"'{binary}' --kirad '{self.KIRAD_VARLINK}' "
+                f"--control-socket '{self.control_socket}' {arg} && exit",
                 logfile=f,
                 env_vars=env_vars,
             )

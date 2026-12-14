@@ -515,7 +515,7 @@ async fn main() {
             )
             .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
-            let kira = serve_varlink(kira, &args.varlink, ip_prefixes);
+            let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
                 .spawn(kira.start())
@@ -583,7 +583,7 @@ async fn main() {
             )
             .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
-            let kira = serve_varlink(kira, &args.varlink, ip_prefixes);
+            let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
                 .name("KIRA main loop")
                 .spawn(kira.start())
@@ -668,6 +668,7 @@ fn serve_varlink<C, const BUCKET_SIZE: usize, FT>(
     kira: Kira<C, BUCKET_SIZE, FT>,
     address: &str,
     ip_prefixes: IpPrefixes,
+    key_routing: bool,
 ) -> Kira<C, BUCKET_SIZE, FT> {
     if address == "none" {
         return kira;
@@ -675,6 +676,7 @@ fn serve_varlink<C, const BUCKET_SIZE: usize, FT>(
     kira.serve_varlink(kira_lib::varlink::VarlinkConfig {
         address: address.to_owned(),
         ip_prefixes,
+        key_routing,
     })
     .unwrap_or_else(|e| {
         tracing::error!(error = %e, "Starting varlink service failed");

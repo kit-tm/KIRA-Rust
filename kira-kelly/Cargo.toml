@@ -16,7 +16,10 @@ name = "kellyd"
 path = "src/bin/kellyd.rs"
 
 [dependencies]
-kira-r2kad = { path = "../kira-r2kad", default-features = false, features = ["serde"] }
+kira-r2kad = { path = "../kira-r2kad", default-features = false, features = [
+  "serde",
+] }
+kira-northbound = { path = "../kira-northbound" }
 derive_more = { workspace = true }
 log = { workspace = true }
 nix = { version = "0.32", features = ["socket"] }

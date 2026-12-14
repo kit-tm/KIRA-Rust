@@ -51,6 +51,7 @@ pub use kira_northbound::{
     MonitorContactsReply,
     NextHopReply,
     NodeIdReply,
+    NodeInfoReply,
     RoutingTableReply,
     UnderlayNeighborTableReply,
     VicinityGraphReply,
@@ -93,6 +94,9 @@ pub struct VarlinkConfig {
     pub address: String,
     /// IPv6 prefixes used for NodeIDs and PathIDs of KIRA.
     pub ip_prefixes: IpPrefixes,
+    /// Whether the node routes packets to KeyIPs (key-based routing), as reported by
+    /// `GetNodeInfo`.
+    pub key_routing: bool,
 }
 
 impl Default for VarlinkConfig {
@@ -100,6 +104,7 @@ impl Default for VarlinkConfig {
         Self {
             address: DEFAULT_ADDRESS.to_string(),
             ip_prefixes: Default::default(),
+            key_routing: true,
         }
     }
 }
@@ -145,7 +150,7 @@ pub fn spawn(config: VarlinkConfig, requests: NorthboundSender) -> io::Result<Jo
             };
 
             log::info!(target: "varlink", "Serving varlink service {INTERFACE} on {}", config.address);
-            let service = service::KIRAVarlinkService::new(requests, config.ip_prefixes);
+            let service = service::KIRAVarlinkService::new(requests, config.ip_prefixes, config.key_routing);
             if let Err(e) = runtime.block_on(zlink::Server::new(listener, service).run()) {
                 log::error!(target: "varlink", "Varlink service on {} failed: {e}", config.address);
             }
@@ -180,13 +185,19 @@ mod service {
     struct KIRAVarlink {
         requests: NorthboundSender,
         ip_prefixes: IpPrefixes,
+        key_routing: bool,
     }
 
     impl KIRAVarlinkService {
-        pub(super) fn new(requests: NorthboundSender, ip_prefixes: IpPrefixes) -> Self {
+        pub(super) fn new(
+            requests: NorthboundSender,
+            ip_prefixes: IpPrefixes,
+            key_routing: bool,
+        ) -> Self {
             Self(KIRAVarlink {
                 requests,
                 ip_prefixes,
+                key_routing,
             })
         }
     }
@@ -360,6 +371,21 @@ mod service {
             let view = self.query(NorthboundRequest::VicinityGraph).await?;
             Ok(VicinityGraphReply {
                 vicinity_graph: View(view),
+            })
+        }
+
+        /// This node and how KIRA is configured on it, e.g. for applications addressing nodes and keys
+        /// by their IPv6 addresses: the /16 prefixes of the NodeIPs, PathIPs and KeyIPs (e.g.
+        /// `fc00::/16`), and whether the node routes packets to KeyIPs (key-based routing).
+        async fn get_node_info(&self) -> Result<NodeInfoReply, KiraError> {
+            let node_id = self.query(NorthboundRequest::NodeId).await?;
+            Ok(NodeInfoReply {
+                node_id: node_id.to_string(),
+                address: self.ip_prefixes.node_ip(&node_id).to_string(),
+                node_ip_prefix: self.ip_prefixes.node_ip_prefix().to_string(),
+                path_ip_prefix: self.ip_prefixes.path_ip_prefix().to_string(),
+                key_ip_prefix: self.ip_prefixes.key_ip_prefix().to_string(),
+                key_routing: self.key_routing,
             })
         }
     }
@@ -687,6 +713,14 @@ mod tests {
         };
 
         let mut client = KiraClient::connect(&address).unwrap();
+        let info = client.node_info().await.unwrap();
+        assert_eq!(info.id, NodeId::with_lsb(0x10));
+        assert_eq!(
+            info.address,
+            "fc00::10".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+        assert_eq!(info.key_ip_prefix.to_string(), "fcbb::/16");
+        assert!(info.key_routing);
         assert_eq!(
             client.node().await.unwrap(),
             client::Node {
