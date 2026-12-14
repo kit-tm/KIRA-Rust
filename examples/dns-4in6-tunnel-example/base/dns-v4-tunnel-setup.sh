@@ -25,7 +25,6 @@ until local_v6=$(ip -6 addr show | grep -oP '(?<=inet6 )fc00[0-9a-f:]*' | head -
     sleep "$RETRY"
 done
 
-awk '/inet6 fc00/ && !found { sub(/\/.*/, "", $2); print $2; found=1 }')
 
 # the last address record of the answer (after CNAME records, if any)
 resolve() {
