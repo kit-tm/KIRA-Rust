@@ -1,4 +1,4 @@
-//! Serializable [views](crate::domain::control) of the routing state, which the
+//! Serializable [views](crate::domain::northbound) of the routing state, which the
 //! [northbound interface](super::northbound) offers for diagnostics.
 
 use std::{
