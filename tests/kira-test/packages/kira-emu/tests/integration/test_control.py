@@ -105,14 +105,15 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
             assert not missing, f"buckets incomplete: {missing}"
 
         with subtests.test(msg="underlay_neighbors", node=str(node)):
-            response = node.control({"request": "underlay_neighbors"})
+            response = node.kirad.underlay_neighbor_table(state="bidirectional")
+            assert response is not None
             expected = {
                 test.topology.nodes[neighbor].node_id.hex()
                 for neighbor in test.topology.topology.neighbors(
                     test.topology.tid(node)
                 )
             }
-            assert set(response["neighbors"]) == expected
+            assert {n["id"] for n in response["neighbors"]} == expected
 
     # following the key routes of the nodes leads to the owner
     for _ in range(30):

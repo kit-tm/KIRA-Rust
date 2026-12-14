@@ -14,7 +14,9 @@
 
 pub use kira_r2kad::domain::control::{
     RoutingTableView,
+    UnderlayNeighborStateView,
     UnderlayNeighborTableView,
+    UnderlayNeighborView,
     VicinityGraphView,
 };
 use serde::{
@@ -74,6 +76,31 @@ pub struct ContactEvent {
     pub contact: Contact,
     /// For `replaced` only: the contact that has been replaced by `contact`.
     pub replaced: Option<Contact>,
+}
+
+/// State of the link to an underlay neighbor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "lowercase")]
+#[zlink(rename_all = "lowercase")]
+pub enum UnderlayNeighborState {
+    /// Only the underlay neighbor's messages were received so far.
+    Tentative,
+    /// The link works in both directions.
+    Bidirectional,
+}
+
+impl UnderlayNeighborState {
+    /// Whether the link of `neighbor` is in this state.
+    pub fn matches(self, neighbor: &UnderlayNeighborView) -> bool {
+        matches!(
+            (self, neighbor.state),
+            (Self::Tentative, UnderlayNeighborStateView::Tentative)
+                | (
+                    Self::Bidirectional,
+                    UnderlayNeighborStateView::Bidirectional
+                )
+        )
+    }
 }
 
 /// Reply of `GetNodeId`.

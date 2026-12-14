@@ -69,6 +69,8 @@ pub trait NorthboundProxy {
     /// `GetUnderlayNeighborTable`.
     async fn get_underlay_neighbor_table(
         &mut self,
+        state: Option<wire::UnderlayNeighborState>,
+        interface_id: Option<i64>,
     ) -> zlink::Result<Result<wire::UnderlayNeighborTableReply, wire::KiraError>>;
     /// `GetVicinityGraph`.
     async fn get_vicinity_graph(
@@ -135,6 +137,27 @@ pub enum ContactEvent {
         /// The new contact.
         new: Contact,
     },
+}
+
+/// Selects the underlay neighbors of [KiraClient::underlay_neighbor_table].
+///
+/// The default selects all.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnderlayNeighborFilter {
+    /// Only neighbors with the link in this state.
+    pub state: Option<wire::UnderlayNeighborState>,
+    /// Only neighbors on the interface with this index.
+    pub interface_id: Option<u32>,
+}
+
+impl UnderlayNeighborFilter {
+    /// The neighbors with a link working in both directions.
+    pub fn bidirectional() -> Self {
+        Self {
+            state: Some(wire::UnderlayNeighborState::Bidirectional),
+            ..Self::default()
+        }
+    }
 }
 
 /// Next overlay hop towards a key.
@@ -258,13 +281,15 @@ impl KiraClient {
         Ok(reply.routing_table.0)
     }
 
-    /// The underlay neighbor table of kirad with the state of the links.
+    /// The underlay neighbor table of kirad with the state of the links: the neighbors
+    /// selected by `filter`.
     pub async fn underlay_neighbor_table(
         &mut self,
+        filter: UnderlayNeighborFilter,
     ) -> Result<wire::UnderlayNeighborTableView, ClientError> {
         let reply = self
             .connection
-            .get_underlay_neighbor_table()
+            .get_underlay_neighbor_table(filter.state, filter.interface_id.map(i64::from))
             .await?
             .map_err(ClientError::Kira)?;
         Ok(reply.underlay_neighbor_table.0)

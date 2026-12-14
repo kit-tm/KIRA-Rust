@@ -385,15 +385,22 @@ class KIRANodeKirad(VarlinkService):
         reply = self.call("GetRoutingTable")
         return None if reply is None else reply["routing_table"]
 
-    def underlay_neighbor_table(self) -> dict[str, Any] | None:
+    def underlay_neighbor_table(
+        self, state: str | None = None, interface_id: int | None = None
+    ) -> dict[str, Any] | None:
         """The underlay neighbor table of kirad (`GetUnderlayNeighborTable`), None if
         it doesn't answer.
 
         Has the `state_seq_nr` of the node and the `neighbors` with their `id`,
         `interface_id`, `connection_id` and the `state` of the link (`tentative` or
-        `bidirectional`).
+        `bidirectional`). Only the neighbors with the link in `state` and on the
+        interface `interface_id` are included, if given.
         """
-        reply = self.call("GetUnderlayNeighborTable")
+        filters = {"state": state, "interface_id": interface_id}
+        reply = self.call(
+            "GetUnderlayNeighborTable",
+            **{name: value for name, value in filters.items() if value is not None},
+        )
         return None if reply is None else reply["underlay_neighbor_table"]
 
     def vicinity_graph(self) -> dict[str, Any] | None:

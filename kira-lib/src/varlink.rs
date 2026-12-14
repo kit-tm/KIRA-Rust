@@ -53,6 +53,7 @@ pub use kira_northbound::{
     NodeIdReply,
     NodeInfoReply,
     RoutingTableReply,
+    UnderlayNeighborState,
     UnderlayNeighborTableReply,
     VicinityGraphReply,
     View,
@@ -254,7 +255,7 @@ mod service {
 
     #[zlink::interface(
         "edu.kit.tm.telematics.kira",
-        types = [Contact, ContactEventKind, ContactEvent]
+        types = [Contact, ContactEventKind, ContactEvent, UnderlayNeighborState]
     )]
     impl KIRAVarlink {
         /// NodeID and IPv6 address of this node.
@@ -358,8 +359,19 @@ mod service {
         /// Laid out as UnderlayNeighborTableView of kira-r2kad.
         async fn get_underlay_neighbor_table(
             &self,
+            state: Option<UnderlayNeighborState>,
+            interface_id: Option<i64>,
         ) -> Result<UnderlayNeighborTableReply, KiraError> {
-            let view = self.query(NorthboundRequest::UnderlayNeighborTable).await?;
+            let interface_id = interface_id.map(u32::try_from).transpose().map_err(|_| {
+                KiraError::InvalidArgument {
+                    argument: "interface_id".to_string(),
+                }
+            })?;
+            let mut view = self.query(NorthboundRequest::UnderlayNeighborTable).await?;
+            view.neighbors.retain(|neighbor| {
+                state.is_none_or(|state| state.matches(neighbor))
+                    && interface_id.is_none_or(|id| id == neighbor.interface_id)
+            });
             Ok(UnderlayNeighborTableReply {
                 underlay_neighbor_table: View(view),
             })
@@ -400,6 +412,7 @@ mod tests {
         self,
         KiraClient,
         NorthboundProxy as _,
+        UnderlayNeighborFilter,
     };
     use kira_r2kad::domain::control::{
         BucketView,
@@ -453,12 +466,20 @@ mod tests {
     fn underlay_neighbor_table() -> UnderlayNeighborTableView {
         UnderlayNeighborTableView {
             state_seq_nr: 2,
-            neighbors: vec![UnderlayNeighborView {
-                id: NodeId::with_lsb(1),
-                interface_id: 3,
-                connection_id: 0,
-                state: UnderlayNeighborStateView::Bidirectional,
-            }],
+            neighbors: vec![
+                UnderlayNeighborView {
+                    id: NodeId::with_lsb(1),
+                    interface_id: 3,
+                    connection_id: 0,
+                    state: UnderlayNeighborStateView::Bidirectional,
+                },
+                UnderlayNeighborView {
+                    id: NodeId::with_lsb(2),
+                    interface_id: 4,
+                    connection_id: 0,
+                    state: UnderlayNeighborStateView::Tentative,
+                },
+            ],
         }
     }
 
@@ -651,7 +672,11 @@ mod tests {
         assert_eq!(reply.routing_table.0, routing_table());
 
         // the view as JSON object
-        let reply = conn.get_underlay_neighbor_table().await.unwrap().unwrap();
+        let reply = conn
+            .get_underlay_neighbor_table(Some(UnderlayNeighborState::Bidirectional), None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
             serde_json::json!({"underlay_neighbor_table": {
@@ -663,6 +688,14 @@ mod tests {
                     "state": "bidirectional",
                 }],
             }})
+        );
+        assert_eq!(
+            conn.get_underlay_neighbor_table(None, Some(-1))
+                .await
+                .unwrap(),
+            Err(KiraError::InvalidArgument {
+                argument: "interface_id".to_string()
+            })
         );
         assert_eq!(
             conn.get_contact("2")
@@ -747,8 +780,31 @@ mod tests {
         assert_eq!(client.contact(NodeId::with_lsb(0xff)).await.unwrap(), None);
         assert_eq!(client.routing_table().await.unwrap(), routing_table());
         assert_eq!(
-            client.underlay_neighbor_table().await.unwrap(),
+            client
+                .underlay_neighbor_table(UnderlayNeighborFilter::default())
+                .await
+                .unwrap(),
             underlay_neighbor_table()
+        );
+        let on_interface = client
+            .underlay_neighbor_table(UnderlayNeighborFilter {
+                interface_id: Some(4),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(on_interface.state_seq_nr, 2);
+        assert_eq!(
+            on_interface.neighbors,
+            underlay_neighbor_table().neighbors[1..]
+        );
+        let bidirectional = client
+            .underlay_neighbor_table(UnderlayNeighborFilter::bidirectional())
+            .await
+            .unwrap();
+        assert_eq!(
+            bidirectional.neighbors,
+            underlay_neighbor_table().neighbors[..1]
         );
         assert_eq!(client.vicinity_graph().await.unwrap(), vicinity_graph());
 

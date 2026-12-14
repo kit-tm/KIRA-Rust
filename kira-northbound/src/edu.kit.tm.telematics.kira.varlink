@@ -34,6 +34,14 @@ type ContactEvent (
   replaced: ?Contact
 )
 
+# State of the link to an underlay neighbor.
+type UnderlayNeighborState (
+  # Only the underlay neighbor's messages were received so far.
+  tentative,
+  # The link works in both directions.
+  bidirectional
+)
+
 # NodeID and IPv6 address of this node.
 method GetNodeId() -> (node_id: string, address: string)
 
@@ -57,9 +65,14 @@ method MonitorContacts(initial: bool) -> (event: ContactEvent)
 # Laid out as `routing_table` of the control socket of kirad (RoutingTableView of kira-r2kad).
 method GetRoutingTable() -> (routing_table: object)
 
-# The underlay neighbor table of this node with the state of the links, for diagnostics.
+# The underlay neighbor table of this node with the state of the links.
 # Laid out as UnderlayNeighborTableView of kira-r2kad.
-method GetUnderlayNeighborTable() -> (underlay_neighbor_table: object)
+# Only the neighbors with the link in `state` and on the interface `interface_id` are
+# included; null selects all. The state sequence number is the one of the whole table.
+method GetUnderlayNeighborTable(
+  state: ?UnderlayNeighborState,
+  interface_id: ?int
+) -> (underlay_neighbor_table: object)
 
 # The vicinity graph of this node: the nodes within the vicinity radius and their links.
 # For diagnostics. Laid out as VicinityGraphView of kira-r2kad.
