@@ -65,6 +65,8 @@ use kira_r2kad::{
         NodeId,
     },
     use_cases::northbound::{
+        MonitorEvent,
+        MonitorSelection,
         NextHop,
         NorthboundRequest,
         OverlayContact,
@@ -238,6 +240,25 @@ mod service {
         }
     }
 
+    fn wire_monitor_event(
+        ip_prefixes: &IpPrefixes,
+        event: MonitorEvent,
+    ) -> MonitorRoutingTableReply {
+        let mut reply = MonitorRoutingTableReply::default();
+        match event {
+            MonitorEvent::Contact(event) => {
+                reply.contact = Some(wire_contact_event(ip_prefixes, event));
+            }
+            MonitorEvent::RoutingTable(view) => reply.routing_table = Some(View(view)),
+            // the index of a bucket is less than the bits of a NodeId
+            MonitorEvent::Bucket(index) => reply.bucket = Some(index as u32),
+            MonitorEvent::UnderlayNeighborTable(view) => {
+                reply.underlay_neighbor_table = Some(View(view));
+            }
+        }
+        reply
+    }
+
     impl KIRAVarlink {
         /// Sends a request to R²/KAD and waits for its answer.
         async fn query<T>(
@@ -323,6 +344,9 @@ mod service {
             &self,
             more: bool,
             initial: bool,
+            contacts: bool,
+            buckets: bool,
+            underlay: bool,
         ) -> impl Stream<Item = Result<Reply<MonitorRoutingTableReply>, KiraError>> + Unpin
         {
             if !more {
@@ -331,6 +355,11 @@ mod service {
             let (subscriber, mut events) = mpsc::unbounded_channel();
             let request = NorthboundRequest::MonitorRoutingTable {
                 initial,
+                selection: MonitorSelection {
+                    contacts,
+                    buckets,
+                    underlay,
+                },
                 subscriber,
             };
             if self.requests.send(request).await.is_err() {
@@ -340,9 +369,8 @@ mod service {
             let ip_prefixes = self.ip_prefixes;
             stream::poll_fn(move |cx| events.poll_recv(cx))
                 .map(move |event| {
-                    let event = wire_contact_event(&ip_prefixes, event);
-                    Ok(Reply::new(Some(MonitorRoutingTableReply { event }))
-                        .set_continues(Some(true)))
+                    let reply = wire_monitor_event(&ip_prefixes, event);
+                    Ok(Reply::new(Some(reply)).set_continues(Some(true)))
                 })
                 // R²/KAD drops the subscriber once it stops
                 .chain(stream::iter([Err(KiraError::Unavailable)]))
@@ -430,6 +458,7 @@ mod tests {
         self,
         KiraClient,
         NorthboundProxy as _,
+        RoutingTableEvent,
         UnderlayNeighborFilter,
     };
     use kira_r2kad::domain::{
@@ -461,6 +490,9 @@ mod tests {
         async fn monitor_routing_table_once(
             &mut self,
             initial: bool,
+            contacts: bool,
+            buckets: bool,
+            underlay: bool,
         ) -> zlink::Result<Result<MonitorRoutingTableReply, KiraError>>;
     }
 
@@ -558,11 +590,28 @@ mod tests {
                     }
                     NorthboundRequest::MonitorRoutingTable {
                         initial,
+                        selection,
                         subscriber,
                     } => {
                         assert!(initial);
-                        for event in &monitor_events {
-                            subscriber.send(event.clone()).unwrap();
+                        if selection.buckets {
+                            let table = MonitorEvent::RoutingTable(routing_table());
+                            subscriber.send(table).unwrap();
+                        }
+                        if selection.underlay {
+                            let table = underlay_neighbor_table();
+                            let table = MonitorEvent::UnderlayNeighborTable(table);
+                            subscriber.send(table).unwrap();
+                        }
+                        if selection.contacts {
+                            for event in &monitor_events {
+                                subscriber
+                                    .send(MonitorEvent::Contact(event.clone()))
+                                    .unwrap();
+                            }
+                        }
+                        if selection.buckets {
+                            subscriber.send(MonitorEvent::Bucket(3)).unwrap();
                         }
                         subscribers.push(subscriber);
                     }
@@ -742,16 +791,18 @@ mod tests {
         );
 
         assert_eq!(
-            conn.monitor_routing_table_once(true).await.unwrap(),
+            conn.monitor_routing_table_once(true, true, false, false)
+                .await
+                .unwrap(),
             Err(KiraError::ExpectedMore)
         );
 
         let events: Vec<_> = conn
-            .monitor_routing_table(true)
+            .monitor_routing_table(true, true, false, false)
             .await
             .unwrap()
             .take(2)
-            .map(|reply| reply.unwrap().unwrap().event.kind)
+            .map(|reply| reply.unwrap().unwrap().contact.unwrap().kind)
             .collect()
             .await;
         assert_eq!(events, [ContactEventKind::Valid, ContactEventKind::Removed]);
@@ -871,6 +922,29 @@ mod tests {
 
         // the first client still works while the other one monitors
         assert_eq!(client.node().await.unwrap().id, NodeId::with_lsb(0x10));
+
+        let mut monitor = KiraClient::connect(&address).unwrap();
+        let events: Vec<_> = monitor
+            .monitor_routing_table(true, MonitorSelection::ALL)
+            .await
+            .unwrap()
+            .take(5)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                RoutingTableEvent::RoutingTable(routing_table()),
+                RoutingTableEvent::UnderlayNeighborTable(underlay_neighbor_table()),
+                RoutingTableEvent::Contact(client::ContactEvent::Valid(client_contact(1))),
+                RoutingTableEvent::Contact(client::ContactEvent::Replaced {
+                    old: client_contact(1),
+                    new: client_contact(2),
+                }),
+                RoutingTableEvent::Bucket(3),
+            ]
+        );
     }
 
     /// Open `MonitorRoutingTable` streams don't block other clients.
@@ -886,10 +960,11 @@ mod tests {
         for _ in 0..MONITORS {
             let mut conn = connect(&address);
             let first = {
-                let mut stream = std::pin::pin!(conn.monitor_routing_table(true).await.unwrap());
+                let monitor = conn.monitor_routing_table(true, true, false, false);
+                let mut stream = std::pin::pin!(monitor.await.unwrap());
                 stream.try_next().await.unwrap().unwrap().unwrap()
             };
-            assert_eq!(first.event.kind, ContactEventKind::Valid);
+            assert_eq!(first.contact.unwrap().kind, ContactEventKind::Valid);
             // keep the connection (and thereby the subscription) open
             monitors.push(conn);
         }

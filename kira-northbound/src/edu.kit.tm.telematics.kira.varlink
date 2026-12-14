@@ -56,10 +56,31 @@ method NextHop(key: string) -> (next_hop: ?Contact)
 # The contact with the given NodeID; null if it is unknown.
 method GetContact(node_id: string) -> (contact: ?Contact)
 
-# Subscribe to contact notifications. Must be called with `more`.
-# If `initial` is set, a `valid` event is sent for every currently valid contact first.
+# Subscribe to the changes of the routing state. Must be called with `more`.
+# The arguments select the notifications, each reply sets exactly one field:
+# - `contacts`: a contact became valid or invalid, was added, removed or replaced
+#   (`contact`, KIRA-3).
+# - `buckets`: the bucket with the index `bucket` changed: a contact in its range was
+#   added, removed or updated (e.g. its path), or its range changed by a split.
+# - `underlay`: the underlay neighbor table after it changed (`underlay_neighbor_table`,
+#   laid out as for GetUnderlayNeighborTable).
+# If `initial` is set, the current state is sent first: with `buckets` the `routing_table`
+# (laid out as for GetRoutingTable), otherwise with `contacts` a `valid` event for every
+# valid contact; with `underlay` the `underlay_neighbor_table`.
+# Overlay applications like the DHT select `contacts` only: they don't have to reason about
+# buckets or the underlay.
 # [Supports 'more' flag]
-method MonitorRoutingTable(initial: bool) -> (event: ContactEvent)
+method MonitorRoutingTable(
+  initial: bool,
+  contacts: bool,
+  buckets: bool,
+  underlay: bool
+) -> (
+  contact: ?ContactEvent,
+  routing_table: ?object,
+  bucket: ?int,
+  underlay_neighbor_table: ?object
+)
 
 # The routing table of this node with its buckets and contacts, for diagnostics.
 # Laid out as `routing_table` of the control socket of kirad (RoutingTableView of kira-r2kad).

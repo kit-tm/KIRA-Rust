@@ -4,8 +4,9 @@
 //! [NorthboundProxy] offers the raw calls with the wire types.
 //!
 //! A [KiraClient] owns one connection and handles one call at a time.
-//! [monitor_contacts](KiraClient::monitor_contacts) occupies the connection for as long
-//! as the stream lives, so use a separate client for it.
+//! [monitor_routing_table](KiraClient::monitor_routing_table) and
+//! [monitor_contacts](KiraClient::monitor_contacts) occupy the connection for as long as the
+//! stream lives, so use a separate client for them.
 
 use std::{
     io,
@@ -26,6 +27,7 @@ use kira_r2kad::domain::{
     Ipv6Prefix16,
     NodeId,
 };
+pub use kira_r2kad::use_cases::northbound::MonitorSelection;
 
 // the wire types are named like the domain types of the client
 use crate::{
@@ -59,6 +61,9 @@ pub trait NorthboundProxy {
     async fn monitor_routing_table(
         &mut self,
         initial: bool,
+        contacts: bool,
+        buckets: bool,
+        underlay: bool,
     ) -> zlink::Result<
         impl Stream<Item = zlink::Result<Result<wire::MonitorRoutingTableReply, wire::KiraError>>>,
     >;
@@ -163,6 +168,26 @@ impl UnderlayNeighborFilter {
             ..Self::default()
         }
     }
+}
+
+/// A notification of [KiraClient::monitor_routing_table].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutingTableEvent {
+    /// A contact changed ([MonitorSelection::contacts]).
+    ///
+    /// Initially a [ContactEvent::Valid] for every valid contact, unless
+    /// [MonitorSelection::buckets] is selected.
+    Contact(ContactEvent),
+    /// The routing table with its buckets: the initial state if
+    /// [MonitorSelection::buckets] is selected.
+    RoutingTable(wire::RoutingTableView),
+    /// The bucket with this index changed: a contact in its range was added, removed or
+    /// updated (e.g. its path), or its range changed as a bucket was split
+    /// ([MonitorSelection::buckets]).
+    Bucket(usize),
+    /// The underlay neighbor table: initially and after it changed
+    /// ([MonitorSelection::underlay]).
+    UnderlayNeighborTable(wire::UnderlayNeighborTableView),
 }
 
 /// Next overlay hop towards a key.
@@ -320,7 +345,36 @@ impl KiraClient {
         Ok(reply.vicinity_graph.0)
     }
 
-    /// Subscribes to contact notifications.
+    /// Subscribes to the changes of the routing state given by `selection`.
+    ///
+    /// If `initial` is set, the current state is sent first (see [RoutingTableEvent]).
+    /// The stream ends with an error once kirad stops or the connection fails.
+    ///
+    /// __The connection of this client is occupied until it's dropped.__
+    pub async fn monitor_routing_table(
+        &mut self,
+        initial: bool,
+        selection: MonitorSelection,
+    ) -> Result<impl Stream<Item = Result<RoutingTableEvent, ClientError>> + '_, ClientError> {
+        let MonitorSelection {
+            contacts,
+            buckets,
+            underlay,
+        } = selection;
+        let events = self
+            .connection
+            .monitor_routing_table(initial, contacts, buckets, underlay)
+            .await?;
+        Ok(events.map(|reply| match reply {
+            Ok(Ok(reply)) => RoutingTableEvent::try_from(reply),
+            Ok(Err(e)) => Err(ClientError::Kira(e)),
+            Err(e) => Err(ClientError::Connection(e)),
+        }))
+    }
+
+    /// Subscribes to contact notifications only, as overlay applications need them:
+    /// [monitor_routing_table](Self::monitor_routing_table) with
+    /// [MonitorSelection::CONTACTS].
     ///
     /// If `initial` is set, a [ContactEvent::Valid] is sent for every currently valid
     /// contact first. The stream ends with an error once kirad stops or the connection
@@ -331,11 +385,16 @@ impl KiraClient {
         &mut self,
         initial: bool,
     ) -> Result<impl Stream<Item = Result<ContactEvent, ClientError>> + '_, ClientError> {
-        let events = self.connection.monitor_routing_table(initial).await?;
-        Ok(events.map(|reply| match reply {
-            Ok(Ok(reply)) => ContactEvent::try_from(reply.event),
-            Ok(Err(e)) => Err(ClientError::Kira(e)),
-            Err(e) => Err(ClientError::Connection(e)),
+        let events = self
+            .monitor_routing_table(initial, MonitorSelection::CONTACTS)
+            .await?;
+        Ok(events.filter_map(|event| {
+            std::future::ready(match event {
+                Ok(RoutingTableEvent::Contact(event)) => Some(Ok(event)),
+                // not selected
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            })
         }))
     }
 }
@@ -369,6 +428,36 @@ impl TryFrom<wire::Contact> for Contact {
                 .iter()
                 .map(|id| parse_node_id(id))
                 .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl TryFrom<wire::MonitorRoutingTableReply> for RoutingTableEvent {
+    type Error = ClientError;
+
+    fn try_from(reply: wire::MonitorRoutingTableReply) -> Result<Self, Self::Error> {
+        Ok(match reply {
+            wire::MonitorRoutingTableReply {
+                contact: Some(event),
+                ..
+            } => Self::Contact(event.try_into()?),
+            wire::MonitorRoutingTableReply {
+                routing_table: Some(view),
+                ..
+            } => Self::RoutingTable(view.0),
+            wire::MonitorRoutingTableReply {
+                bucket: Some(index),
+                ..
+            } => Self::Bucket(index as usize),
+            wire::MonitorRoutingTableReply {
+                underlay_neighbor_table: Some(view),
+                ..
+            } => Self::UnderlayNeighborTable(view.0),
+            _ => {
+                return Err(ClientError::InvalidReply(
+                    "notification without content".to_string(),
+                ));
+            }
         })
     }
 }
@@ -429,7 +518,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut call = vec![0u8; 4096];
             let _ = stream.read(&mut call).await.unwrap();
-            let reply = br#"{"parameters":{"event":{"kind":"valid","contact":{"node_id":"1","address":"fc00::1","valid":true,"path":["1"]},"replaced":null}},"continues":true}"#;
+            let reply = br#"{"parameters":{"contact":{"kind":"valid","contact":{"node_id":"1","address":"fc00::1","valid":true,"path":["1"]},"replaced":null}},"continues":true}"#;
             stream.write_all(reply).await.unwrap();
             stream.write_all(&[0]).await.unwrap();
             // dropping the stream closes the connection

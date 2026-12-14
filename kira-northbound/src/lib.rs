@@ -185,11 +185,14 @@ pub struct KeyRouteReply {
     pub key_route: View<KeyRouteView>,
 }
 
-/// Reply of `MonitorRoutingTable`, one per notification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+/// Reply of `MonitorRoutingTable`, one per notification: exactly one field is set.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 #[allow(missing_docs)]
 pub struct MonitorRoutingTableReply {
-    pub event: ContactEvent,
+    pub contact: Option<ContactEvent>,
+    pub routing_table: Option<View<RoutingTableView>>,
+    pub bucket: Option<u32>,
+    pub underlay_neighbor_table: Option<View<UnderlayNeighborTableView>>,
 }
 
 /// Errors of the interface.
