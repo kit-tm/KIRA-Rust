@@ -1,12 +1,6 @@
-//! Messages of the local control interface of a KIRA routing daemon.
-//!
-//! The control interface gives local applications, e.g., the KeLLy topology discovery,
-//! read access to the routing state and notifies them about changes.
-//! The daemon serves it on a Unix domain socket, using one JSON object per line:
-//!
-//! - The client sends a [ControlRequest] and receives a [ControlResponse].
-//! - After a [ControlRequest::Subscribe] the daemon sends a [ControlEvent] per line
-//!   until the client closes the connection.
+//! Serializable views of the routing state, which the northbound interface of a KIRA
+//! routing daemon offers to local applications, e.g., the KeLLy topology discovery, and
+//! for diagnostics.
 //!
 //! [NodeId]s and keys are encoded as hexadecimal strings.
 
@@ -22,11 +16,6 @@ use crate::domain::{
 };
 
 /// Serializes [NodeId]s as hexadecimal strings.
-/// Serde default of flags that are enabled unless given.
-const fn enabled() -> bool {
-    true
-}
-
 pub mod hex_id {
     use serde::{
         Deserialize,
@@ -257,128 +246,20 @@ impl KeyRouteView {
     }
 }
 
-/// A request to the control interface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "request", rename_all = "snake_case")]
-pub enum ControlRequest {
-    /// Returns [ControlResponse::NodeInfo].
-    NodeInfo,
-    /// Returns [ControlResponse::RoutingTable].
-    RoutingTable,
-    /// Returns [ControlResponse::UnderlayNeighbors].
-    UnderlayNeighbors,
-    /// Returns [ControlResponse::KeyRoute] of the key.
-    KeyRoute {
-        #[serde(with = "hex_id")]
-        key: NodeId,
-    },
-    /// Returns [ControlResponse::Subscribed], followed by [ControlEvent]s.
-    Subscribe,
-}
-
-/// The response to a [ControlRequest].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "response", rename_all = "snake_case")]
-pub enum ControlResponse {
-    NodeInfo {
-        #[serde(with = "hex_id")]
-        node_id: NodeId,
-        bucket_size: usize,
-        /// The /16 prefix of NodeIPs, e.g., `fc00::/16`.
-        node_ip_prefix: String,
-        /// The /16 prefix of KeyIPs, e.g., `fcbb::/16`.
-        key_ip_prefix: String,
-        /// Whether the node routes packets to KeyIPs (key-based routing).
-        #[serde(default = "enabled")]
-        key_routing: bool,
-    },
-    RoutingTable(RoutingTableView),
-    UnderlayNeighbors {
-        /// The underlay neighbors with a link working in both directions.
-        #[serde(with = "hex_ids")]
-        neighbors: Vec<NodeId>,
-        /// The state sequence number of the node, which increases with every change of its
-        /// underlay neighbors (and starts again after a restart).
-        state_seq_nr: u32,
-    },
-    KeyRoute(KeyRouteView),
-    Subscribed,
-    Error {
-        message: String,
-    },
-}
-
-/// Notification about a change of the routing state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum ControlEvent {
-    /// A contact was added to the routing table.
-    ContactAdded {
-        #[serde(with = "hex_id")]
-        id: NodeId,
-    },
-    /// The path or state of a contact changed.
-    ContactUpdated {
-        #[serde(with = "hex_id")]
-        id: NodeId,
-    },
-    /// A contact was removed from the routing table.
-    ContactRemoved {
-        #[serde(with = "hex_id")]
-        id: NodeId,
-    },
-    /// Buckets were split or changed.
-    BucketsChanged,
-    /// The underlay neighbors (or the links to them) changed.
-    UnderlayChanged,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn requests_and_events_are_json_lines() {
+    fn key_routes_are_json() {
         let key: NodeId = "0123456789abcdef0123456789ab".parse().unwrap();
-        let request = ControlRequest::KeyRoute { key };
-        let json = serde_json::to_string(&request).unwrap();
-        assert_eq!(
-            json,
-            r#"{"request":"key_route","key":"0123456789abcdef0123456789ab"}"#
-        );
-        assert_eq!(
-            serde_json::from_str::<ControlRequest>(&json).unwrap(),
-            request
-        );
-
-        let event = ControlEvent::ContactAdded { id: key };
-        let json = serde_json::to_string(&event).unwrap();
-        assert_eq!(
-            json,
-            r#"{"event":"contact_added","id":"0123456789abcdef0123456789ab"}"#
-        );
-        assert_eq!(serde_json::from_str::<ControlEvent>(&json).unwrap(), event);
-
-        let route = ControlResponse::KeyRoute(KeyRouteView::new(
-            KeySubnet::new(key, 4),
-            KeyTarget::Via(key),
-        ));
+        let route = KeyRouteView::new(KeySubnet::new(key, 4), KeyTarget::Via(key));
         let json = serde_json::to_string(&route).unwrap();
         assert_eq!(
-            serde_json::from_str::<ControlResponse>(&json).unwrap(),
-            route
+            json,
+            r#"{"target":"via","subnet":{"prefix":"0000000000000000000000000000","length":4},"contact":"0123456789abcdef0123456789ab"}"#
         );
-    }
-
-    #[test]
-    fn node_info_without_key_routing_flag_has_key_routing() {
-        let json = r#"{"response":"node_info","node_id":"0123456789abcdef0123456789ab","bucket_size":20,"node_ip_prefix":"fc00::/16","key_ip_prefix":"fcbb::/16"}"#;
-        let Ok(ControlResponse::NodeInfo { key_routing, .. }) =
-            serde_json::from_str::<ControlResponse>(json)
-        else {
-            panic!("not a node info: {json}");
-        };
-        assert!(key_routing);
+        assert_eq!(serde_json::from_str::<KeyRouteView>(&json).unwrap(), route);
     }
 
     #[test]
@@ -386,11 +267,5 @@ mod tests {
         assert!(hex_id::parse("ffffffffffffffffffffffffffffff").is_err());
         assert!(hex_id::parse("xyz").is_err());
         assert_eq!(hex_id::parse("ff"), Ok(NodeId::from(0xff)));
-        assert!(
-            serde_json::from_str::<ControlRequest>(
-                r#"{"request":"key_route","key":"1ffffffffffffffffffffffffffff"}"#
-            )
-            .is_err()
-        );
     }
 }

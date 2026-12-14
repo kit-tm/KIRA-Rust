@@ -27,7 +27,6 @@ use crate::{
         },
     },
     use_cases::{
-        ApiEvent,
         InjectionMessageData,
         UseCaseEvent,
     },
@@ -76,26 +75,17 @@ pub enum Output {
     UpdateForwardingTables(ForwardingTablesUpdate),
 }
 
-/// Events for inspecting the internals of the protocol instance.
+/// Events for debugging the protocol instance.
 #[derive(Debug, Clone)]
 pub enum DebugEvent {
-    /// Interrogation events for protocol internal routing structures.
-    Api(ApiEvent),
     /// Inject message with [Nonce] into the KIRA network from this protocol instance.
     InjectMessage(Option<Nonce>, InjectionMessageData),
-}
-
-impl From<ApiEvent> for DebugEvent {
-    fn from(value: ApiEvent) -> Self {
-        Self::Api(value)
-    }
 }
 
 impl From<Input> for UseCaseEvent {
     fn from(value: Input) -> Self {
         match value {
             Input::Message(pm, ulnid) => Self::Message(pm, ulnid.into()),
-            Input::Debug(DebugEvent::Api(api_event)) => Self::API(api_event),
             Input::Debug(DebugEvent::InjectMessage(nonce, data)) => {
                 Self::InjectMessage(nonce, data)
             }

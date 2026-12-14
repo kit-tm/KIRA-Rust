@@ -30,7 +30,7 @@ use crate::{
         UnderlayNeighborId,
         UnderlayNeighborUpdate,
         VICINITY_RADIUS,
-        control::KeyRouteView,
+        northbound::KeyRouteView,
         protocol_event::forwarding::{
             DecapsulationDestination,
             NodeIdEncapsulationEntry,
@@ -43,7 +43,6 @@ use crate::{
     },
     runtime::UseCaseRuntime,
     use_cases::{
-        ApiEvent,
         ContactEvent,
         EventHandler,
         UseCase,
@@ -658,15 +657,9 @@ where
             event,
             UseCaseEvent::Contact(_) | UseCaseEvent::UnderlayUpdate(_)
         );
-        match &event {
-            UseCaseEvent::API(ApiEvent::KeyRoute(key, sender)) => {
-                // the requester may have given up waiting
-                let _ = sender.send(self.key_route(key));
-            }
-            UseCaseEvent::Northbound(NorthboundRequest::KeyRoute { key, responder }) => {
-                let _ = responder.send(self.key_route(key));
-            }
-            _ => {}
+        if let UseCaseEvent::Northbound(NorthboundRequest::KeyRoute { key, responder }) = &event {
+            // the requester may have given up waiting
+            let _ = responder.send(self.key_route(key));
         }
         let result = self.handle_node_id_event(context, event);
         // also after errors, as some entries may have changed

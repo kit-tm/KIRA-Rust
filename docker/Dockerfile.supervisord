@@ -6,9 +6,8 @@ WORKDIR /kirad
 
 # features of kirad:
 # - format-*: serialization format required to (de)serialize messages
-# - control-socket: kellyd
-# - varlink:  DHT module (kira-dht) and DNS resolver (kira-dns)
-ARG FEATURES="format-binrw,control-socket,varlink"
+# - varlink:  DHT module (kira-dht), DNS resolver (kira-dns), kellyd
+ARG FEATURES="format-binrw,varlink"
 
 ENV WORKDIR=kirad
 

@@ -378,7 +378,6 @@ mod service {
         }
 
         /// The routing table of this node with its buckets and contacts, for diagnostics.
-        /// Laid out as `routing_table` of the control socket of kirad (RoutingTableView of kira-r2kad).
         async fn get_routing_table(&self) -> Result<RoutingTableReply, KiraError> {
             let view = self.query(NorthboundRequest::RoutingTable).await?;
             Ok(RoutingTableReply {
@@ -463,7 +462,7 @@ mod tests {
     };
     use kira_r2kad::domain::{
         KeySubnet,
-        control::{
+        northbound::{
             BucketView,
             ContactView,
             KeyRouteView,

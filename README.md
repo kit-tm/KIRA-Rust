@@ -43,7 +43,7 @@ sudo systemctl enable --now kirad.service kira-dht.service
 ```
 
 See [Running on physical hosts](#running-on-physical-hosts) to exclude
-interfaces, and [Control Interface](#control-interface) to look at the routing table.
+interfaces, and [Northbound Interface](#northbound-interface) to look at the routing table.
 
 ### 2. Emulate large networks
 
@@ -209,22 +209,29 @@ installs no key routes: the node then drops packets to KeyIPs, also those passin
 so it has to be set on all nodes or none. KeLLy (`kellyd`) needs it on all nodes and exits on
 a node without it; kiratest ignores `--no-key-routing` together with `--kellyd`.
 
-## Control Interface
+## Northbound Interface
 
-`kirad` serves a local control interface on a Unix domain socket (`--control-socket`,
-default `/run/kirad/kirad.sock`; `--no-control-socket` to disable it). An instance of the
-templated systemd unit `kirad@<interface>.service` uses `/run/kirad/<interface>/kirad.sock`
-instead, so clients like `kellyd` need `--control-socket` set accordingly.
-It uses one JSON object per line, e.g.:
+`kirad` serves its routing state to local applications like `kira-dht`, `kira-dns` and
+`kellyd` through the varlink interface `edu.kit.tm.telematics.kira` (`--varlink`, default
+`unix:/run/edu.kit.tm.telematics.kira`; `none` to disable it). An instance of the templated
+systemd unit `kirad@<interface>.service` uses `unix:/run/kirad/<interface>/edu.kit.tm.telematics.kira`
+instead, so clients need `KIRAD_VARLINK` (or `kellyd --kirad`) set accordingly. E.g.:
 
 ```sh
-echo '{"request":"routing_table"}' | socat - UNIX-CONNECT:/run/kirad/kirad.sock
+varlinkctl call unix:/run/edu.kit.tm.telematics.kira edu.kit.tm.telematics.kira.GetNodeInfo '{}'
+varlinkctl call unix:/run/edu.kit.tm.telematics.kira edu.kit.tm.telematics.kira.GetRoutingTable '{}'
+varlinkctl call --more unix:/run/edu.kit.tm.telematics.kira \
+    edu.kit.tm.telematics.kira.MonitorRoutingTable \
+    '{"initial": true, "contacts": true, "buckets": true, "underlay": true}'
 ```
 
-Requests are `node_info`, `routing_table` (buckets with their ID ranges and contacts with
-paths), `underlay_neighbors` (with the node's state sequence number), `key_route` (`"key": "<hex>"`) and `subscribe`, which streams
-notifications about changed contacts and underlay neighbors.
-See `kira_r2kad::domain::control` for the message definitions.
+Besides the overlay methods (`Closest`, `NextHop`, `GetContact`), it offers `GetNodeInfo`,
+`GetRoutingTable` (buckets with their ID ranges and contacts with paths),
+`GetUnderlayNeighborTable` (filtered by `state` and `interface_id`, with the node's state
+sequence number), `GetVicinityGraph`, `KeyRoute` (`{"key": "<hex>"}`) and
+`MonitorRoutingTable`, which streams notifications about the selected changes of contacts,
+buckets and underlay neighbors. See `kira-northbound/src/edu.kit.tm.telematics.kira.varlink`
+for the interface definition.
 
 ## Cloning the repository
 

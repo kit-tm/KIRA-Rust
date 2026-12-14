@@ -74,7 +74,7 @@ use kira_northbound::{
 use kira_r2kad::domain::{
     Ipv6Prefix16,
     NodeId,
-    control::SubnetView,
+    northbound::SubnetView,
 };
 use serde::{
     Deserialize,

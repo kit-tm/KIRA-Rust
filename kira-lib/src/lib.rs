@@ -32,8 +32,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(feature = "control-socket")]
-pub mod control;
 pub mod domain;
 pub mod format;
 pub mod io;

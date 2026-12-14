@@ -78,7 +78,7 @@ number of queried nodes and sequential query rounds (`iterations`).
 ## Example
 
 ```sh
-kirad &                       # serves /run/kirad/kirad.sock
+kirad &                       # serves unix:/run/edu.kit.tm.telematics.kira
 kellyd &
 curl -X POST 'localhost:8081/kelly/discover?completion=3&monitor=true'
 curl 'localhost:8081/kelly/topology?format=gml'

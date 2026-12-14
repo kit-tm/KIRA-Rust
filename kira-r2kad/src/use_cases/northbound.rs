@@ -27,7 +27,7 @@ use crate::{
         ULNTable,
         UnderlayNeighborId,
         VicinityGraph,
-        control::{
+        northbound::{
             KeyRouteView,
             RoutingTableView,
             UnderlayNeighborTableView,
@@ -413,19 +413,18 @@ where
                 });
             }
             NorthboundRequest::RoutingTable(responder) => {
-                let view = super::control_interface::routing_table_view::<_, BUCKET_SIZE>(
+                let view = super::views::routing_table_view::<_, BUCKET_SIZE>(
                     *context.root_id(),
                     &*context.routing_table(),
                 );
                 let _ = responder.send(view);
             }
             NorthboundRequest::UnderlayNeighborTable(responder) => {
-                let view =
-                    super::control_interface::underlay_neighbor_table_view(&*context.uln_table());
+                let view = super::views::underlay_neighbor_table_view(&*context.uln_table());
                 let _ = responder.send(view);
             }
             NorthboundRequest::VicinityGraph(responder) => {
-                let view = super::control_interface::vicinity_graph_view(
+                let view = super::views::vicinity_graph_view(
                     *context.root_id(),
                     &*context.vicinity_graph(),
                 );
@@ -447,7 +446,7 @@ where
         subscriber: &UnboundedSender<MonitorEvent>,
     ) -> Result<(), SendError<MonitorEvent>> {
         if selection.buckets {
-            let view = super::control_interface::routing_table_view::<_, BUCKET_SIZE>(
+            let view = super::views::routing_table_view::<_, BUCKET_SIZE>(
                 *context.root_id(),
                 &*context.routing_table(),
             );
@@ -474,7 +473,7 @@ where
     }
 
     fn underlay_view(&self, context: &C) -> UnderlayNeighborTableView {
-        super::control_interface::underlay_neighbor_table_view(&*context.uln_table())
+        super::views::underlay_neighbor_table_view(&*context.uln_table())
     }
 
     /// Notifies the subscribers about a change of the routing table.
@@ -582,7 +581,7 @@ mod tests {
             NotViaStateList,
             Path,
             SafeStateSeqNr,
-            control::{
+            northbound::{
                 UnderlayNeighborStateView,
                 UnderlayNeighborView,
                 VicinityNodeView,

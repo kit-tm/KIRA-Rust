@@ -21,16 +21,16 @@ use std::{
 
 use kira_r2kad::domain::{
     NodeId,
-    control::{
-        BucketView,
-        ContactView,
-        RoutingTableView,
-        SubnetView,
-    },
     key_owner,
     key_routing::{
         bucket_subnet,
         shared_prefix_length,
+    },
+    northbound::{
+        BucketView,
+        ContactView,
+        RoutingTableView,
+        SubnetView,
     },
 };
 use rand::{

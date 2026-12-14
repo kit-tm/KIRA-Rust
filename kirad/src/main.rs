@@ -1,7 +1,6 @@
 use std::{
     collections::HashSet,
     num::NonZeroU32,
-    path::PathBuf,
 };
 
 use clap::{
@@ -122,22 +121,6 @@ struct Args {
     /// all nodes and refuses to run on a node without it.
     #[clap(long, env = "KIRA_NO_KEY_ROUTING")]
     no_key_routing: bool,
-    /// Path of the Unix domain socket of the local control interface.
-    ///
-    /// Local applications like the KeLLy topology discovery (`kellyd`) read the routing
-    /// state through it.
-    #[cfg(feature = "control-socket")]
-    #[clap(
-        long,
-        value_parser,
-        env = "KIRAD_CONTROL_SOCKET",
-        default_value = "/run/kirad/kirad.sock"
-    )]
-    control_socket: PathBuf,
-    /// Don't serve the local control interface.
-    #[cfg(feature = "control-socket")]
-    #[clap(long)]
-    no_control_socket: bool,
     /// Enable [tokio console](https://github.com/tokio-rs/console/tree/main/tokio-console) support.
     ///
     /// This will enable the [console_subscriber] layer
@@ -433,30 +416,6 @@ async fn main() {
         #[cfg(feature = "srv6")]
         ForwardingMode::Srv6 => PathSegmentation::TwoSegments,
     };
-    // bound before the daemon runs, so that clients can connect right away
-    #[cfg(feature = "control-socket")]
-    let mut control = (!args.no_control_socket)
-        .then(|| match kira_lib::control::bind(&args.control_socket) {
-            Ok(listener) => Some((
-                listener,
-                kira_lib::control::ControlConfig {
-                    path: args.control_socket.clone(),
-                    node_id: root_id,
-                    bucket_size: BUCKET_SIZE,
-                    node_ip_prefix: ip_prefixes.node_ip_prefix().to_string(),
-                    key_ip_prefix: ip_prefixes.key_ip_prefix().to_string(),
-                    key_routing: !args.no_key_routing,
-                },
-            )),
-            Err(e) => {
-                tracing::error!(path = %args.control_socket.display(), error = %e, "Binding the control socket failed");
-                None
-            }
-        })
-        .flatten();
-    #[cfg(not(feature = "control-socket"))]
-    let mut control: Option<kira_lib::kira::ControlSocket> = None;
-
     let r2kad = R2Kad::<SyncContext<_, _, _, _, _>, BUCKET_SIZE>::builder()
         .root_id(root_id)
         .path_segmentation(path_segmentation)
@@ -505,15 +464,9 @@ async fn main() {
                 })
                 .unwrap();
 
-            let kira = Kira::with_components_and_control(
-                r2kad,
-                fwd_tables,
-                underlay_updates2,
-                pm_receiver,
-                pm_sender,
-                control.take(),
-            )
-            .with_dropped_packets(dropped_rx);
+            let kira =
+                Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender)
+                    .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
@@ -573,15 +526,9 @@ async fn main() {
                 })
                 .unwrap();
 
-            let kira = Kira::with_components_and_control(
-                r2kad,
-                fwd_tables,
-                underlay_updates2,
-                pm_receiver,
-                pm_sender,
-                control.take(),
-            )
-            .with_dropped_packets(dropped_rx);
+            let kira =
+                Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender)
+                    .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()

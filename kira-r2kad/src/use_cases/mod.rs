@@ -10,25 +10,17 @@ use derive_more::derive::{
     Display,
     From,
 };
-use tokio::sync::mpsc; // use tokio::sync::oneshot;
 
 use crate::domain::{
     Contact,
     NodeId,
     Nonce,
     ProtocolMessage,
-    SafeStateSeqNr,
     UnderlayNeighborSource,
     UnderlayNeighborUpdate,
-    control::{
-        ControlEvent,
-        KeyRouteView,
-        RoutingTableView,
-    },
     protocol_message::FindNodeReqData,
 };
 
-pub mod control_interface;
 pub mod derive_fwd_table_entries;
 pub mod derive_key_routing_entries;
 pub mod explicit_path_management;
@@ -42,6 +34,7 @@ pub mod overlay_neighborhood_discovery;
 pub mod path_probing;
 pub mod precompute_paths_and_path_ids;
 pub mod vicinity_discovery;
+pub mod views;
 
 #[doc(inline)]
 pub use crate::context::UseCaseContext;
@@ -57,7 +50,6 @@ pub enum UseCaseEvent {
     Vicinity(VicinityEvent),
     InjectMessage(Option<Nonce>, InjectionMessageData),
     UnderlayUpdate(UnderlayNeighborUpdate),
-    API(ApiEvent),
     Northbound(northbound::NorthboundRequest),
     /// The forwarding tier dropped a data packet with an obsolete path.
     DroppedPacket(crate::domain::protocol_event::DroppedPacket),
@@ -67,48 +59,6 @@ pub enum UseCaseEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum InjectionMessageData {
     FindNode(FindNodeReqData, NodeId),
-}
-
-#[derive(Debug, Clone)]
-pub enum ApiEvent {
-    /// Structured view of the routing table for the control interface.
-    RoutingTableView(mpsc::UnboundedSender<RoutingTableView>),
-    /// Underlay neighbors with a link working in both directions, with the state sequence
-    /// number of the underlay neighbor table.
-    UnderlayNeighbors(mpsc::UnboundedSender<(Vec<NodeId>, SafeStateSeqNr)>),
-    /// The route of packets to the key in the data plane.
-    KeyRoute(NodeId, mpsc::UnboundedSender<KeyRouteView>),
-    /// Subscribes to changes of the routing state until the receiver is dropped.
-    Subscribe(mpsc::UnboundedSender<ControlEvent>),
-}
-
-impl PartialEq for ApiEvent {
-    fn eq(&self, other: &Self) -> bool {
-        match self {
-            ApiEvent::RoutingTableView(sender) => {
-                if let ApiEvent::RoutingTableView(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
-            ApiEvent::UnderlayNeighbors(sender) => {
-                if let ApiEvent::UnderlayNeighbors(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
-            ApiEvent::KeyRoute(key, sender) => {
-                if let ApiEvent::KeyRoute(other_key, other_sender) = other {
-                    return key == other_key && sender.same_channel(other_sender);
-                }
-            }
-            ApiEvent::Subscribe(sender) => {
-                if let ApiEvent::Subscribe(other_sender) = other {
-                    return sender.same_channel(other_sender);
-                }
-            }
-        }
-
-        false
-    }
 }
 
 /// Contact Events which can be handled by UseCases.

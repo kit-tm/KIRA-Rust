@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub use kira_r2kad::domain::control::{
+pub use kira_r2kad::domain::northbound::{
     KeyRouteView,
     RoutingTableView,
     UnderlayNeighborStateView,
@@ -135,8 +135,8 @@ pub struct GetContactReply {
 
 /// A view of the routing state of kirad, an `object` of the interface.
 ///
-/// The views are defined by kira-r2kad (e.g. [RoutingTableView]) and laid out by serde, as
-/// on the control socket of kirad: NodeIDs are hexadecimal strings.
+/// The views are defined by kira-r2kad (e.g. [RoutingTableView]) and laid out by serde.
+/// NodeIDs are hexadecimal strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct View<T>(pub T);

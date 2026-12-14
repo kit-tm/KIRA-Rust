@@ -1,70 +1,34 @@
-//! Serves the requests of the local [control interface](crate::domain::control).
+//! Serializable [views](crate::domain::control) of the routing state, which the
+//! [northbound interface](super::northbound) offers for diagnostics.
 
 use std::{
     collections::{
         HashMap,
         HashSet,
     },
-    marker::PhantomData,
     ops::Deref,
 };
 
-use tokio::sync::mpsc::UnboundedSender;
-
-use crate::{
-    domain::{
-        Contact,
-        NodeId,
-        RoutingTable,
-        ULNState,
-        ULNTable,
-        UnderlayNeighborId,
-        VicinityGraph,
-        control::{
-            BucketView,
-            ContactView,
-            ControlEvent,
-            RoutingTableView,
-            UnderlayNeighborStateView,
-            UnderlayNeighborTableView,
-            UnderlayNeighborView,
-            VicinityGraphView,
-            VicinityNodeView,
-        },
-        key_routing::bucket_subnet,
-    },
-    use_cases::{
-        ApiEvent,
-        ContactEvent,
-        EventHandler,
-        NeverError,
-        ReactiveUseCaseState,
-        UseCase,
-        UseCaseContext,
-        UseCaseEvent,
-        VicinityEvent,
+use crate::domain::{
+    Contact,
+    NodeId,
+    RoutingTable,
+    ULNState,
+    ULNTable,
+    UnderlayNeighborId,
+    VicinityGraph,
+    key_routing::bucket_subnet,
+    northbound::{
+        BucketView,
+        ContactView,
+        RoutingTableView,
+        UnderlayNeighborStateView,
+        UnderlayNeighborTableView,
+        UnderlayNeighborView,
+        VicinityGraphView,
+        VicinityNodeView,
     },
 };
-
-/// Use case answering the requests of the control interface, except for key routes
-/// (see [KeyRoutingEntries](super::derive_key_routing_entries::KeyRoutingEntries)),
-/// and notifying subscribers about changes of the routing state.
-#[derive(Debug)]
-pub struct ControlInterface<C, const BUCKET_SIZE: usize> {
-    state: ReactiveUseCaseState,
-    subscribers: Vec<UnboundedSender<ControlEvent>>,
-    _pd: PhantomData<C>,
-}
-
-impl<C, const BUCKET_SIZE: usize> Default for ControlInterface<C, BUCKET_SIZE> {
-    fn default() -> Self {
-        Self {
-            state: ReactiveUseCaseState::default(),
-            subscribers: Vec::new(),
-            _pd: PhantomData,
-        }
-    }
-}
 
 fn contact_view(contact: &Contact) -> ContactView {
     ContactView {
@@ -177,102 +141,8 @@ where
     }
 }
 
-impl<C, const BUCKET_SIZE: usize> ControlInterface<C, BUCKET_SIZE> {
-    fn notify(&mut self, events: impl IntoIterator<Item = ControlEvent>) {
-        for event in events {
-            self.subscribers
-                .retain(|subscriber| subscriber.send(event.clone()).is_ok());
-        }
-    }
-}
-
-impl<C, const BUCKET_SIZE: usize> EventHandler for ControlInterface<C, BUCKET_SIZE>
-where
-    C: UseCaseContext,
-    C::UnderlayNeighborTable:
-        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
-    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
-{
-    type Context = C;
-    type Error = NeverError;
-    type Value = ();
-
-    fn handle_event(&mut self, context: &C, event: UseCaseEvent) -> Result<(), NeverError> {
-        match event {
-            UseCaseEvent::API(ApiEvent::RoutingTableView(sender)) => {
-                let view = routing_table_view::<_, BUCKET_SIZE>(
-                    *context.root_id(),
-                    &*context.routing_table(),
-                );
-                // the requester may have given up waiting
-                let _ = sender.send(view);
-            }
-            UseCaseEvent::API(ApiEvent::UnderlayNeighbors(sender)) => {
-                let mut neighbors: Vec<_> = context
-                    .uln_table()
-                    .iter()
-                    .filter(|(_, (_, state))| matches!(state, ULNState::Bidirectional))
-                    .map(|(id, _)| *id)
-                    .collect();
-                neighbors.sort();
-                let _ = sender.send((neighbors, *context.uln_table().state_seq_nr()));
-            }
-            UseCaseEvent::API(ApiEvent::Subscribe(sender)) => self.subscribers.push(sender),
-            UseCaseEvent::Contact(event) if !self.subscribers.is_empty() => {
-                let events = match *event {
-                    ContactEvent::New(contact) => {
-                        vec![ControlEvent::ContactAdded { id: *contact.id() }]
-                    }
-                    ContactEvent::Removed(contact) => {
-                        vec![ControlEvent::ContactRemoved { id: *contact.id() }]
-                    }
-                    ContactEvent::Updated { new, old } if new.id() != old.id() => vec![
-                        ControlEvent::ContactRemoved { id: *old.id() },
-                        ControlEvent::ContactAdded { id: *new.id() },
-                    ],
-                    ContactEvent::Updated { new, .. } => {
-                        vec![ControlEvent::ContactUpdated { id: *new.id() }]
-                    }
-                    ContactEvent::BucketUpdated(_) | ContactEvent::NewBucket(_) => {
-                        vec![ControlEvent::BucketsChanged]
-                    }
-                    ContactEvent::Proposed(_) => vec![],
-                };
-                self.notify(events);
-            }
-            UseCaseEvent::UnderlayUpdate(_) | UseCaseEvent::Vicinity(VicinityEvent::SSNChanged)
-                if !self.subscribers.is_empty() =>
-            {
-                self.notify([ControlEvent::UnderlayChanged]);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-}
-
-impl<C, const BUCKET_SIZE: usize> UseCase for ControlInterface<C, BUCKET_SIZE>
-where
-    C: UseCaseContext,
-    C::UnderlayNeighborTable:
-        ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
-    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
-{
-    type State = ReactiveUseCaseState;
-
-    fn start(&mut self, _context: &C) -> Result<(), NeverError> {
-        Ok(())
-    }
-
-    fn state(&self) -> &Self::State {
-        &self.state
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc;
-
     use super::*;
     use crate::{
         context::{
@@ -299,6 +169,7 @@ mod tests {
             vicinity::vicinity_graph::PetVicinityGraph,
         },
         runtime::testing::TestingUseCaseRuntime,
+        use_cases::UseCaseContext,
     };
 
     const BUCKET_SIZE: usize = 2;
@@ -381,44 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn subscribers_are_notified_until_they_disconnect() {
-        let _clock = crate::tests::TestClock::new();
-        let root = id("0000");
-        let ctx = context(root);
-        let mut use_case = ControlInterface::<Ctx, BUCKET_SIZE>::default();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        use_case
-            .handle_event(&ctx, UseCaseEvent::API(ApiEvent::Subscribe(sender)))
-            .unwrap();
-
-        let added = contact(&[id("1")]);
-        use_case
-            .handle_event(
-                &ctx,
-                UseCaseEvent::Contact(Box::new(ContactEvent::New(added.clone()))),
-            )
-            .unwrap();
-        use_case
-            .handle_event(&ctx, UseCaseEvent::Vicinity(VicinityEvent::SSNChanged))
-            .unwrap();
-        assert_eq!(
-            receiver.try_recv(),
-            Ok(ControlEvent::ContactAdded { id: id("1") })
-        );
-        assert_eq!(receiver.try_recv(), Ok(ControlEvent::UnderlayChanged));
-
-        drop(receiver);
-        use_case
-            .handle_event(
-                &ctx,
-                UseCaseEvent::Contact(Box::new(ContactEvent::Removed(added))),
-            )
-            .unwrap();
-        assert!(use_case.subscribers.is_empty());
-    }
-
-    #[test]
-    fn underlay_neighbors_are_the_bidirectional_ones() {
+    fn underlay_neighbor_table_view_has_the_states() {
         let _clock = crate::tests::TestClock::new();
         let ctx = context(id("0000"));
         let ulnid = UnderlayNeighborId {
@@ -431,13 +265,16 @@ mod tests {
             uln_table.confirm(id("1"), ulnid);
             uln_table.insert(id("01"), ulnid);
         }
-        let mut use_case = ControlInterface::<Ctx, BUCKET_SIZE>::default();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        use_case
-            .handle_event(&ctx, UseCaseEvent::API(ApiEvent::UnderlayNeighbors(sender)))
-            .unwrap();
-        let (neighbors, ssn) = receiver.try_recv().unwrap();
-        assert_eq!(neighbors, vec![id("1")]);
-        assert_eq!(&ssn, ctx.uln_table().state_seq_nr());
+        let view = underlay_neighbor_table_view(&*ctx.uln_table());
+        let ssn: u32 = (*ctx.uln_table().state_seq_nr()).into();
+        assert_eq!(view.state_seq_nr, ssn);
+        let states: Vec<_> = view.neighbors.iter().map(|n| (n.id, n.state)).collect();
+        assert_eq!(
+            states,
+            [
+                (id("01"), UnderlayNeighborStateView::Tentative),
+                (id("1"), UnderlayNeighborStateView::Bidirectional),
+            ]
+        );
     }
 }

@@ -17,7 +17,6 @@ use crate::use_cases::{
     EventHandler,
     UseCase,
     UseCaseEvent,
-    control_interface::ControlInterface,
     derive_fwd_table_entries::{
         DeriveFwdTableEntries,
         DeriveFwdTableEntriesConfig,
@@ -86,7 +85,6 @@ impl Default for R2KadPipelineConfig {
 #[derive(Debug)]
 pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
     derive_forwarding_tables: DeriveFwdTableEntries<C, BUCKET_SIZE>,
-    control_interface: ControlInterface<C, BUCKET_SIZE>,
     explicit_path_management: ExplicitPathManagement<C, BUCKET_SIZE>,
     failure_handling: FailureHandling<C, BUCKET_SIZE>,
     forward_message: ForwardProtocolMessage<C, BUCKET_SIZE>,
@@ -140,7 +138,6 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
 
         Self {
             derive_forwarding_tables,
-            control_interface: ControlInterface::default(),
             explicit_path_management,
             failure_handling,
             forward_message,
@@ -258,9 +255,6 @@ where
             UseCaseEvent::InjectMessage(nonce, _) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "InjectMessage", nonce = ?nonce)
             }
-            UseCaseEvent::API(event) => {
-                span!(target: "r2kad", Level::INFO, "event", "type" = "API", details = ?event)
-            }
             UseCaseEvent::Vicinity(event) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Vicinity", details = ?event)
             }
@@ -344,10 +338,6 @@ where
         //{
         //    log::error!("Injecting Messages returned error handling message: {}", e);
         //}
-
-        if let Err(e) = self.control_interface.handle_event(context, event.clone()) {
-            log::error!("Control interface returned error handling message: {e}");
-        }
 
         if let Err(e) = self.northbound.handle_event(context, event.clone()) {
             log::error!("Northbound interface returned error handling event: {e}");

@@ -718,8 +718,6 @@ class KIRANode(Namespace):
             stats_path = pathlib.Path(stats_dir).resolve()
             stats_path.mkdir(parents=True, exist_ok=True)
             env_vars["BENCH_PATH"] = str(stats_path / f"{self:02}.json")
-        # an environment variable, which older daemons without control interface ignore
-        env_vars["KIRAD_CONTROL_SOCKET"] = str(self.control_socket)
         # also overrides a variable set for kiratest
         env_vars[ENV_NO_KEY_ROUTING] = "false" if self.key_routing else "true"
 
@@ -782,20 +780,6 @@ class KIRANode(Namespace):
         cmd = [str(binary), "--name", self.dns_name, *args]
         with open(self.dns_logfile, "w") as f:
             return self.exec(shlex.join(cmd) + " && exit", logfile=f, env_vars=env_vars)
-
-    @property
-    def control_socket(self) -> pathlib.Path:
-        """Path of the Unix domain socket of kirad's local control interface."""
-        return self.logfile.with_suffix(".sock")
-
-    def control(self, request: dict, timeout: float = 5.0) -> dict:
-        """Sends a request to the control interface of kirad, returns the response."""
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(str(self.control_socket))
-            sock.sendall(json.dumps(request).encode() + b"\n")
-            with sock.makefile("rb") as lines:
-                return json.loads(lines.readline())
 
     def _qualify(self, name: str) -> str:
         """The name relative to the DNS zone or ending with it, fully qualified."""

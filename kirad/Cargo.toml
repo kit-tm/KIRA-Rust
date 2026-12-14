@@ -12,11 +12,8 @@ edition.workspace = true
 [features]
 default = [
   "format-binrw",
-  "control-socket",
   "varlink",
 ]
-# local control interface on a Unix domain socket, e.g., for KeLLy (kellyd)
-control-socket = ["kira-lib/control-socket"]
 # varlink service exposing the northbound interface (service edu.kit.tm.telematics.kira)
 varlink = ["kira-lib/varlink"]
 # default routing table bucket size: 3

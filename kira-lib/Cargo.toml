@@ -13,13 +13,10 @@ edition.workspace = true
 default = [
   "udp-tokio",
   "format-binrw",
-  "control-socket",
   "varlink",
 ]
 #bench = ["log/release_max_level_off"]
 udp-tokio = ["tokio/net"]
-# local control interface on a Unix domain socket (JSON lines)
-control-socket = ["tokio/net", "tokio/io-util", "serde", "serde_json"]
 # BinRW message format (default)
 format-binrw = ["binrw", "kira-r2kad/binrw"]
 # CBOR message format
