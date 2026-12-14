@@ -47,6 +47,7 @@ pub use kira_northbound::{
     GetContactReply,
     IDL,
     INTERFACE,
+    KeyRouteReply,
     KiraError,
     MonitorContactsReply,
     NextHopReply,
@@ -400,6 +401,21 @@ mod service {
                 key_routing: self.key_routing,
             })
         }
+
+        /// Where the forwarding tier of this node routes packets to the KeyIP of `key`
+        /// (key-based routing): delivered locally, forwarded via a contact, or dropped as
+        /// unroutable. Unlike NextHop, which answers from the routing table of the overlay, this
+        /// is the route installed in the data plane.
+        /// Laid out as KeyRouteView of kira-r2kad.
+        async fn key_route(&self, key: String) -> Result<KeyRouteReply, KiraError> {
+            let key = parse_node_id(&key)?;
+            let view = self
+                .query(|responder| NorthboundRequest::KeyRoute { key, responder })
+                .await?;
+            Ok(KeyRouteReply {
+                key_route: View(view),
+            })
+        }
     }
 }
 
@@ -414,15 +430,19 @@ mod tests {
         NorthboundProxy as _,
         UnderlayNeighborFilter,
     };
-    use kira_r2kad::domain::control::{
-        BucketView,
-        ContactView,
-        RoutingTableView,
-        UnderlayNeighborStateView,
-        UnderlayNeighborTableView,
-        UnderlayNeighborView,
-        VicinityGraphView,
-        VicinityNodeView,
+    use kira_r2kad::domain::{
+        KeySubnet,
+        control::{
+            BucketView,
+            ContactView,
+            KeyRouteView,
+            RoutingTableView,
+            UnderlayNeighborStateView,
+            UnderlayNeighborTableView,
+            UnderlayNeighborView,
+            VicinityGraphView,
+            VicinityNodeView,
+        },
     };
     use zlink::varlink_service::Proxy as _;
 
@@ -552,6 +572,18 @@ mod tests {
                     }
                     NorthboundRequest::VicinityGraph(responder) => {
                         responder.send(vicinity_graph()).unwrap();
+                    }
+                    NorthboundRequest::KeyRoute { key, responder } => {
+                        // keys below 0x10 are routed via contact 1, the others are local
+                        let route = if key < NodeId::with_lsb(0x10) {
+                            KeyRouteView::Via {
+                                subnet: KeySubnet::new(NodeId::ZERO, 108).into(),
+                                contact: NodeId::with_lsb(1),
+                            }
+                        } else {
+                            KeyRouteView::Unroutable
+                        };
+                        responder.send(route).unwrap();
                     }
                 }
             }
@@ -807,6 +839,19 @@ mod tests {
             underlay_neighbor_table().neighbors[..1]
         );
         assert_eq!(client.vicinity_graph().await.unwrap(), vicinity_graph());
+        assert_eq!(
+            client.key_route(NodeId::with_lsb(0x20)).await.unwrap(),
+            KeyRouteView::Unroutable
+        );
+        let route = client.key_route(NodeId::with_lsb(7)).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(route).unwrap(),
+            serde_json::json!({
+                "target": "via",
+                "subnet": {"prefix": NodeId::ZERO.to_string(), "length": 108},
+                "contact": NodeId::with_lsb(1).to_string(),
+            })
+        );
 
         let mut monitor = KiraClient::connect(&address).unwrap();
         let mut events = std::pin::pin!(monitor.monitor_contacts(true).await.unwrap());

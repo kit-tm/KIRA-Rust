@@ -124,7 +124,8 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
         with subtests.test(msg="key_route", key=key.hex(), source=str(source)):
             current = source
             for _ in range(2 * BITS):
-                route = current.control({"request": "key_route", "key": key.hex()})
+                route = current.kirad.key_route(key)
+                assert route is not None
                 assert route["target"] in {"local", "via"}, route
                 if route["target"] == "local":
                     break

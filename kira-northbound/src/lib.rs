@@ -13,6 +13,7 @@
 #![warn(missing_docs)]
 
 pub use kira_r2kad::domain::control::{
+    KeyRouteView,
     RoutingTableView,
     UnderlayNeighborStateView,
     UnderlayNeighborTableView,
@@ -175,6 +176,13 @@ pub struct NodeInfoReply {
     pub path_ip_prefix: String,
     pub key_ip_prefix: String,
     pub key_routing: bool,
+}
+
+/// Reply of `KeyRoute`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct KeyRouteReply {
+    pub key_route: View<KeyRouteView>,
 }
 
 /// Reply of `MonitorContacts`, one per notification.

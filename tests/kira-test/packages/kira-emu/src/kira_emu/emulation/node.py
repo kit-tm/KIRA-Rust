@@ -403,6 +403,17 @@ class KIRANodeKirad(VarlinkService):
         )
         return None if reply is None else reply["underlay_neighbor_table"]
 
+    def key_route(self, key: NodeID) -> dict[str, Any] | None:
+        """Where the forwarding tier of kirad routes packets to the KeyIP of `key`
+        (`KeyRoute`), None if kirad doesn't answer.
+
+        Has the `target`: `local` or `via` with the `subnet` (`prefix` and `length`)
+        of keys containing the key, and for `via` the `contact` the packets are
+        forwarded to, or `unroutable`.
+        """
+        reply = self.call("KeyRoute", key=key.hex())
+        return None if reply is None else reply["key_route"]
+
     def vicinity_graph(self) -> dict[str, Any] | None:
         """The vicinity graph of kirad (`GetVicinityGraph`), None if it doesn't answer.
 

@@ -80,6 +80,11 @@ pub trait NorthboundProxy {
     async fn get_node_info(
         &mut self,
     ) -> zlink::Result<Result<wire::NodeInfoReply, wire::KiraError>>;
+    /// `KeyRoute`.
+    async fn key_route(
+        &mut self,
+        key: &str,
+    ) -> zlink::Result<Result<wire::KeyRouteReply, wire::KiraError>>;
 }
 
 /// This node as reported by kirad.
@@ -257,6 +262,16 @@ impl KiraClient {
             Some(contact) => NextHop::Contact(contact.try_into()?),
             None => NextHop::Local,
         })
+    }
+
+    /// Where the forwarding tier routes packets to the KeyIP of `key`.
+    pub async fn key_route(&mut self, key: NodeId) -> Result<wire::KeyRouteView, ClientError> {
+        let reply = self
+            .connection
+            .key_route(&key.to_string())
+            .await?
+            .map_err(ClientError::Kira)?;
+        Ok(reply.key_route.0)
     }
 
     /// The contact with the given NodeID.

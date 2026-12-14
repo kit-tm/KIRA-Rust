@@ -25,6 +25,7 @@ use crate::{
         UnderlayNeighborId,
         VicinityGraph,
         control::{
+            KeyRouteView,
             RoutingTableView,
             UnderlayNeighborTableView,
             VicinityGraphView,
@@ -164,6 +165,14 @@ pub enum NorthboundRequest {
     UnderlayNeighborTable(Responder<UnderlayNeighborTableView>),
     /// The vicinity graph of this node, e.g. for diagnostics.
     VicinityGraph(Responder<VicinityGraphView>),
+    /// Where the forwarding tier routes packets to the KeyIP of `key` (key-based routing).
+    ///
+    /// Answered by [DeriveFwdTableEntries](super::derive_fwd_table_entries::DeriveFwdTableEntries),
+    /// which derives the key routes.
+    KeyRoute {
+        key: NodeId,
+        responder: Responder<KeyRouteView>,
+    },
 }
 
 impl PartialEq for NorthboundRequest {
@@ -174,6 +183,16 @@ impl PartialEq for NorthboundRequest {
             (RoutingTable(a), RoutingTable(b)) => a.same_channel(b),
             (UnderlayNeighborTable(a), UnderlayNeighborTable(b)) => a.same_channel(b),
             (VicinityGraph(a), VicinityGraph(b)) => a.same_channel(b),
+            (
+                KeyRoute {
+                    key: ka,
+                    responder: a,
+                },
+                KeyRoute {
+                    key: kb,
+                    responder: b,
+                },
+            ) => ka == kb && a.same_channel(b),
             (
                 Closest {
                     key: ka,
@@ -332,6 +351,8 @@ where
                 );
                 let _ = responder.send(view);
             }
+            // answered by DeriveFwdTableEntries
+            NorthboundRequest::KeyRoute { .. } => {}
         }
     }
 

@@ -90,6 +90,12 @@ method GetNodeInfo() -> (
   key_routing: bool
 )
 
+# Where the forwarding tier of this node routes packets to the KeyIP of `key`
+# (key-based routing): delivered locally, forwarded via a contact, or dropped as
+# unroutable. Unlike NextHop, which answers from the routing table of the overlay, this
+# is the route installed in the data plane.
+method KeyRoute(key: string) -> (key_route: object)
+
 # The given NodeID or key is malformed.
 error InvalidNodeId (node_id: string)
 
