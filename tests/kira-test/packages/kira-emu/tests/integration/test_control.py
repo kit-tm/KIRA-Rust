@@ -53,9 +53,8 @@ def _wait_for_complete_buckets(nodes: list, components: dict, timeout: float) ->
         pending = [
             node
             for node in pending
-            if _missing_contacts(
-                node, node.control({"request": "routing_table"}), nodes, components
-            )
+            if (table := node.kirad.routing_table()) is None
+            or _missing_contacts(node, table, nodes, components)
         ]
         if pending:
             time.sleep(1)
@@ -83,9 +82,10 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
             assert info["key_routing"]
 
         with subtests.test(msg="routing_table", node=str(node)):
-            table = node.control({"request": "routing_table"})
-            assert table["response"] == "routing_table", table
+            table = node.kirad.routing_table()
+            assert table is not None
             assert table["root"] == node.node_id.hex()
+            assert table["bucket_size"] == 3
             ranges = [r for bucket in table["buckets"] for r in bucket["ranges"]]
             assert _covers_id_space(ranges), ranges
             contacts = [c for b in table["buckets"] for c in b["contacts"]]

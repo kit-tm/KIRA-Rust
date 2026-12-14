@@ -61,7 +61,10 @@ use kira_kelly::{
     },
     table::TableInfo,
 };
-use kira_northbound::client::KiraClient;
+use kira_northbound::client::{
+    ClientError,
+    KiraClient,
+};
 use kira_r2kad::domain::{
     Ipv6Prefix16,
     NodeId,
@@ -196,6 +199,9 @@ fn table_refresh_deadline(
 
 /// Reads the routing state of kirad into [Kelly] when it changed.
 struct StateReader {
+    /// Client of kirad's northbound interface, reading the routing table.
+    kirad: KiraClient,
+    kirad_address: String,
     control: ControlClient,
     path: PathBuf,
     /// When to read the routing table, if it changed.
@@ -229,16 +235,16 @@ impl StateReader {
     async fn read_table(&mut self, kelly: &mut Kelly) {
         self.table_at = None;
         let started = tokio::time::Instant::now();
-        match self.control.table().await {
-            Ok(table) => {
+        match ask(self.kirad.routing_table()).await {
+            Ok(view) => {
                 self.table_read = Some((started, started.elapsed()));
-                kelly.update_table(table, Instant::now());
+                kelly.update_table(TableInfo::new(&view), Instant::now());
             }
             Err(e) => {
                 tracing::warn!(error = %e, "reading the routing table failed, reconnecting");
                 // e.g. timed out while kirad is busy: try again, but not soon
                 self.table_read = Some((started, MAX_TABLE_REFRESH_INTERVAL));
-                self.control = ControlClient::connect_retrying(&self.path).await;
+                self.kirad = connect_kirad(&self.kirad_address).await;
                 let now = tokio::time::Instant::now();
                 self.table_at = Some(table_refresh_deadline(now, self.table_read));
             }
@@ -270,6 +276,21 @@ impl StateReader {
             self.read_neighbors(kelly).await;
         }
     }
+}
+
+/// How long a request waits for kirad's answer.
+///
+/// kirad answers requests in the same event loop as protocol messages,
+/// so they may take long while the network converges.
+const KIRAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits at most [KIRAD_TIMEOUT] for the answer of kirad to `request`.
+///
+/// After a timeout, the answer may still arrive: the connection has to be replaced.
+async fn ask<T>(
+    request: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(KIRAD_TIMEOUT, request).await??)
 }
 
 /// Connects to the northbound interface of kirad, retrying until kirad serves it.
@@ -331,15 +352,6 @@ impl ControlClient {
         match self.receive().await? {
             ControlResponse::Error { message } => Err(std::io::Error::other(message)),
             response => Ok(response),
-        }
-    }
-
-    async fn table(&mut self) -> std::io::Result<TableInfo> {
-        match self.request(ControlRequest::RoutingTable).await? {
-            ControlResponse::RoutingTable(view) => Ok(TableInfo::new(&view)),
-            other => Err(std::io::Error::other(format!(
-                "unexpected response {other:?}"
-            ))),
         }
     }
 
@@ -612,7 +624,7 @@ async fn main() {
     let mut kirad = connect_kirad(&args.kirad).await;
     // kirad answers late while it is busy, e.g., during its startup
     let info = loop {
-        match kirad.node_info().await {
+        match ask(kirad.node_info()).await {
             Ok(info) => break info,
             Err(e) => {
                 tracing::warn!(error = %e, "reading the node info failed, retrying");
@@ -652,11 +664,21 @@ async fn main() {
         ..Default::default()
     };
     // kirad answers late while it is busy, e.g., during its startup
-    let (table, (neighbors, state_seq_nr)) = loop {
-        match (control.table().await, control.neighbors().await) {
-            (Ok(table), Ok(neighbors)) => break (table, neighbors),
-            (Err(e), _) | (_, Err(e)) => {
-                tracing::warn!(error = %e, "reading the routing state failed, retrying");
+    let table = loop {
+        match ask(kirad.routing_table()).await {
+            Ok(view) => break TableInfo::new(&view),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the routing table failed, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                kirad = connect_kirad(&args.kirad).await;
+            }
+        }
+    };
+    let (neighbors, state_seq_nr) = loop {
+        match control.neighbors().await {
+            Ok(neighbors) => break neighbors,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the underlay neighbors failed, retrying");
                 control = ControlClient::connect_retrying(&args.control_socket).await;
             }
         }
@@ -681,6 +703,8 @@ async fn main() {
 
     let mut buffer = vec![0u8; MAX_DATAGRAM];
     let mut reader = StateReader {
+        kirad,
+        kirad_address: args.kirad.clone(),
         control,
         path: args.control_socket.clone(),
         table_at: None,
