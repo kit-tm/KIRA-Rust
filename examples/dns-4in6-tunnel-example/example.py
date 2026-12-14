@@ -33,20 +33,22 @@ def main():
         net.stop()
 
 # helper function to add a container
+# All names are resolved by kira-dns on [::1]:53, which resolves the names of the zone
+# kira.internal via the DHT (see docs/dns.md of the repository).
 def addDocker(net, name, image, internal_ipv4, env={}):
-    env2 = dict({'KIRA_IPV4': internal_ipv4, 'RUST_LOG': "debug"})
+    env2 = dict({'KIRA_IPV4': internal_ipv4, 'RUST_LOG': "info"})
     env2.update(env)
     return net.addDocker(name, dimage=image, sysctls=SYSCTLS,
-                         ip=None, network_mode="none", dns=["127.0.0.1"],
+                         ip=None, network_mode="none", dns=["::1"],
                          dcmd=DCMD, environment=env2)
 
 def setup(net):
 
     info('*** Adding docker containers\n')
 
-    # nodes configured with 4in6 tunnels:           tunnelipv4                       hostnames of remote endpoints         register as roll.kira.internal
-    #                                                vvvvvvv                         vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv    vvvvvvvvvvvvvvvvvvv
-    server = addDocker(net, 's1', SERVER_KIRA_IMAGE, "10.0.0.1", {"V4_TUNNEL_HOSTS": "c1.kira.internal:c2.kira.internal", "DNS_NAMES": "roll"})
+    # nodes configured with 4in6 tunnels:           tunnelipv4                       hostnames of remote endpoints         also register as roll.kira.internal
+    #                                                vvvvvvv                         vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv    vvvvvvvvvvvvvvvvvvvvvvvvvvvv
+    server = addDocker(net, 's1', SERVER_KIRA_IMAGE, "10.0.0.1", {"V4_TUNNEL_HOSTS": "c1.kira.internal:c2.kira.internal", "KIRA_DNS_ALIASES": "roll"})
     client1 = addDocker(net, 'c1', CLIENT_KIRA_IMAGE, "10.0.0.2", {"V4_TUNNEL_HOSTS": "s1.kira.internal"})
     client2 = addDocker(net, 'c2', CLIENT_KIRA_IMAGE, "10.0.0.3", {"V4_TUNNEL_HOSTS": "s1.kira.internal"})
 

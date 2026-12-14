@@ -4,8 +4,11 @@ FROM rust:latest AS chef
 RUN cargo install cargo-chef
 WORKDIR /kirad
 
-# features of kirad: a serialization format is required, the control socket serves kellyd
-ARG FEATURES="api,format-binrw,control-socket"
+# features of kirad:
+# - format-*: serialization format required to (de)serialize messages
+# - control-socket: kellyd
+# - varlink:  DHT module (kira-dht) and DNS resolver (kira-dns)
+ARG FEATURES="format-binrw,control-socket,varlink"
 
 ENV WORKDIR=kirad
 
@@ -24,9 +27,12 @@ RUN cargo chef cook --release --target x86_64-unknown-linux-musl --recipe-path r
 
 COPY ./ .
 
-RUN cargo build --target x86_64-unknown-linux-musl --release --no-default-features --features="$FEATURES"
+RUN cargo build --target x86_64-unknown-linux-musl --release -p kirad --no-default-features --features="$FEATURES"
+RUN cargo build --target x86_64-unknown-linux-musl --release -p kira-kelly -p kira-dht -p kira-dns
 RUN strip -s /kirad/target/x86_64-unknown-linux-musl/release/kirad \
-    /kirad/target/x86_64-unknown-linux-musl/release/kellyd
+    /kirad/target/x86_64-unknown-linux-musl/release/kellyd \
+    /kirad/target/x86_64-unknown-linux-musl/release/kira-dht \
+    /kirad/target/x86_64-unknown-linux-musl/release/kira-dns
 
 FROM $BASE_IMAGE
 
@@ -50,12 +56,16 @@ RUN apt update && \
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY docker/kirad.conf /etc/supervisor/conf.d
 COPY docker/kellyd.conf /etc/supervisor/conf.d
+COPY docker/kira-dht.conf /etc/supervisor/conf.d
+COPY docker/kira-dns.conf /etc/supervisor/conf.d
 
 WORKDIR /kirad
 
 # Copy our build
 COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kirad ./
 COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kellyd ./
+COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kira-dht ./
+COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kira-dns ./
 
 WORKDIR /
 
