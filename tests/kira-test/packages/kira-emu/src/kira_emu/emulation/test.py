@@ -243,7 +243,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         if kellyd_binary is not None:
             logger.info("Starting kellyd ...")
             for node in self.topology.nodes:
-                # kellyd waits for the control socket of kirad
+                # kellyd waits for kirad
                 self.processes.append(node.start_kellyd(kellyd_binary))
 
         # after kirad, so the DHT modules find it without waiting for a retry
@@ -316,6 +316,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """
         for node in self.topology.nodes:
             node.dht.close()
+            node.kirad.close()
         # one scan of the processes for all nodes
         in_netns = netns.pids(self.topology.nodes)
         pids = [

@@ -1,6 +1,7 @@
-"""The local control interface of kirad on a Unix domain socket."""
+"""The routing state of kirad via its northbound varlink interface, as read by kellyd
+and diagnostics: node info, routing table, underlay neighbors, key routes and the
+notifications of MonitorRoutingTable."""
 
-import json
 import random
 import time
 
@@ -53,9 +54,8 @@ def _wait_for_complete_buckets(nodes: list, components: dict, timeout: float) ->
         pending = [
             node
             for node in pending
-            if _missing_contacts(
-                node, node.control({"request": "routing_table"}), nodes, components
-            )
+            if (table := node.kirad.routing_table()) is None
+            or _missing_contacts(node, table, nodes, components)
         ]
         if pending:
             time.sleep(1)
@@ -76,16 +76,17 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
 
     for node in nodes:
         with subtests.test(msg="node_info", node=str(node)):
-            info = node.control({"request": "node_info"})
-            assert info["response"] == "node_info"
+            info = node.kirad.node_info()
+            assert info is not None
             assert info["node_id"] == node.node_id.hex()
-            assert info["bucket_size"] == 3
             assert info["key_ip_prefix"] == "fcbb::/16"
+            assert info["key_routing"]
 
         with subtests.test(msg="routing_table", node=str(node)):
-            table = node.control({"request": "routing_table"})
-            assert table["response"] == "routing_table", table
+            table = node.kirad.routing_table()
+            assert table is not None
             assert table["root"] == node.node_id.hex()
+            assert table["bucket_size"] == 3
             ranges = [r for bucket in table["buckets"] for r in bucket["ranges"]]
             assert _covers_id_space(ranges), ranges
             contacts = [c for b in table["buckets"] for c in b["contacts"]]
@@ -105,14 +106,15 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
             assert not missing, f"buckets incomplete: {missing}"
 
         with subtests.test(msg="underlay_neighbors", node=str(node)):
-            response = node.control({"request": "underlay_neighbors"})
+            response = node.kirad.underlay_neighbor_table(state="bidirectional")
+            assert response is not None
             expected = {
                 test.topology.nodes[neighbor].node_id.hex()
                 for neighbor in test.topology.topology.neighbors(
                     test.topology.tid(node)
                 )
             }
-            assert set(response["neighbors"]) == expected
+            assert {n["id"] for n in response["neighbors"]} == expected
 
     # following the key routes of the nodes leads to the owner
     for _ in range(30):
@@ -123,7 +125,8 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
         with subtests.test(msg="key_route", key=key.hex(), source=str(source)):
             current = source
             for _ in range(2 * BITS):
-                route = current.control({"request": "key_route", "key": key.hex()})
+                route = current.kirad.key_route(key)
+                assert route is not None
                 assert route["target"] in {"local", "via"}, route
                 if route["target"] == "local":
                     break
@@ -133,16 +136,16 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
     # a subscriber learns about a failing link
     a, b = next(iter(test.topology.edges()))
     node = test.topology.nodes[a]
-    events = node.subscribe()
-    with events.makefile("rb") as lines:
-        assert json.loads(lines.readline()) == {"response": "subscribed"}
+    neighbor = test.topology.nodes[b].node_id.hex()
+
+    def bidirectional(notification: dict) -> set[str]:
+        table = notification["underlay_neighbor_table"]
+        return {n["id"] for n in table["neighbors"] if n["state"] == "bidirectional"}
+
+    with node.kirad.monitor(underlay=True) as notifications:
+        assert neighbor in bidirectional(next(notifications))
         test.topology.links.get(a, b).down()
-        deadline = time.time() + 10
-        seen = []
-        while time.time() < deadline:
-            event = json.loads(lines.readline())
-            seen.append(event["event"])
-            if event["event"] == "underlay_changed":
+        # raises TimeoutError if no notification arrives in time
+        for notification in notifications:
+            if neighbor not in bidirectional(notification):
                 break
-        assert "underlay_changed" in seen, seen
-    events.close()

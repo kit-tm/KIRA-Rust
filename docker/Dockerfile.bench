@@ -53,8 +53,6 @@ USER kirad:kirad
 
 ENV BENCH_PATH="/kirad/bench/"
 
-EXPOSE 8080/tcp
-
 VOLUME ["/kirad/bench"]
 
 CMD ["/kirad/kirad"]

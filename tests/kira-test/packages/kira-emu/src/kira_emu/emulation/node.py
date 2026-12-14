@@ -87,44 +87,9 @@ def require_nft() -> None:
 
 @dataclass(frozen=True)
 class KIRANodeApi:
-    """
-    Raw access to the KIRA debug API of the node.
-
-    Parsed outputs are exposed by the KIRANode class.
-    """
+    """Access to the REST API of kellyd on the node."""
 
     node: KIRANode
-    _api_port: int = 8080
-
-    def call(
-        self,
-        path: str,
-        params: dict[str, str] | None = None,
-        payload: str | None = None,
-    ) -> str | None:
-        cmd = f"curl localhost:{self._api_port}/{path}"
-        if params is not None:
-            # sadly curl doesn't support encoding params inside an url
-            # using --data-urlencode key=value on a POST method-call
-            cmd += "?" + urlencode(params)
-        if payload:
-            cmd += f" --data-raw '{payload}'"
-
-        p = self.node.exec(cmd, logfile=PIPE)
-        stdout, _ = p.communicate()
-        return stdout.decode("utf-8") if p.returncode == 0 else None
-
-    def routing_table(self) -> str | None:
-        path = "_dev/routing-table"
-        return self.call(path)
-
-    def uln_table(self) -> str | None:
-        path = "_dev/uln-table"
-        return self.call(path)
-
-    def vicinity_graph(self) -> str | None:
-        path = "_dev/vicinity-graph"
-        return self.call(path)
 
     def kelly(
         self,
@@ -165,14 +130,6 @@ class KIRANodeApi:
 
     def kelly_topology(self) -> dict | None:
         return self.kelly("topology")
-
-    def node_id(self) -> NodeID | None:
-        path = "node-id"
-        res = self.call(path)
-        if res is None:
-            return None
-        res = json.loads(res)
-        return NodeID.fromhex(res.get("node-id"))
 
 
 type EntryType = Literal["single", "array", "dictionary"]
@@ -295,42 +252,39 @@ def dns_update(
 
 
 @dataclass(eq=False)
-class KIRANodeDht:
+class VarlinkService:
     """
-    Access to the DHT module (kira-dht) of the node via its varlink interface.
+    Access to a varlink service of the node, e.g. of kirad or kira-dht.
 
-    Keys are application keys (names), values are UTF-8 strings.
     The connection is kept open for all calls and reopened after it failed,
-    e.g. after kira-dht restarted. Calls are serialized.
+    e.g. after the service restarted. Calls are serialized.
     """
 
-    INTERFACE = "edu.kit.tm.telematics.kira.dht"
-    # Fetches may wait for several timeouts of the DHT modules in a row
-    TIMEOUT = 30.0
-    # Answering `is_up` takes no time of the DHT
-    UP_TIMEOUT = 1.0
-    # Shared by all nodes: caches the parsed description of the interface
+    # the interface and the address (in the namespace of the node) of the service
+    INTERFACE: ClassVar[str]
+    ADDRESS: ClassVar[str]
+    TIMEOUT: ClassVar[float] = 10.0
+    # Shared by all nodes: caches the parsed descriptions of the interfaces
     _client: ClassVar[varlink.Client] = varlink.Client()
 
     node: KIRANode
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
-    # Handlers of the DHT interface and `org.varlink.service`, sharing the socket
-    _dht: Any = field(default=None, init=False, repr=False)
+    # Handlers of the interface and `org.varlink.service`, sharing the socket
+    _interface: Any = field(default=None, init=False, repr=False)
     _service: Any = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
     )
 
-    def _connect(self) -> socket.socket:
-        """The socket connected to the DHT module; opened if there is none."""
+    def _connect(self, timeout: float) -> socket.socket:
+        """The socket connected to the service, opened if there is none."""
         if self._socket is None:
             sock = connect_in_netns(
-                self.node,
-                KIRANode.DHT_VARLINK.removeprefix("unix:").replace("@", "\0", 1),
+                self.node, self.ADDRESS.removeprefix("unix:").replace("@", "\0", 1)
             )
             try:
-                sock.settimeout(self.UP_TIMEOUT)
-                self._dht = self._client.open(self.INTERFACE, connection=sock)
+                sock.settimeout(timeout)
+                self._interface = self._client.open(self.INTERFACE, connection=sock)
                 self._service = self._client.open(
                     "org.varlink.service", connection=sock
                 )
@@ -341,7 +295,7 @@ class KIRANodeDht:
         return self._socket
 
     def close(self) -> None:
-        """Closes the connection to the DHT module
+        """Closes the connection to the service.
 
         The next call reopens it.
         """
@@ -349,18 +303,18 @@ class KIRANodeDht:
             with contextlib.suppress(OSError):
                 self._socket.shutdown(socket.SHUT_RDWR)
             self._socket.close()
-            self._socket = self._dht = self._service = None
+            self._socket = self._interface = self._service = None
 
     def _call(
         self, method: str, timeout: float, /, *, service: bool = False, **params: Any
     ) -> dict[str, Any]:
-        """Calls a method of the DHT interface, or of `org.varlink.service`."""
+        """Calls a method of the interface, or of `org.varlink.service`."""
         with self._lock:  # parallel socket calls to varlink are bad
             reused = self._socket is not None
             while True:
                 try:
-                    self._connect().settimeout(timeout)
-                    handler = self._service if service else self._dht
+                    self._connect(timeout).settimeout(timeout)
+                    handler = self._service if service else self._interface
                     return getattr(handler, method)(**params)
                 except varlink.VarlinkError:
                     # Error reply of the called method
@@ -379,6 +333,149 @@ class KIRANodeDht:
                 except BaseException:
                     self.close()
                     raise
+
+
+@dataclass(eq=False)
+class KIRANodeKirad(VarlinkService):
+    """
+    Access to kirad of the node via its northbound varlink interface.
+
+    NodeIDs are hexadecimal strings in the replies.
+    """
+
+    INTERFACE = "edu.kit.tm.telematics.kira"
+    ADDRESS = "unix:@edu.kit.tm.telematics.kira"
+    # requests wait for R²/KAD, which may be busy while the network converges
+    TIMEOUT = 10.0
+
+    def call(self, method: str, **params: Any) -> dict[str, Any] | None:
+        """Calls a method of the interface and returns the parameters of the reply.
+
+        Returns None if the call fails, e.g. if kirad isn't running.
+        """
+        try:
+            return self._call(method, self.TIMEOUT, **params)
+        except (OSError, varlink.VarlinkError) as e:
+            logger.debug(f"{self.node}: {method} of kirad failed: {e}")
+            return None
+
+    def node_id(self) -> NodeID | None:
+        """The NodeID of kirad, None if it doesn't answer."""
+        reply = self.call("GetNodeId")
+        return None if reply is None else NodeID.fromhex(reply["node_id"])
+
+    def node_info(self) -> dict[str, Any] | None:
+        """The node and how KIRA is configured on it (`GetNodeInfo`), None if kirad
+        doesn't answer.
+
+        Has the `node_id`, the `address` (NodeIP), the `node_ip_prefix`,
+        `path_ip_prefix` and `key_ip_prefix` (e.g. `fc00::/16`) and whether the node
+        routes packets to KeyIPs (`key_routing`).
+        """
+        return self.call("GetNodeInfo")
+
+    def routing_table(self) -> dict[str, Any] | None:
+        """The routing table of kirad (`GetRoutingTable`), None if it doesn't answer.
+
+        `root`, `bucket_size`, `buckets` with their `index`, `ranges`, `full`
+        and `contacts`, and the `protected` contacts. A contact has its `id`,
+        `valid`, `uln` and its `path` (without this node, ending with the contact;
+        empty without path).
+        """
+        reply = self.call("GetRoutingTable")
+        return None if reply is None else reply["routing_table"]
+
+    def underlay_neighbor_table(
+        self, state: str | None = None, interface_id: int | None = None
+    ) -> dict[str, Any] | None:
+        """The underlay neighbor table of kirad (`GetUnderlayNeighborTable`), None if
+        it doesn't answer.
+
+        Has the `state_seq_nr` of the node and the `neighbors` with their `id`,
+        `interface_id`, `connection_id` and the `state` of the link (`tentative` or
+        `bidirectional`). Only the neighbors with the link in `state` and on the
+        interface `interface_id` are included, if given.
+        """
+        filters = {"state": state, "interface_id": interface_id}
+        reply = self.call(
+            "GetUnderlayNeighborTable",
+            **{name: value for name, value in filters.items() if value is not None},
+        )
+        return None if reply is None else reply["underlay_neighbor_table"]
+
+    def key_route(self, key: NodeID) -> dict[str, Any] | None:
+        """Where the forwarding tier of kirad routes packets to the KeyIP of `key`
+        (`KeyRoute`), None if kirad doesn't answer.
+
+        Has the `target`: `local` or `via` with the `subnet` (`prefix` and `length`)
+        of keys containing the key, and for `via` the `contact` the packets are
+        forwarded to, or `unroutable`.
+        """
+        reply = self.call("KeyRoute", key=key.hex())
+        return None if reply is None else reply["key_route"]
+
+    @contextlib.contextmanager
+    def monitor(
+        self,
+        contacts: bool = False,
+        buckets: bool = False,
+        underlay: bool = False,
+        initial: bool = True,
+        timeout: float = 10.0,
+    ) -> Iterator[Iterator[dict[str, Any]]]:
+        """Subscribes to the changes of kirad's routing state (`MonitorRoutingTable`),
+        on a connection of its own, which is closed on exit.
+
+        Yields the notifications selected by `contacts`, `buckets` and `underlay`.
+        Each has exactly one of `contact`, `routing_table`, `bucket` and
+        `underlay_neighbor_table`. With `initial`, the current state comes first.
+        Waiting longer than `timeout` seconds for a notification raises
+        `TimeoutError`.
+        """
+        sock = connect_in_netns(
+            self.node, self.ADDRESS.removeprefix("unix:").replace("@", "\0", 1)
+        )
+        try:
+            sock.settimeout(timeout)
+            interface = self._client.open(self.INTERFACE, connection=sock)
+            notifications = interface.MonitorRoutingTable(
+                initial=initial,
+                contacts=contacts,
+                buckets=buckets,
+                underlay=underlay,
+                _more=True,
+            )
+            yield (
+                {field: value for field, value in n.items() if value is not None}
+                for n in notifications
+            )
+        finally:
+            sock.close()
+
+    def vicinity_graph(self) -> dict[str, Any] | None:
+        """The vicinity graph of kirad (`GetVicinityGraph`), None if it doesn't answer.
+
+        Has the `root` (this node) and the `nodes` including the root, with their `id`,
+        `distance` from the root, `observed_ssn`, `synced_ssn` and `neighbors`.
+        """
+        reply = self.call("GetVicinityGraph")
+        return None if reply is None else reply["vicinity_graph"]
+
+
+@dataclass(eq=False)
+class KIRANodeDht(VarlinkService):
+    """
+    Access to the DHT module (kira-dht) of the node via its varlink interface.
+
+    Keys are application keys (names), values are UTF-8 strings.
+    """
+
+    INTERFACE = "edu.kit.tm.telematics.kira.dht"
+    ADDRESS = "unix:@edu.kit.tm.telematics.kira.dht"
+    # Fetches may wait for several timeouts of the DHT modules in a row
+    TIMEOUT = 30.0
+    # Answering `is_up` takes no time of the DHT
+    UP_TIMEOUT = 1.0
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         """Calls a method of the DHT interface and returns the parameters of the reply.
@@ -487,12 +584,12 @@ class KIRANode(Namespace):
     # All nodes share the host's file system:
     # A socket file would be claimed by a single node.
     # _Abstract sockets_ are scoped per network namespace.
-    KIRAD_VARLINK = "unix:@edu.kit.tm.telematics.kira"
-    DHT_VARLINK = "unix:@edu.kit.tm.telematics.kira.dht"
+    KIRAD_VARLINK = KIRANodeKirad.ADDRESS
+    DHT_VARLINK = KIRANodeDht.ADDRESS
     # directory for the message statistics of kirad (`<node>.json`, see kira_emu.stats)
     ENV_STATS_DIR = "KIRA_STATS_DIR"
-    DEFAULT_DNS_ZONE = "kira.internal"
 
+    DEFAULT_DNS_ZONE = "kira.internal"
     dns_zone = os.environ.get("KIRA_DNS_ZONE", DEFAULT_DNS_ZONE)
 
     def __init__(
@@ -576,6 +673,10 @@ class KIRANode(Namespace):
         return KIRANodeDht(self)
 
     @cached_property
+    def kirad(self) -> KIRANodeKirad:
+        return KIRANodeKirad(self)
+
+    @cached_property
     def logfile(self) -> pathlib.Path:
         raw_log_path = os.environ.get(self.ENV_LOG_PATH)
         if raw_log_path is None:
@@ -617,8 +718,6 @@ class KIRANode(Namespace):
             stats_path = pathlib.Path(stats_dir).resolve()
             stats_path.mkdir(parents=True, exist_ok=True)
             env_vars["BENCH_PATH"] = str(stats_path / f"{self:02}.json")
-        # an environment variable, which older daemons without control interface ignore
-        env_vars["KIRAD_CONTROL_SOCKET"] = str(self.control_socket)
         # also overrides a variable set for kiratest
         env_vars[ENV_NO_KEY_ROUTING] = "false" if self.key_routing else "true"
 
@@ -681,31 +780,6 @@ class KIRANode(Namespace):
         cmd = [str(binary), "--name", self.dns_name, *args]
         with open(self.dns_logfile, "w") as f:
             return self.exec(shlex.join(cmd) + " && exit", logfile=f, env_vars=env_vars)
-
-    @property
-    def control_socket(self) -> pathlib.Path:
-        """Path of the Unix domain socket of kirad's local control interface."""
-        return self.logfile.with_suffix(".sock")
-
-    def control(self, request: dict, timeout: float = 5.0) -> dict:
-        """Sends a request to the control interface of kirad, returns the response."""
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(str(self.control_socket))
-            sock.sendall(json.dumps(request).encode() + b"\n")
-            with sock.makefile("rb") as lines:
-                return json.loads(lines.readline())
-
-    def subscribe(self, timeout: float = 5.0) -> socket.socket:
-        """Subscribes to changes of kirad's routing state.
-
-        Returns the connected socket, from which events can be read line by line.
-        """
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect(str(self.control_socket))
-        sock.sendall(b'{"request":"subscribe"}\n')
-        return sock
 
     def _qualify(self, name: str) -> str:
         """The name relative to the DNS zone or ending with it, fully qualified."""
@@ -787,7 +861,8 @@ class KIRANode(Namespace):
         return selected
 
     def start_kellyd(self, binary: pathlib.Path, *args: str) -> Popen:
-        """Starts kellyd in the node's namespace, connected to the socket of kirad."""
+        """Starts kellyd in the node's namespace, connected to kirad's varlink
+        interface."""
         env_vars = os.environ.copy()
         env_vars["NO_COLOR"] = "1"
         env_vars["RUST_LOG"] = env_vars.get("KELLY_LOG", "info")
@@ -795,7 +870,7 @@ class KIRANode(Namespace):
         arg = " ".join(args)
         with open(self.logfile.with_name(f"{self:02}-kellyd.log"), "w") as f:
             return self.exec(
-                f"'{binary}' --control-socket '{self.control_socket}' {arg} && exit",
+                f"'{binary}' --kirad '{self.KIRAD_VARLINK}' {arg} && exit",
                 logfile=f,
                 env_vars=env_vars,
             )
@@ -820,12 +895,8 @@ class KIRANode(Namespace):
         return not self.kirad_pids()
 
     def is_up(self) -> bool:
-        path = "node-id"
-        res = self.api.call(path)
-        if res is None:
-            return False
-        res = json.loads(res)
-        return "node-id" in res
+        """Returns if kirad answers on its varlink interface (`GetNodeId`)."""
+        return self.kirad.node_id() is not None
 
     def is_down(self) -> bool:
         return not self.is_up()
@@ -874,7 +945,7 @@ class KIRANode(Namespace):
 
         # WARNING: Restarting KIRA daemon with different ID
         # will result in outdated information
-        self.__node_id = self.api.node_id()
+        self.__node_id = self.kirad.node_id()
         return self.__node_id or self.config.node_id
 
     @singledispatchmethod
@@ -1162,23 +1233,17 @@ class KIRANode(Namespace):
 
     def paths_routing_table(self) -> Iterator[Path] | None:
         """Returns an iterator over all active routing table paths."""
-        routing_table = self.api.routing_table()
+        routing_table = self.kirad.routing_table()
         if routing_table is None:
             return None
 
-        # find all paths
-        r_path = re.compile(
-            r"active_path:\s+Some\(\s+Path\s+{\s+ids:\s+\[([\s\w(:),]+)\]",
-            flags=re.MULTILINE,
+        contacts = chain(
+            (c for bucket in routing_table["buckets"] for c in bucket["contacts"]),
+            routing_table["protected"],
         )
-        r_nid = re.compile(r"NodeId\(([\w]+)\),")
-
-        for path_match in r_path.finditer(routing_table):
-            path_str = path_match.group(1)
-            yield Path(
-                NodeID.fromhex(nid_match.group(1))
-                for nid_match in r_nid.finditer(path_str)
-            )
+        for contact in contacts:
+            if contact["path"]:
+                yield Path(NodeID.fromhex(node_id) for node_id in contact["path"])
 
     def contacts(self) -> Iterator[NodeID] | None:
         """Returns an iterator over all contacts in the routing table."""
@@ -1195,26 +1260,16 @@ class KIRANode(Namespace):
         The topology-IDs of the Graph are NodeIDs.
         """
 
-        vicinity_raw = self.api.vicinity_graph()
-        if vicinity_raw is None:
+        view = self.kirad.vicinity_graph()
+        if view is None:
             return None
 
-        # Parse neighbor relationships
-        node_id_re = re.compile(r"NodeId\((\w+)\)")
         vicinity_graph = Graph()
-        entry_re = re.compile(
-            r"NodeId\((\w+)\): \[([^]]*?)\]",
-            re.DOTALL,  # match newline
-        )
-        for match in entry_re.finditer(vicinity_raw):
-            vid = NodeID.fromhex(match.group(1))
-            neighbors = match.group(2)
-
-            neighbor_ids = node_id_re.findall(neighbors)
-            for nid in neighbor_ids:
-                uid = NodeID.fromhex(nid)
-                vicinity_graph.add_edge(vid, uid)
-
+        for node in view["nodes"]:
+            node_id = NodeID.fromhex(node["id"])
+            vicinity_graph.add_node(node_id)
+            for neighbor in node["neighbors"]:
+                vicinity_graph.add_edge(node_id, NodeID.fromhex(neighbor))
         return vicinity_graph
 
     def paths_vicinity(self) -> Iterator[Path] | None:

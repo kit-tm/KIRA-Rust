@@ -5,7 +5,7 @@ Before=network-online.target
 
 [Service]
 Environment=RUST_LOG="info"
-Environment="KIRAD_CONTROL_SOCKET=/run/kirad/%i/kirad.sock"
+Environment="KIRAD_VARLINK=unix:/run/kirad/%i/edu.kit.tm.telematics.kira"
 ExecStart=BIN_DIR/kirad -e "%I"
 ExecReload=kill -HUP $MAINPID
 Restart=on-failure

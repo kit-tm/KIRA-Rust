@@ -65,8 +65,6 @@ use tracing::{
     trace_span,
 };
 
-#[cfg(feature = "api")]
-use crate::api;
 use crate::{
     io::{
         receiver::{
@@ -81,16 +79,9 @@ use crate::{
     underlay::UnderlayNeighborUpdatesRx,
 };
 
-/// A bound socket of the [local control interface](crate::control) and its configuration.
-#[cfg(feature = "control-socket")]
-pub type ControlSocket = (tokio::net::UnixListener, crate::control::ControlConfig);
-/// The [local control interface](crate) is not available without the `control-socket` feature.
-#[cfg(not(feature = "control-socket"))]
-pub type ControlSocket = std::convert::Infallible;
-
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
-    /// Buffer size of API requests, e.g. of the REST API and the control socket.
+    /// Buffer size of debug requests.
     ///
     /// Kept small to induce back pressure if daemon is busy with other things.
     pub const API: usize = 16;
@@ -121,7 +112,6 @@ mod buffer_size {
 /// 2. [forwarding layer](kira_forwarding::AsyncForwardingTables)
 /// 3. [underlay observer](crate::underlay).
 /// 4. i/o implementation for sending and receiving protocol messages: [io](crate::io).
-/// 5. REST-API debug access of the routing daemon: [api]
 #[derive(Debug)]
 pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
     r2kad: R2Kad<C, BUCKET_SIZE>,
@@ -150,30 +140,10 @@ where
     /// If you want to connect custom components for debugging use [Self::with_channels]
     pub fn with_components(
         r2kad: R2Kad<C, BUCKET_SIZE>,
-        forwarding_tables: FT,
-        underlay_updates: UnderlayNeighborUpdatesRx,
-        pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
-        pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
-    ) -> Self {
-        Self::with_components_and_control(
-            r2kad,
-            forwarding_tables,
-            underlay_updates,
-            pm_receiver,
-            pm_sender,
-            None,
-        )
-    }
-
-    /// Like [with_components](Self::with_components), but also serves the
-    /// [local control interface](crate::control) on the bound socket, if given.
-    pub fn with_components_and_control(
-        r2kad: R2Kad<C, BUCKET_SIZE>,
         mut forwarding_tables: FT,
         mut underlay_updates: UnderlayNeighborUpdatesRx,
         mut pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
         mut pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
-        control: Option<ControlSocket>,
     ) -> Self {
         // forwarding tables
         let (fwtables_tx, mut fwtables_rx) = mpsc::channel(buffer_size::FORWARDING);
@@ -207,28 +177,8 @@ where
             })
             .unwrap();
 
-        // API
-        let (api_tx, api_rx) = mpsc::channel(buffer_size::API);
-        #[cfg(feature = "control-socket")]
-        if let Some((listener, config)) = control {
-            tokio::task::Builder::new()
-                .name("KIRA: Control Socket")
-                .spawn(crate::control::serve(listener, config, api_tx.clone()))
-                .unwrap();
-        }
-        #[cfg(not(feature = "control-socket"))]
-        let _: Option<ControlSocket> = control;
-        #[cfg(feature = "api")]
-        let api_config = api::ApiConfig::new(
-            "[::]:8080".parse().unwrap(),
-            *r2kad.context().root_id(),
-            api_tx,
-        );
-        #[cfg(feature = "api")]
-        tokio::task::Builder::new()
-            .name("API Server")
-            .spawn(api::start_http_server(api_config))
-            .unwrap();
+        // debugging, no source connected
+        let (_, api_rx) = mpsc::channel(buffer_size::API);
 
         let (pm_receiver_tx, pm_receiver_rx) = mpsc::channel(buffer_size::RECV_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Receiver channel").spawn(async move {

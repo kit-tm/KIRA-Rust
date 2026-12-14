@@ -54,7 +54,7 @@ use crate::io::receiver::ReceivedMessage;
 /// See [crate::io::receiver] for implementations of message receivers.
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::Message] events.
 pub type MessageReceiver = Receiver<ReceivedMessage>;
-/// [Receiver] of [ApiEvents](kira_r2kad::use_cases::ApiEvent).
+/// [Receiver] of [DebugEvents](DebugEvent).
 ///
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [DebugEvents](DebugEvent) for [Input::Debug].
 pub type DebugReceiver = Receiver<DebugEvent>;
@@ -125,9 +125,6 @@ pub(super) async fn input_fan_in(
         }
         Some(request) = recv_optional(&mut input_channels.northbound) => {
             Input::Northbound(request)
-        }
-        Some(api) = input_channels.debug.recv() => {
-            Input::Debug(api)
         }
         Some(dropped) = recv_optional(&mut input_channels.dropped_packets) => {
             Input::DroppedPacket(dropped)

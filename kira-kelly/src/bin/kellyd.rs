@@ -1,6 +1,6 @@
 //! `kellyd`: KeLLy topology discovery daemon running next to `kirad`.
 //!
-//! - Reads the routing state of the local `kirad` through its control socket.
+//! - Reads the routing state of the local `kirad` through its northbound varlink interface.
 //! - Exchanges KeLLy messages with the `kellyd`s of other nodes over UDP, sending queries to
 //!   KeyIPs (key-based routing) and all other messages to NodeIPs.
 //! - Offers a REST API to start a discovery and to read the discovered topology.
@@ -11,7 +11,6 @@ use std::{
         SocketAddr,
         SocketAddrV6,
     },
-    path::PathBuf,
     sync::Arc,
     time::{
         Duration,
@@ -41,6 +40,7 @@ use axum::{
     },
 };
 use clap::Parser;
+use futures::StreamExt;
 use kira_kelly::{
     Config,
     Destination,
@@ -60,35 +60,28 @@ use kira_kelly::{
     },
     table::TableInfo,
 };
+use kira_northbound::{
+    UnderlayNeighborStateView,
+    UnderlayNeighborTableView,
+    client::{
+        ClientError,
+        KiraClient,
+        MonitorSelection,
+        RoutingTableEvent,
+        UnderlayNeighborFilter,
+    },
+};
 use kira_r2kad::domain::{
     Ipv6Prefix16,
     NodeId,
-    control::{
-        ControlEvent,
-        ControlRequest,
-        ControlResponse,
-        SubnetView,
-    },
+    northbound::SubnetView,
 };
 use serde::{
     Deserialize,
     Serialize,
 };
 use tokio::{
-    io::{
-        AsyncBufReadExt,
-        AsyncWriteExt,
-        BufReader,
-        Lines,
-    },
-    net::{
-        UdpSocket,
-        UnixStream,
-        unix::{
-            OwnedReadHalf,
-            OwnedWriteHalf,
-        },
-    },
+    net::UdpSocket,
     sync::{
         mpsc,
         oneshot,
@@ -100,13 +93,9 @@ use tokio::{
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// Path of the control socket of kirad.
-    #[clap(
-        long,
-        env = "KIRAD_CONTROL_SOCKET",
-        default_value = "/run/kirad/kirad.sock"
-    )]
-    control_socket: PathBuf,
+    /// Varlink address of the northbound interface of kirad (`unix:PATH` or `unix:@NAME`).
+    #[clap(long, env = "KIRAD_VARLINK", default_value = kira_northbound::DEFAULT_ADDRESS)]
+    kirad: String,
     /// UDP port of the KeLLy messages, the same on all nodes.
     #[clap(long, env = "KELLY_PORT", default_value_t = 19220)]
     port: u16,
@@ -191,65 +180,58 @@ fn table_refresh_deadline(
 
 /// Reads the routing state of kirad into [Kelly] when it changed.
 struct StateReader {
-    control: ControlClient,
-    path: PathBuf,
+    /// Client of kirad's northbound interface.
+    kirad: KiraClient,
+    kirad_address: String,
     /// When to read the routing table, if it changed.
     table_at: Option<tokio::time::Instant>,
     /// When the routing table was read last, and how long kirad took to answer.
     table_read: Option<(tokio::time::Instant, Duration)>,
-    /// When to read the underlay neighbors, if they changed.
-    neighbors_at: Option<tokio::time::Instant>,
+    /// The underlay neighbors and the state sequence number Kelly knows.
+    neighbors: (Vec<NodeId>, u32),
 }
 
 impl StateReader {
-    fn changed(&mut self, event: &ControlEvent) {
-        // collect changes before reading the routing state again
-        let now = tokio::time::Instant::now();
-        let (table, neighbors) = match event {
-            ControlEvent::UnderlayChanged => (false, true),
-            // also sent after (re)subscribing: everything may have changed
-            ControlEvent::BucketsChanged => (true, true),
-            _ => (true, false),
-        };
-        if table {
-            let read = self.table_read;
-            self.table_at
-                .get_or_insert_with(|| table_refresh_deadline(now, read));
-        }
-        if neighbors {
-            self.neighbors_at.get_or_insert(now + REFRESH_DELAY);
+    /// Applies a notification of kirad.
+    fn changed(&mut self, event: RoutingTableEvent, kelly: &mut Kelly) {
+        match event {
+            // the initial state after (re)subscribing: everything may have changed
+            RoutingTableEvent::RoutingTable(view) => {
+                self.table_at = None;
+                kelly.update_table(TableInfo::new(&view), Instant::now());
+            }
+            RoutingTableEvent::UnderlayNeighborTable(view) => {
+                // also changes of tentative neighbors, which Kelly doesn't know
+                let neighbors = bidirectional(&view);
+                if neighbors != self.neighbors {
+                    self.neighbors = neighbors.clone();
+                    kelly.update_neighbors(neighbors.0, neighbors.1, Instant::now());
+                }
+            }
+            // collect changes before reading the routing table again
+            RoutingTableEvent::Contact(_) | RoutingTableEvent::Bucket(_) => {
+                let (now, read) = (tokio::time::Instant::now(), self.table_read);
+                self.table_at
+                    .get_or_insert_with(|| table_refresh_deadline(now, read));
+            }
         }
     }
 
     async fn read_table(&mut self, kelly: &mut Kelly) {
         self.table_at = None;
         let started = tokio::time::Instant::now();
-        match self.control.table().await {
-            Ok(table) => {
+        match ask(self.kirad.routing_table()).await {
+            Ok(view) => {
                 self.table_read = Some((started, started.elapsed()));
-                kelly.update_table(table, Instant::now());
+                kelly.update_table(TableInfo::new(&view), Instant::now());
             }
             Err(e) => {
                 tracing::warn!(error = %e, "reading the routing table failed, reconnecting");
                 // e.g. timed out while kirad is busy: try again, but not soon
                 self.table_read = Some((started, MAX_TABLE_REFRESH_INTERVAL));
-                self.control = ControlClient::connect_retrying(&self.path).await;
+                self.kirad = connect_kirad(&self.kirad_address).await;
                 let now = tokio::time::Instant::now();
                 self.table_at = Some(table_refresh_deadline(now, self.table_read));
-            }
-        }
-    }
-
-    async fn read_neighbors(&mut self, kelly: &mut Kelly) {
-        self.neighbors_at = None;
-        match self.control.neighbors().await {
-            Ok((neighbors, state_seq_nr)) => {
-                kelly.update_neighbors(neighbors, state_seq_nr, Instant::now());
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "reading the underlay neighbors failed, reconnecting");
-                self.control = ControlClient::connect_retrying(&self.path).await;
-                self.neighbors_at = Some(tokio::time::Instant::now() + REFRESH_DELAY);
             }
         }
     }
@@ -261,80 +243,56 @@ impl StateReader {
         if self.table_at.is_some() {
             self.read_table(kelly).await;
         }
-        if self.neighbors_at.is_some() {
-            self.read_neighbors(kelly).await;
-        }
     }
 }
 
-/// Connection to the control interface of kirad.
-struct ControlClient {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
+/// How long a request waits for kirad's answer.
+///
+/// kirad answers requests in the same event loop as protocol messages,
+/// so they may take long while the network converges.
+const KIRAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits at most [KIRAD_TIMEOUT] for the answer of kirad to `request`.
+///
+/// After a timeout, the answer may still arrive: the connection has to be replaced.
+async fn ask<T>(
+    request: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(KIRAD_TIMEOUT, request).await??)
 }
 
-impl ControlClient {
-    async fn connect(path: &PathBuf) -> std::io::Result<Self> {
-        let (reader, writer) = UnixStream::connect(path).await?.into_split();
-        Ok(Self {
-            lines: BufReader::new(reader).lines(),
-            writer,
-        })
-    }
+/// The underlay neighbors with a link working in both directions, and the state sequence
+/// number of the node.
+async fn neighbors(
+    kirad: &mut KiraClient,
+) -> Result<(Vec<NodeId>, u32), Box<dyn std::error::Error>> {
+    let table = ask(kirad.underlay_neighbor_table(UnderlayNeighborFilter::bidirectional())).await?;
 
-    /// Connects, retrying until kirad serves the control interface.
-    async fn connect_retrying(path: &PathBuf) -> Self {
-        loop {
-            match Self::connect(path).await {
-                Ok(client) => return client,
-                Err(e) => {
-                    tracing::info!(path = %path.display(), error = %e, "waiting for kirad's control socket");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+    Ok(bidirectional(&table))
+}
+
+/// The underlay neighbors of `table` with a link working in both directions, and the state
+/// sequence number of the node.
+fn bidirectional(table: &UnderlayNeighborTableView) -> (Vec<NodeId>, u32) {
+    // sorted by NodeId
+    let neighbors = table
+        .neighbors
+        .iter()
+        .filter(|neighbor| neighbor.state == UnderlayNeighborStateView::Bidirectional)
+        .map(|neighbor| neighbor.id)
+        .collect();
+    (neighbors, table.state_seq_nr)
+}
+
+/// Connects to the northbound interface of kirad, retrying until kirad serves it.
+async fn connect_kirad(address: &str) -> KiraClient {
+    loop {
+        match KiraClient::connect(address) {
+            Ok(client) => return client,
+            Err(e) => {
+                tracing::info!(address, error = %e, "waiting for kirad's varlink interface");
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-        }
-    }
-
-    async fn send(&mut self, request: &ControlRequest) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        self.writer.write_all(&line).await
-    }
-
-    async fn receive<T: for<'de> Deserialize<'de>>(&mut self) -> std::io::Result<T> {
-        let line = self.lines.next_line().await?.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "control socket closed")
-        })?;
-        serde_json::from_str(&line).map_err(std::io::Error::other)
-    }
-
-    async fn request(&mut self, request: ControlRequest) -> std::io::Result<ControlResponse> {
-        self.send(&request).await?;
-        match self.receive().await? {
-            ControlResponse::Error { message } => Err(std::io::Error::other(message)),
-            response => Ok(response),
-        }
-    }
-
-    async fn table(&mut self) -> std::io::Result<TableInfo> {
-        match self.request(ControlRequest::RoutingTable).await? {
-            ControlResponse::RoutingTable(view) => Ok(TableInfo::new(&view)),
-            other => Err(std::io::Error::other(format!(
-                "unexpected response {other:?}"
-            ))),
-        }
-    }
-
-    /// The underlay neighbors and the state sequence number of the node.
-    async fn neighbors(&mut self) -> std::io::Result<(Vec<NodeId>, u32)> {
-        match self.request(ControlRequest::UnderlayNeighbors).await? {
-            ControlResponse::UnderlayNeighbors {
-                neighbors,
-                state_seq_nr,
-            } => Ok((neighbors, state_seq_nr)),
-            other => Err(std::io::Error::other(format!(
-                "unexpected response {other:?}"
-            ))),
         }
     }
 }
@@ -536,38 +494,57 @@ async fn stats(State(state): State<ApiState>) -> Response {
 
 // ========== daemon ==========
 
-/// Spawns a task forwarding the events of a subscription.
-fn subscribe(path: PathBuf, events: mpsc::UnboundedSender<ControlEvent>) {
-    tokio::spawn(async move {
-        loop {
-            let mut client = ControlClient::connect_retrying(&path).await;
-            match client.request(ControlRequest::Subscribe).await {
-                Ok(ControlResponse::Subscribed) => {}
-                other => {
-                    tracing::warn!(?other, "subscribing to kirad failed");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
+/// Spawns a thread forwarding the notifications of kirad about the changes of its routing
+/// state: of the contacts, the buckets and the underlay.
+///
+/// After (re)subscribing, the current state follows: everything may have changed while not
+/// subscribed.
+///
+/// The subscription of zlink isn't [Send], so it runs on a thread with its own
+/// single-threaded runtime.
+fn subscribe(address: String, events: mpsc::UnboundedSender<RoutingTableEvent>) {
+    std::thread::Builder::new()
+        .name("kirad monitor".to_string())
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime of the subscription to kirad")
+                .block_on(monitor(address, events));
+        })
+        .expect("spawning the subscription to kirad");
+}
+
+/// Forwards the notifications of kirad until `events` is closed.
+async fn monitor(address: String, events: mpsc::UnboundedSender<RoutingTableEvent>) {
+    loop {
+        let mut kirad = connect_kirad(&address).await;
+        let notifications = match kirad
+            .monitor_routing_table(true, MonitorSelection::ALL)
+            .await
+        {
+            Ok(notifications) => notifications,
+            Err(e) => {
+                tracing::warn!(error = %e, "subscribing to kirad failed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let mut notifications = std::pin::pin!(notifications);
+        while let Some(notification) = notifications.next().await {
+            match notification {
+                Ok(event) => {
+                    if events.send(event).is_err() {
+                        return;
+                    }
                 }
-            }
-            // the routing state may have changed while not subscribed
-            if events.send(ControlEvent::BucketsChanged).is_err() {
-                return;
-            }
-            loop {
-                match client.receive::<ControlEvent>().await {
-                    Ok(event) => {
-                        if events.send(event).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "subscription to kirad ended");
-                        break;
-                    }
+                Err(e) => {
+                    tracing::warn!(error = %e, "subscription to kirad ended");
+                    break;
                 }
             }
         }
-    });
+    }
 }
 
 fn flush(kelly: &mut Kelly, socket: &UdpSocket, addressing: &Addressing) {
@@ -591,34 +568,27 @@ async fn main() {
         .init();
     let args = Args::parse();
 
-    let mut control = ControlClient::connect_retrying(&args.control_socket).await;
-    let (root, node_ip_prefix, key_ip_prefix) =
-        match control.request(ControlRequest::NodeInfo).await {
-            Ok(ControlResponse::NodeInfo {
-                node_id,
-                node_ip_prefix,
-                key_ip_prefix,
-                key_routing,
-                ..
-            }) => {
-                if !key_routing {
-                    // the queries to KeyIPs are dropped by nodes without key routes
-                    tracing::error!(
-                        "kirad runs without key-based routing (--no-key-routing), \
-                         which KeLLy needs on all nodes"
-                    );
-                    std::process::exit(1);
-                }
-                (
-                    node_id,
-                    node_ip_prefix
-                        .parse::<Ipv6Prefix16>()
-                        .expect("valid prefix"),
-                    key_ip_prefix.parse::<Ipv6Prefix16>().expect("valid prefix"),
-                )
+    let mut kirad = connect_kirad(&args.kirad).await;
+    // kirad answers late while it is busy, e.g., during its startup
+    let info = loop {
+        match ask(kirad.node_info()).await {
+            Ok(info) => break info,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the node info failed, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                kirad = connect_kirad(&args.kirad).await;
             }
-            other => panic!("unexpected node info {other:?}"),
-        };
+        }
+    };
+    if !info.key_routing {
+        // the queries to KeyIPs are dropped by nodes without key routes
+        tracing::error!(
+            "kirad runs without key-based routing (--no-key-routing), \
+             which KeLLy needs on all nodes"
+        );
+        std::process::exit(1);
+    }
+    let (root, node_ip_prefix, key_ip_prefix) = (info.id, info.node_ip_prefix, info.key_ip_prefix);
     let addressing = Addressing {
         node_ip_prefix,
         key_ip_prefix,
@@ -640,19 +610,36 @@ async fn main() {
         ..Default::default()
     };
     // kirad answers late while it is busy, e.g., during its startup
-    let (table, (neighbors, state_seq_nr)) = loop {
-        match (control.table().await, control.neighbors().await) {
-            (Ok(table), Ok(neighbors)) => break (table, neighbors),
-            (Err(e), _) | (_, Err(e)) => {
-                tracing::warn!(error = %e, "reading the routing state failed, retrying");
-                control = ControlClient::connect_retrying(&args.control_socket).await;
+    let table = loop {
+        match ask(kirad.routing_table()).await {
+            Ok(view) => break TableInfo::new(&view),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the routing table failed, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                kirad = connect_kirad(&args.kirad).await;
             }
         }
     };
-    let mut kelly = Kelly::new(config, table, neighbors, state_seq_nr, Instant::now());
+    let (neighbors, state_seq_nr) = loop {
+        match neighbors(&mut kirad).await {
+            Ok(neighbors) => break neighbors,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the underlay neighbors failed, retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                kirad = connect_kirad(&args.kirad).await;
+            }
+        }
+    };
+    let mut kelly = Kelly::new(
+        config,
+        table,
+        neighbors.clone(),
+        state_seq_nr,
+        Instant::now(),
+    );
 
     let (events_tx, mut events) = mpsc::unbounded_channel();
-    subscribe(args.control_socket.clone(), events_tx);
+    subscribe(args.kirad.clone(), events_tx);
 
     let (commands_tx, mut commands) = mpsc::channel(8);
     let app = Router::new()
@@ -669,11 +656,11 @@ async fn main() {
 
     let mut buffer = vec![0u8; MAX_DATAGRAM];
     let mut reader = StateReader {
-        control,
-        path: args.control_socket.clone(),
+        kirad,
+        kirad_address: args.kirad.clone(),
         table_at: None,
         table_read: None,
-        neighbors_at: None,
+        neighbors: (neighbors.clone(), state_seq_nr),
     };
     let mut waiting: Vec<oneshot::Sender<Result<TopologyView, String>>> = Vec::new();
     let far_future = tokio::time::Instant::now() + Duration::from_secs(3600 * 24 * 365);
@@ -700,7 +687,6 @@ async fn main() {
             .poll_timeout()
             .map_or(far_future, tokio::time::Instant::from_std);
         let table_due = reader.table_at.unwrap_or(far_future);
-        let neighbors_due = reader.neighbors_at.unwrap_or(far_future);
 
         tokio::select! {
             received = socket.recv_from(&mut buffer) => {
@@ -717,7 +703,7 @@ async fn main() {
                     Err(e) => tracing::warn!(error = %e, "receiving failed"),
                 }
             }
-            Some(event) = events.recv() => reader.changed(&event),
+            Some(event) = events.recv() => reader.changed(event, &mut kelly),
             Some(command) = commands.recv() => match command {
                 Command::Discover(options, reply) => {
                     reader.read_changes(&mut kelly).await;
@@ -749,7 +735,6 @@ async fn main() {
             },
             () = sleep_until(timer) => kelly.handle_timeout(Instant::now()),
             () = sleep_until(table_due) => reader.read_table(&mut kelly).await,
-            () = sleep_until(neighbors_due) => reader.read_neighbors(&mut kelly).await,
         }
     }
 }

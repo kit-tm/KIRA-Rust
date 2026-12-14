@@ -30,7 +30,7 @@ use crate::{
         UnderlayNeighborId,
         UnderlayNeighborUpdate,
         VICINITY_RADIUS,
-        control::KeyRouteView,
+        northbound::KeyRouteView,
         protocol_event::forwarding::{
             DecapsulationDestination,
             NodeIdEncapsulationEntry,
@@ -43,7 +43,6 @@ use crate::{
     },
     runtime::UseCaseRuntime,
     use_cases::{
-        ApiEvent,
         ContactEvent,
         EventHandler,
         UseCase,
@@ -51,6 +50,7 @@ use crate::{
         UseCaseEvent,
         UseCaseState,
         derive_key_routing_entries::KeyRoutingEntries,
+        northbound::NorthboundRequest,
     },
 };
 
@@ -143,6 +143,15 @@ impl<C, const BUCKET_SIZE: usize> DeriveFwdTableEntries<C, BUCKET_SIZE> {
             key_routing: KeyRoutingEntries::default(),
             _pd: PhantomData,
         }
+    }
+
+    /// Where packets to the KeyIP of `key` are routed.
+    fn key_route(&self, key: &NodeId) -> KeyRouteView {
+        self.key_routing
+            .route_of(key)
+            .map_or(KeyRouteView::Unroutable, |(subnet, target)| {
+                KeyRouteView::new(subnet, target)
+            })
     }
 }
 
@@ -648,15 +657,9 @@ where
             event,
             UseCaseEvent::Contact(_) | UseCaseEvent::UnderlayUpdate(_)
         );
-        if let UseCaseEvent::API(ApiEvent::KeyRoute(key, sender)) = &event {
-            let view = self
-                .key_routing
-                .route_of(key)
-                .map_or(KeyRouteView::Unroutable, |(subnet, target)| {
-                    KeyRouteView::new(subnet, target)
-                });
+        if let UseCaseEvent::Northbound(NorthboundRequest::KeyRoute { key, responder }) = &event {
             // the requester may have given up waiting
-            let _ = sender.send(view);
+            let _ = responder.send(self.key_route(key));
         }
         let result = self.handle_node_id_event(context, event);
         // also after errors, as some entries may have changed
@@ -925,15 +928,20 @@ mod tests {
         runtime::testing::TestingUseCaseRuntime,
     };
 
-    /// Number of KeyTable updates when a neighbor and a contact behind it are added.
-    fn key_table_updates(key_routing: bool) -> usize {
+    type KeyCtx = SyncContext<
+        SingleBucketRT<20>,
+        TestingUseCaseRuntime,
+        (),
+        Box<HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
+        (),
+    >;
+
+    /// The use case of node 1 after its neighbor 2 and the contact 3 behind it were added.
+    fn with_neighbor_and_contact(key_routing: bool) -> (DeriveFwdTableEntries<KeyCtx, 20>, KeyCtx) {
         use crate::domain::{
             ConnectionId,
             InterfaceId,
         };
-
-        let _clock = crate::tests::TestClock::new();
-        crate::tests::init();
 
         let ulnid = UnderlayNeighborId {
             interface_id: InterfaceId::try_from(1).unwrap(),
@@ -972,6 +980,14 @@ mod tests {
             let event = UseCaseEvent::Contact(Box::new(ContactEvent::New(contact)));
             assert!(use_case.handle_event(&sync_context, event).is_ok());
         }
+        (use_case, sync_context)
+    }
+
+    /// Number of KeyTable updates when a neighbor and a contact behind it are added.
+    fn key_table_updates(key_routing: bool) -> usize {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+        let (_, sync_context) = with_neighbor_and_contact(key_routing);
         sync_context
             .runtime()
             .output()
@@ -988,6 +1004,28 @@ mod tests {
     fn key_routes_are_only_derived_with_key_routing() {
         assert!(key_table_updates(true) > 0);
         assert_eq!(key_table_updates(false), 0);
+    }
+
+    #[test]
+    fn answers_key_routes_of_the_northbound_interface() {
+        let _clock = crate::tests::TestClock::new();
+        crate::tests::init();
+        let (mut use_case, sync_context) = with_neighbor_and_contact(true);
+        let mut route = |key: NodeId| {
+            let (responder, mut answer) = tokio::sync::mpsc::unbounded_channel();
+            let request = NorthboundRequest::KeyRoute { key, responder };
+            let event = UseCaseEvent::Northbound(request);
+            assert!(use_case.handle_event(&sync_context, event).is_ok());
+            answer.try_recv().expect("answered")
+        };
+        assert!(matches!(
+            route(NodeId::with_lsb(1)),
+            KeyRouteView::Local { .. }
+        ));
+        assert!(matches!(
+            route(NodeId::with_lsb(2)),
+            KeyRouteView::Via { .. }
+        ));
     }
 
     mod vicinity {

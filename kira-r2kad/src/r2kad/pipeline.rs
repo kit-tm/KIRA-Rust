@@ -13,31 +13,6 @@ use tracing::{
     span,
 };
 
-use crate::use_cases::{
-    EventHandler,
-    UseCase,
-    UseCaseEvent,
-    control_interface::ControlInterface,
-    derive_fwd_table_entries::{
-        DeriveFwdTableEntries,
-        DeriveFwdTableEntriesConfig,
-    },
-    explicit_path_management::{
-        EPMConfig,
-        ExplicitPathManagement,
-    },
-    failure_handling::FailureHandling,
-    forward_protocol_message::ForwardProtocolMessage,
-    northbound::NorthboundInterface,
-    //inject_messages::InjectMessages,
-    overlay_neighborhood_discovery::OverlayNeighborhoodDiscovery,
-    path_probing::{
-        PathProbing,
-        PathProbingConfig,
-    },
-    precompute_paths_and_path_ids::PrecomputePathIds,
-    vicinity_discovery::VicinityDiscovery,
-};
 use crate::{
     context::UseCaseContext,
     domain::{
@@ -53,11 +28,31 @@ use crate::{
     },
     runtime::UseCaseRuntime,
     use_cases::{
+        EventHandler,
         HandlingResult,
+        UseCase,
+        UseCaseEvent,
         UseCaseState,
-        handle_api::HandleApi,
+        derive_fwd_table_entries::{
+            DeriveFwdTableEntries,
+            DeriveFwdTableEntriesConfig,
+        },
+        explicit_path_management::{
+            EPMConfig,
+            ExplicitPathManagement,
+        },
+        failure_handling::FailureHandling,
+        forward_protocol_message::ForwardProtocolMessage,
         handle_contact_update::HandleContactUpdate,
         handle_overlay_discovery::HandleOverlayDiscovery,
+        northbound::NorthboundInterface,
+        overlay_neighborhood_discovery::OverlayNeighborhoodDiscovery,
+        path_probing::{
+            PathProbing,
+            PathProbingConfig,
+        },
+        precompute_paths_and_path_ids::PrecomputePathIds,
+        vicinity_discovery::VicinityDiscovery,
     },
 };
 
@@ -87,15 +82,12 @@ impl Default for R2KadPipelineConfig {
 #[derive(Debug)]
 pub struct R2KadPipeline<C, const BUCKET_SIZE: usize> {
     derive_forwarding_tables: DeriveFwdTableEntries<C, BUCKET_SIZE>,
-    control_interface: ControlInterface<C, BUCKET_SIZE>,
     explicit_path_management: ExplicitPathManagement<C, BUCKET_SIZE>,
     failure_handling: FailureHandling<C, BUCKET_SIZE>,
     forward_message: ForwardProtocolMessage<C, BUCKET_SIZE>,
-    handle_api: HandleApi<C>,
     northbound: NorthboundInterface<C, BUCKET_SIZE>,
     contact_update: HandleContactUpdate<C, BUCKET_SIZE>,
     overlay_disc: HandleOverlayDiscovery<C, BUCKET_SIZE>,
-    //inject_messages: InjectMessages<C, IRS, BUCKET_SIZE>,
     on_disc: OverlayNeighborhoodDiscovery<C, BUCKET_SIZE>,
     path_probing: PathProbing<C, BUCKET_SIZE>,
     precomputation: PrecomputePathIds<C, BUCKET_SIZE>,
@@ -116,7 +108,6 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
         });
         let failure_handling = FailureHandling::new(Default::default());
         let forward_message = ForwardProtocolMessage::default();
-        let handle_api = HandleApi::default();
         let northbound = NorthboundInterface::default();
         let contact_update = HandleContactUpdate::default();
         let overlay_disc = HandleOverlayDiscovery::default();
@@ -129,29 +120,14 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
         });
         let precomputation = PrecomputePathIds::default();
 
-        //let mut inject_messages = if let Some(injection_sender) = injection_sender.as_ref() {
-        //    let mut inject_messages =
-        //        InjectMessages::new(injection_sender.clone());
-        //    if let Err(e) = inject_messages.start(&context) {
-        //        log::error!("Failed to start inject messages UseCase: {}", e);
-        //        return;
-        //    }
-        //    Some(inject_messages)
-        //} else {
-        //    None
-        //};
-
         Self {
             derive_forwarding_tables,
-            control_interface: ControlInterface::default(),
             explicit_path_management,
             failure_handling,
             forward_message,
-            handle_api,
             northbound,
             contact_update,
             overlay_disc,
-            //inject_messages,
             on_disc,
             path_probing,
             precomputation,
@@ -232,11 +208,6 @@ where
             return Err(UseCaseStartupError);
         }
 
-        //    if let Err(e) = self.inject_messages.start(context) {
-        //        log::error!("Failed to start inject messages UseCase: {}", e);
-        //        return Err(UseCaseStartupError);
-        //    }
-
         Ok(())
     }
 
@@ -258,12 +229,6 @@ where
             }
             UseCaseEvent::Contact(event) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Contact", details = ?event)
-            }
-            UseCaseEvent::InjectMessage(nonce, _) => {
-                span!(target: "r2kad", Level::INFO, "event", "type" = "InjectMessage", nonce = ?nonce)
-            }
-            UseCaseEvent::API(event) => {
-                span!(target: "r2kad", Level::INFO, "event", "type" = "API", details = ?event)
             }
             UseCaseEvent::Vicinity(event) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Vicinity", details = ?event)
@@ -341,24 +306,9 @@ where
         {
             log::error!("Precomputation returned error handling message");
         }
-        //if let Some(Err(e)) = self
-        //    .inject_messages
-        //    .as_mut()
-        //    .map(|use_case| use_case.handle_event(context, event.clone()))
-        //{
-        //    log::error!("Injecting Messages returned error handling message: {}", e);
-        //}
-
-        if let Err(e) = self.control_interface.handle_event(context, event.clone()) {
-            log::error!("Control interface returned error handling message: {e}");
-        }
 
         if let Err(e) = self.northbound.handle_event(context, event.clone()) {
             log::error!("Northbound interface returned error handling event: {e}");
-        }
-
-        if let Err(e) = self.handle_api.handle_event(context, event.clone()) {
-            log::error!("Handling API request returned error: {e}");
         }
 
         // Check States as returning an error doesn't show an unrecoverable error
@@ -373,10 +323,6 @@ where
             self.explicit_path_management.state(),
             self.northbound.state(),
         ];
-        //// As Injection can be disabled -> Need to append.
-        //if let Some(state) = inject_messages.as_ref().map(InjectMessages::state) {
-        //    states.push(state);
-        //}
 
         if states.iter().any(|use_case| use_case.is_error()) {
             log::error!("Some use case is in error state");

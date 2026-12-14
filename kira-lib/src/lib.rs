@@ -26,18 +26,12 @@
 //! - **`format-cbor`**  —  Protocol Message Format support: CBOR (Concise Binary Object Notation)
 //! - **`format-mp`**  —  Protocol Message Format support: Message Pack
 //! - **`format-json`**  —  Protocol Message Format support: Json
-//! - **`api`**  —  API REST service for accessing the DHT and inspecting internal data structures
-//! - **`swagger_doc`**  —  Swagger documentation of the API service.
 //! - **`varlink`**  —  [Varlink](https://varlink.org) service
 //!   [`edu.kit.tm.telematics.kira`](./varlink/edu.kit.tm.telematics.kira.varlink)
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(feature = "api")]
-pub mod api;
-#[cfg(feature = "control-socket")]
-pub mod control;
 pub mod domain;
 pub mod format;
 pub mod io;

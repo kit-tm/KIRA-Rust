@@ -12,18 +12,11 @@ edition.workspace = true
 [features]
 default = [
   "udp-tokio",
-  "api",
-  "swagger_doc",
   "format-binrw",
-  "control-socket",
   "varlink",
 ]
 #bench = ["log/release_max_level_off"]
-api = ["axum", "hex", "base64", "serde", "serde/derive", "serde_json"]
-swagger_doc = ["utoipa", "utoipa-swagger-ui", "api"]
 udp-tokio = ["tokio/net"]
-# local control interface on a Unix domain socket (JSON lines)
-control-socket = ["tokio/net", "tokio/io-util", "serde", "serde_json"]
 # BinRW message format (default)
 format-binrw = ["binrw", "kira-r2kad/binrw"]
 # CBOR message format
@@ -66,21 +59,10 @@ tokio = { workspace = true, features = [
 netlink-packet-core = { workspace = true }
 netlink-packet-route = { workspace = true }
 netlink-proto = { workspace = true }
-# REST server backend
-axum = { version = "0.8.9", features = ["json"], optional = true }
 serde = { workspace = true, optional = true }
 rmp-serde = { workspace = true, optional = true }
 serde_cbor = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-hex = { workspace = true, optional = true }
-# TODO: support other hashing algorithms
-base64 = { version = "0.23.0", optional = true }
-# swagger documentation
-utoipa = { version = "6", optional = true }
-utoipa-swagger-ui = { version = "10", features = [
-  "axum",
-  "vendored",
-], optional = true }
 tracing = { workspace = true, features = ["attributes"] }
 trait-variant = { workspace = true }
 binrw = { workspace = true, optional = true }
@@ -95,6 +77,8 @@ zlink = { version = "0.9.0", default-features = false, features = [
 
 [dev-dependencies]
 anyhow = "1.0.104"
+# JSON layout of the views of the varlink service
+serde_json = { workspace = true }
 # varlink client and IDL parser for testing the varlink service
 zlink = { version = "0.9.0", default-features = false, features = [
   "tokio",

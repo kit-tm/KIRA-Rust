@@ -1,24 +1,19 @@
 FROM kirad:latest
 
-# install service dependencies
+# kirad, kira-dht and kira-dns run from the base image (docker/Dockerfile.supervisord)
+# dnsutils: nsupdate (registration) and dig (tunnel setup)
+# python3-requests: the client of the dice-roll service
 RUN apt update && \
     apt install -y \
+        dnsutils \
         python3 \
         python3-requests \
-        jq \
-        python3-dnslib \
-        dnsutils \
-        python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
-# copy dns-server service
-COPY dns-dht-resolver.conf /etc/supervisord.d/dns-dht-resolver.conf
-COPY dns-dht-resolver.py dns-dht-resolver.py
-
-# copy registration service
-COPY dns-registration.conf /etc/supervisord.d/dns-registration.conf
+# registers the IPv4 address of the node in kira-dns
+COPY dns-registration.conf /etc/supervisor/conf.d/dns-registration.conf
 COPY dns-registration.sh dns-registration.sh
 
-# copy v4 tunnel setup script
-COPY dns-v4-tunnel-setup.conf /etc/supervisor/conf.d
+# sets up the 4in6 tunnels to the nodes in V4_TUNNEL_HOSTS
+COPY dns-v4-tunnel-setup.conf /etc/supervisor/conf.d/dns-v4-tunnel-setup.conf
 COPY dns-v4-tunnel-setup.sh dns-v4-tunnel-setup.sh

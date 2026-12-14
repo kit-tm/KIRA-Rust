@@ -87,7 +87,7 @@ build-image-supervisord:
 	docker build -t kirad -f docker/Dockerfile.supervisord .
 
 build-image-small-k:
-	docker build -t kirad:small-k -f docker/Dockerfile.supervisord --build-arg FEATURES="small_buckets,api,format-binrw,control-socket" .
+	docker build -t kirad:small-k -f docker/Dockerfile.supervisord --build-arg FEATURES="small_buckets,format-binrw,varlink" .
 
 build-image-dns-dht:
 	docker build -t kira-dns-dht --build-context kirad:latest=docker-image://kirad:small-k examples/dns-4in6-tunnel-example/base

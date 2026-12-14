@@ -3,8 +3,8 @@
 use kira_r2kad::domain::{
     KeySubnet,
     NodeId,
-    control::RoutingTableView,
     key_owner,
+    northbound::RoutingTableView,
 };
 
 /// The information of a routing table relevant for KeLLy.
@@ -142,7 +142,7 @@ impl TableInfo {
 
 #[cfg(test)]
 mod tests {
-    use kira_r2kad::domain::control::{
+    use kira_r2kad::domain::northbound::{
         BucketView,
         ContactView,
         SubnetView,

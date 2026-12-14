@@ -64,7 +64,6 @@ use crate::{
         },
     },
     use_cases::{
-        ApiEvent,
         EventHandler,
         TimerId,
         UseCase,
@@ -2087,11 +2086,6 @@ where
                     None => {} // timer of other use case
                 }
 
-                Ok(())
-            }
-            // ===================================================
-            (UseCaseEvent::API(ApiEvent::VicinityGraph(sender)), _) => {
-                let _ = sender.send(format!("{:#?}", context.vicinity_graph()));
                 Ok(())
             }
             _ => Ok(()),

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 import re
 import signal
@@ -242,36 +243,6 @@ class DebugShell[T](Cmd):
         print()
 
     @property
-    def _api_parser(self) -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser(
-            description="Issue arbitrary API call to a node."
-        )
-        parser.add_argument(
-            "node",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-            help="identifier of the node (name, NodeId, topology id)",
-        )
-        parser.add_argument(
-            "cmd",
-            help="REST-API path",
-        )
-        return parser
-
-    @with_argparser("_api_parser")
-    def do_api(self, args: argparse.Namespace) -> None:
-        node: KIRANode = args.node
-        path = args.path
-
-        res = node.api.call(path)
-        if res is None:
-            print("ERR: API call failed")
-            self._cmd_failed()
-            return
-        res = self.sub_nid_name(res)
-        print(res)
-
-    @property
     def _node_id_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description="Get the Node-ID of a node.")
         parser.add_argument(
@@ -286,9 +257,9 @@ class DebugShell[T](Cmd):
     def do_node_id(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        node_id = node.api.node_id()
+        node_id = node.kirad.node_id()
         if node_id is None:
-            print("ERR: Unable to reach KIRA API backend of node.")
+            print("ERR: Unable to reach kirad of the node.")
         else:
             print(node_id)
 
@@ -501,13 +472,12 @@ class DebugShell[T](Cmd):
     def do_routing_table(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.routing_table()
+        res = node.kirad.routing_table()
         if res is None:
-            print("ERR: API call failed")
+            print("ERR: kirad didn't answer")
             self._cmd_failed()
             return
-        res = self.sub_nid_name(res)
-        print(res)
+        print(self.sub_nid_name(json.dumps(res, indent=2)))
 
     @property
     def _contacts_parser(self) -> argparse.ArgumentParser:
@@ -549,13 +519,12 @@ class DebugShell[T](Cmd):
     def do_uln_table(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.uln_table()
+        res = node.kirad.underlay_neighbor_table()
         if res is None:
-            print("ERR: API call failed")
+            print("ERR: kirad didn't answer")
             self._cmd_failed()
             return
-        res = self.sub_nid_name(res)
-        print(res)
+        print(self.sub_nid_name(json.dumps(res, indent=2)))
 
     @property
     def _vicinity_graph_parser(self) -> argparse.ArgumentParser:
@@ -574,13 +543,12 @@ class DebugShell[T](Cmd):
     def do_vicinity_graph(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        res = node.api.vicinity_graph()
+        res = node.kirad.vicinity_graph()
         if res is None:
-            print("ERR: API call failed")
+            print("ERR: kirad didn't answer")
             self._cmd_failed()
             return
-        res = self.sub_nid_name(res)
-        print(res)
+        print(self.sub_nid_name(json.dumps(res, indent=2)))
 
     @property
     def _local_hashtable_parser(self) -> argparse.ArgumentParser:
@@ -1555,6 +1523,7 @@ class DebugShell[T](Cmd):
         in_netns = netns.pids(self.test.topology.nodes)
         for node in self.test.topology.nodes:
             node.dht.close()
+            node.kirad.close()
             for pid in in_netns[node.id]:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGTERM)

@@ -34,6 +34,14 @@ type ContactEvent (
   replaced: ?Contact
 )
 
+# State of the link to an underlay neighbor.
+type UnderlayNeighborState (
+  # Only the underlay neighbor's messages were received so far.
+  tentative,
+  # The link works in both directions.
+  bidirectional
+)
+
 # NodeID and IPv6 address of this node.
 method GetNodeId() -> (node_id: string, address: string)
 
@@ -48,10 +56,66 @@ method NextHop(key: string) -> (next_hop: ?Contact)
 # The contact with the given NodeID; null if it is unknown.
 method GetContact(node_id: string) -> (contact: ?Contact)
 
-# Subscribe to contact notifications. Must be called with `more`.
-# If `initial` is set, a `valid` event is sent for every currently valid contact first.
+# Subscribe to the changes of the routing state. Must be called with `more`.
+# The arguments select the notifications, each reply sets exactly one field:
+# - `contacts`: a contact became valid or invalid, was added, removed or replaced
+#   (`contact`, KIRA-3).
+# - `buckets`: the bucket with the index `bucket` changed: a contact in its range was
+#   added, removed or updated (e.g. its path), or its range changed by a split.
+# - `underlay`: the underlay neighbor table after it changed (`underlay_neighbor_table`,
+#   laid out as for GetUnderlayNeighborTable).
+# If `initial` is set, the current state is sent first: with `buckets` the `routing_table`
+# (laid out as for GetRoutingTable), otherwise with `contacts` a `valid` event for every
+# valid contact; with `underlay` the `underlay_neighbor_table`.
+# Overlay applications like the DHT select `contacts` only: they don't have to reason about
+# buckets or the underlay.
 # [Supports 'more' flag]
-method MonitorContacts(initial: bool) -> (event: ContactEvent)
+method MonitorRoutingTable(
+  initial: bool,
+  contacts: bool,
+  buckets: bool,
+  underlay: bool
+) -> (
+  contact: ?ContactEvent,
+  routing_table: ?object,
+  bucket: ?int,
+  underlay_neighbor_table: ?object
+)
+
+# The routing table of this node with its buckets and contacts, for diagnostics.
+# Laid out as RoutingTableView of kira-r2kad.
+method GetRoutingTable() -> (routing_table: object)
+
+# The underlay neighbor table of this node with the state of the links.
+# Laid out as UnderlayNeighborTableView of kira-r2kad.
+# Only the neighbors with the link in `state` and on the interface `interface_id` are
+# included; null selects all. The state sequence number is the one of the whole table.
+method GetUnderlayNeighborTable(
+  state: ?UnderlayNeighborState,
+  interface_id: ?int
+) -> (underlay_neighbor_table: object)
+
+# The vicinity graph of this node: the nodes within the vicinity radius and their links.
+# For diagnostics. Laid out as VicinityGraphView of kira-r2kad.
+method GetVicinityGraph() -> (vicinity_graph: object)
+
+# This node and how KIRA is configured on it, e.g. for applications addressing nodes and keys
+# by their IPv6 addresses: the /16 prefixes of the NodeIPs, PathIPs and KeyIPs (e.g.
+# `fc00::/16`), and whether the node routes packets to KeyIPs (key-based routing).
+method GetNodeInfo() -> (
+  node_id: string,
+  address: string,
+  node_ip_prefix: string,
+  path_ip_prefix: string,
+  key_ip_prefix: string,
+  key_routing: bool
+)
+
+# Where the forwarding tier of this node routes packets to the KeyIP of `key`
+# (key-based routing): delivered locally, forwarded via a contact, or dropped as
+# unroutable. Unlike NextHop, which answers from the routing table of the overlay, this
+# is the route installed in the data plane.
+method KeyRoute(key: string) -> (key_route: object)
 
 # The given NodeID or key is malformed.
 error InvalidNodeId (node_id: string)

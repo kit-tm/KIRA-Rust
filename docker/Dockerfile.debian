@@ -49,6 +49,4 @@ COPY --from=builder /kirad/target/x86_64-unknown-linux-musl/release/kirad ./
 
 USER kirad:kirad
 
-EXPOSE 8080/tcp
-
 CMD ["/kirad/kirad"]

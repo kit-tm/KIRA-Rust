@@ -47,8 +47,8 @@ pub use protocol_message::{
 mod ip_prefixes;
 pub use ip_prefixes::*;
 
-pub mod control;
 pub mod key_routing;
+pub mod northbound;
 #[doc(inline)]
 pub use key_routing::{
     KeySubnet,

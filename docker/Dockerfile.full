@@ -42,7 +42,6 @@ RUN chmod +x start.sh
 
 #USER kirad:kirad
 
-EXPOSE 8080/tcp
 # kellyd: GUI and REST API
 EXPOSE 8081/tcp
 

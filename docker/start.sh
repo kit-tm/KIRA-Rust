@@ -16,6 +16,6 @@ if [ -n "$KIRA_DNS_RESOLV" ]; then
     echo "nameserver ::1" > /etc/resolv.conf
 fi
 
-# KeLLy topology discovery, waits for the control socket of kirad
+# KeLLy topology discovery, waits for the varlink interface of kirad
 ./kellyd &
 ./kirad
