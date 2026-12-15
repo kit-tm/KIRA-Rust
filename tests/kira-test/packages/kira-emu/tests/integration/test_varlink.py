@@ -63,7 +63,7 @@ def _wait_for_complete_buckets(nodes: list, components: dict, timeout: float) ->
 
 def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  # noqa: PLR0914, PLR0915
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
     # underlay neighbors are discovered once DAD finished, like in the other tests
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")

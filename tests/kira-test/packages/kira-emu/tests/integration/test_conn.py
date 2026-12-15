@@ -5,7 +5,7 @@ def test_connectivity(kirad_small_k, kira_topo, conn_helpers):
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
 
     # All nodes come up within one second
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
     # and discover their vicinity
     conn_helpers.converge(test)
 

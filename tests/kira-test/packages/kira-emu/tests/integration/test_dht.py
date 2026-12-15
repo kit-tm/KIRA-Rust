@@ -13,7 +13,8 @@ def test_dht_store_fetch(kirad_small_k, kira_dht, kira_topo, conn_helpers, subte
     node_list = list(test.topology.nodes)
 
     # Network appears functional
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
+    conn_helpers.checkup_timeout(test, "kira-dht", timeout=1)
     # the nodes need a moment to discover their underlay neighbors; if the routing
     # doesn't converge, the sweep fails
     conn_helpers.converge(test)
@@ -44,7 +45,8 @@ def test_dht_entry_types(kirad_small_k, kira_dht, kira_topo, conn_helpers, subte
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht)
     node_list = list(test.topology.nodes)
 
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
+    conn_helpers.checkup_timeout(test, "kira-dht", timeout=1)
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
     comps = dict(test.topology.connected_components())

@@ -79,7 +79,9 @@ def test_dns_resolve_node_names(  # noqa: PLR0917
     nodes = list(test.topology.nodes)
 
     # Network appears functional
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
+    conn_helpers.checkup_timeout(test, "kira-dht", timeout=1)
+    conn_helpers.checkup_timeout(test, "kira-dns", timeout=1)
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
     comps = dict(test.topology.connected_components())
@@ -134,7 +136,9 @@ def test_dns_service_names(  # noqa: PLR0917
         kira_topo, kirad_binary=kirad_small_k, dht_binary=kira_dht, dns_binary=kira_dns
     )
 
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
+    conn_helpers.checkup_timeout(test, "kira-dht", timeout=1)
+    conn_helpers.checkup_timeout(test, "kira-dns", timeout=1)
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
 
