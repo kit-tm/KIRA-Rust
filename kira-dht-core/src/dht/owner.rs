@@ -37,7 +37,6 @@ use crate::{
         Put,
         Request,
         RequestId,
-        Role,
         Stat,
     },
     entry::{
@@ -286,7 +285,7 @@ impl Dht {
     /// Answers a request of this node here or tells where to send it towards its key.
     ///
     /// Without kirad or valid contacts, this node is the root of every key: it stores and
-    /// answers its operations itself. Once contacts appear, the proactive restore (DHT-13)
+    /// answers its operations itself. Once contacts appear, seeding (DHT-13)
     /// moves the entries to their roots (DHT-21).
     fn routed(&mut self, request: KeyRouted) -> Routed {
         // `route` would drop the request without kirad
@@ -720,19 +719,7 @@ impl Dht {
             .map(|(key, entry)| LocalEntry {
                 key: *key,
                 entry_type: entry.entry_type(),
-                role: match &self.overlay {
-                    // without kirad, this node is the root of every key (DHT-21)
-                    None => Role::Root,
-                    Some(overlay) if overlay.is_root(key) => Role::Root,
-                    Some(_) if self.draining.contains_key(key) => Role::Draining,
-                    Some(overlay) if overlay.is_replica(key, self.config.redundancy) => {
-                        Role::Replica
-                    }
-                    Some(_) if self.dislodged.contains(key) => Role::Dislodged,
-                    // entries of no replica that aren't dislodged drain: reconciled after
-                    // every input (DHT-24)
-                    Some(_) => Role::Draining,
-                },
+                role: self.role(key),
                 elements: self.store.local_elements(key, now),
             })
             .collect()

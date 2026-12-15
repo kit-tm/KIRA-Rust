@@ -330,7 +330,7 @@ impl From<UnitStat> for ElementStat {
     }
 }
 
-/// Units of an entry selected for a Restore.
+/// Units of an entry selected for a sync.
 ///
 /// Single and Array entries have one unit, which is always selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1620,7 +1620,7 @@ mod tests {
         assert!(!stat.exists);
         assert_eq!(stat.lifetime, HOUR - Duration::from_secs(10));
 
-        // refreshes are relayed as digests
+        // refreshes are replicated as digests
         let refresh = owner.request(Target::Single, 2, StoreMode::Refresh);
         assert_eq!(
             replica.store_authoritative(refresh, later),

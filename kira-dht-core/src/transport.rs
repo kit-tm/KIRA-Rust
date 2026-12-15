@@ -36,7 +36,7 @@ use crate::{
 /// [Transport] encodes messages into datagrams the driver sends ([Transport::poll_datagram]).
 /// It keeps the requests waiting for a response by nonce. Incoming datagrams
 /// are handed to [Transport::receive], which returns either a request for the
-/// [DHT core](crate::node::Dht) or the response together with the purpose of its pending request.
+/// [DHT core](crate::dht::Dht) or the response together with the purpose of its pending request.
 /// A request without a response in time is sent again with a new nonce after a jittered
 /// pause, or given up ([Transport::handle_timeout]).
 ///

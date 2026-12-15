@@ -123,7 +123,7 @@ pub enum Role {
     Draining,
     /// No longer a replica of the key.
     ///
-    /// Deleted by the next periodic collect; until then never restored or used to answer
+    /// Deleted by the next periodic collect; until then never synced or used to answer
     /// a Fetch or Stat (DHT-17).
     Dislodged,
     /// Cached the entry (OFR-4).

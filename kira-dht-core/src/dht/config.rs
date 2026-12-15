@@ -21,7 +21,7 @@ pub struct Config {
     pub max_lifetime: Duration,
     /// Interval of refreshes of keep-alive entries.
     pub keepalive_interval: Duration,
-    /// Interval of periodic restores.
+    /// Interval of re-replication: every entry is synced at least once per interval.
     pub restore_interval: Duration,
     /// Interval of removing expired and dislodged entries.
     ///
@@ -48,7 +48,7 @@ pub struct Config {
     pub churn_alpha_up: f64,
     /// Weight of a window with less churn than the average (DHT-23).
     pub churn_alpha_down: f64,
-    /// Maximum delay of proactive restores due to churn (DHT-23).
+    /// Maximum delay of seeding and forwarding due to churn (DHT-23).
     pub max_churn_delay: Duration,
 }
 

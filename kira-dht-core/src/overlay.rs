@@ -160,7 +160,7 @@ impl Overlay {
         }
     }
 
-    /// The `k` closest contacts to `key`, closest first: the nodes a replica restores an
+    /// The `k` closest contacts to `key`, closest first: the nodes a replica syncs an
     /// entry at (DHT-14).
     ///
     /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).

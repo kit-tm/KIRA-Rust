@@ -1,21 +1,27 @@
-//! Keeping the entries at their replicas. The following tasks are done:
-//! * __Restores on churn__
-//! * __Periodic restores
-//! * __Expiry__: Every node deletes entries after the end of their lifetime,
-//!   including tombstones.
-//! * __Dislodgement__: A node deletes an entry once it is no replica of the
-//!   key anymore (DHT-17). The check runs with the periodic expiry, not on
-//!   every contact event, to avoid flapping.
+//! Keeping the entries at their replicas while nodes come and go (docs/dht-proto.md,
+//! Sections 12, 13 and 15):
+//!
+//! * __Seeding__ (reactive): the root gives an entry to a contact that appeared among
+//!   the replicas; to a closer one, it transfers the entry.
+//! * __Forwarding__ (reactive, delayed): a replica passes received values on towards the
+//!   root.
+//! * __Re-replication__ (periodic): replicas exchange digests of their entries; draining
+//!   entries get their confirmation this way after a failed transfer.
+//! * __Collect__ (periodic): expired entries and dislodged entries are deleted.
 
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    net::Ipv6Addr,
+    time::Duration,
+};
+
+use kira_r2kad::domain::NodeId;
 
 use super::{
     Dht,
-    Drain,
-    Draining,
-    FALLBACK_ATTEMPTS,
-    FORWARD_DELAY,
     Scheduled,
+    holding::Draining,
+    sync::SyncReason,
 };
 use crate::{
     key::KeyId,
@@ -23,21 +29,23 @@ use crate::{
         Contact,
         distance,
     },
+    rpc::Origin,
     store::Units,
     util::jitter,
 };
 
+/// Delay of forwarding received elements, jittered (DHT-22): the elements of a key that
+/// arrive in several datagrams are forwarded at once.
+pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
+
 impl Dht {
-    /// A valid contact appeared: the root of an entry restores it at the contact if the
+    /// A valid contact appeared: the root of an entry seeds it at the contact if the
     /// contact is among the *k* closest contacts to the key (DHT-13).
     ///
-    /// The restore is acknowledged and repeated, as the contact's DHT module may not be up
-    /// yet.
-    ///
-    /// Nodes that weren't root don't push entries to closer nodes. If the contact is
-    /// closer, it becomes root: the entry drains until the contact confirms that it holds
-    /// it (DHT-24).
-    pub(super) fn contact_appeared(&mut self, contact: &Contact) {
+    /// Nodes that weren't root don't push entries to appearing contacts. If the contact is
+    /// closer, it is the new root: this node transfers the entry and keeps it until the
+    /// contact confirms that it holds it (DHT-24).
+    pub(super) fn seed(&mut self, contact: &Contact) {
         let k = self.config.redundancy;
         let keys: Vec<(KeyId, bool)> = {
             let Some(overlay) = self.overlay.as_ref() else {
@@ -57,48 +65,111 @@ impl Dht {
                 .collect()
         };
         if !keys.is_empty() {
-            tracing::debug!(contact = %contact.id, entries = keys.len(), "Restoring at new contact");
+            tracing::debug!(contact = %contact.id, entries = keys.len(), "Seeding a new contact");
         }
-        for (key, handoff) in keys {
-            if handoff {
-                let draining = Draining {
-                    kind: Drain::HandOff,
-                    to: contact.address,
-                    fallback: false,
-                };
-                self.draining.insert(key, draining);
+        for (key, transfer) in keys {
+            if transfer {
+                self.start_transfer(key, contact.address);
             }
-            let task = Scheduled::Restore {
+            let task = Scheduled::Seed {
                 to: contact.address,
                 key,
-                handoff,
             };
             self.schedule(Duration::ZERO, task);
         }
     }
 
-    /// Restores every entry this node is a replica of at the other *k*−1 replicas, unless a
-    /// restore with the current revision was sent or received within the restore interval
-    /// (DHT-14). Digests first; values only as needed (DHT-15).
+    /// Runs a scheduled seeding of `key` at `to`: the transfer if `to` is the target of
+    /// the transfer of the entry.
+    pub(super) fn run_seed(&mut self, to: Ipv6Addr, key: KeyId) {
+        let reason = match self.draining(&key) {
+            Some(Draining::Transfer { target, .. }) if target == to => SyncReason::Transfer,
+            _ => SyncReason::Seeding,
+        };
+        self.sync_acknowledged(to, key, reason);
+    }
+
+    /// Forwards the `units` of `key` this node received from `from` after
+    /// `jitter(FORWARD_DELAY)` plus the churn delay (DHT-22).
     ///
-    /// Draining entries whose hand-off failed are restored regardless, and the closest
-    /// replica confirms that it holds them (DHT-24).
-    pub(super) fn periodic_restore(&mut self) {
-        self.settle_draining();
-        let fallbacks: Vec<KeyId> = self
-            .draining
-            .iter()
-            .filter(|(_, draining)| draining.fallback)
-            .map(|(key, _)| *key)
-            .collect();
+    /// The node that sent the entry may not know the root: otherwise the entry would wait
+    /// for the re-replication of a node that knows it, which the syncs of the sender keep
+    /// suppressing (DHT-14). Elements of the key received meanwhile join the forward.
+    pub(super) fn forward_received(&mut self, from: Origin, key: KeyId, units: &Units) {
+        let pending = self.scheduled.iter_mut().find_map(|(_, task)| match task {
+            Scheduled::Forward {
+                key: scheduled,
+                units,
+                from,
+            } if *scheduled == key => Some((units, from)),
+            _ => None,
+        });
+        if let Some((scheduled, senders)) = pending {
+            *scheduled = match (std::mem::replace(scheduled, Units::All), units) {
+                (Units::Pairs(mut pairs), Units::Pairs(more)) => {
+                    pairs.extend(more.iter().cloned());
+                    Units::Pairs(pairs)
+                }
+                _ => Units::All,
+            };
+            senders.insert(from.id);
+            return;
+        }
+        let delay = jitter(&mut self.rng, FORWARD_DELAY);
+        let task = Scheduled::Forward {
+            key,
+            units: units.clone(),
+            from: BTreeSet::from([from.id]),
+        };
+        self.schedule(delay, task);
+    }
+
+    /// Syncs the received `units` of `key` one-way at the contacts closer to the key and
+    /// the *k* closest contacts, except the senders `from`, if this node is a replica and
+    /// knows a closer node to the key (DHT-22).
+    ///
+    /// Nodes holding the revision pull nothing and stop the forwarding. A node that is no
+    /// replica of the key drains the entry instead (DHT-24).
+    pub(super) fn forward(&mut self, key: KeyId, units: &Units, from: &BTreeSet<NodeId>) {
+        let k = self.config.redundancy;
+        let targets: Vec<Ipv6Addr> = match &self.overlay {
+            Some(overlay) if overlay.next_hop(&key).is_none() => {
+                tracing::debug!(%key, "Not forwarding received elements: no closer node known");
+                return;
+            }
+            // it drains the entry instead (DHT-24)
+            Some(overlay) if !overlay.is_replica(&key, k) => return,
+            Some(overlay) => overlay
+                .forward_targets(&key, k)
+                .into_iter()
+                .filter(|contact| !from.contains(&contact.id))
+                .map(|contact| contact.address)
+                .collect(),
+            None => return,
+        };
+        tracing::debug!(%key, ?targets, "Forwarding received elements");
+        for target in targets {
+            self.sync_one_way(target, key, units);
+        }
+    }
+
+    /// Syncs every entry this node is a replica of at the other *k*−1 replicas with a
+    /// digest, unless a sync with the current revision was sent or received within the
+    /// restore interval (DHT-14).
+    ///
+    /// Draining entries whose confirmation falls back to re-replication are synced
+    /// regardless, and the closest contact confirms that it holds them (DHT-24).
+    pub(super) fn re_replicate(&mut self) {
+        self.settle_holding();
+        let fallbacks = self.draining_fallbacks();
         for key in &fallbacks {
-            self.restore_draining(*key);
+            self.sync_draining(*key);
         }
 
         let now = self.now;
         let interval = self.config.restore_interval;
         let k = self.config.redundancy;
-        let restores: Vec<(KeyId, Vec<std::net::Ipv6Addr>)> = {
+        let syncs: Vec<(KeyId, Vec<Ipv6Addr>)> = {
             let Some(overlay) = self.overlay.as_ref() else {
                 return;
             };
@@ -118,25 +189,26 @@ impl Dht {
                 .filter(|(_, replicas): &(KeyId, Vec<_>)| !replicas.is_empty())
                 .collect()
         };
-        for (key, replicas) in restores {
+        for (key, replicas) in syncs {
             self.store.mark_synced(&key, now);
             for replica in replicas {
-                self.restore(replica, key, &Units::All);
+                self.sync_one_way(replica, key, &Units::All);
             }
         }
     }
 
-    /// Restores the draining entry `key` at the *k* closest contacts to it with a digest;
-    /// the closest acknowledges it once it holds the entry, which ends the draining
+    /// Syncs the draining entry `key` with a digest at the *k* closest contacts to it; the
+    /// closest acknowledges it once it holds the entry, which confirms the draining
     /// (DHT-24).
     ///
-    /// A dislodged entry is only restored at the closest contact: this node is no replica.
-    pub(super) fn restore_draining(&mut self, key: KeyId) {
-        let n = match self.draining.get(&key).map(|draining| draining.kind) {
-            Some(Drain::Dislodge) => 1,
-            _ => self.config.redundancy,
+    /// A dislodged entry is only synced at the closest contact: this node is no replica.
+    pub(super) fn sync_draining(&mut self, key: KeyId) {
+        let n = match self.draining(&key) {
+            Some(Draining::Dislodge) => 1,
+            Some(Draining::Transfer { .. }) => self.config.redundancy,
+            None => return,
         };
-        let replicas: Vec<std::net::Ipv6Addr> = match self.overlay.as_ref() {
+        let replicas: Vec<Ipv6Addr> = match self.overlay.as_ref() {
             Some(overlay) => overlay
                 .closest(&key, n)
                 .into_iter()
@@ -148,93 +220,32 @@ impl Dht {
             return;
         };
         self.store.mark_synced(&key, self.now);
-        let chunks = self.restores(key, &Units::All, true, true);
-        self.request_restores(*closest, key, chunks, FALLBACK_ATTEMPTS, true);
+        self.sync_acknowledged(*closest, key, SyncReason::Fallback);
         for replica in others {
-            self.restore(*replica, key, &Units::All);
+            self.sync_one_way(*replica, key, &Units::All);
         }
     }
 
-    /// Removes expired entries (including tombstones) (DHT-16), and entries this node is
-    /// no replica of anymore once a closer node confirmed to hold them (dislodgement,
-    /// DHT-17). The other entries this node is no replica of start draining (DHT-24).
+    /// Removes expired entries (including tombstones) (DHT-16), and the dislodged entries:
+    /// those this node is no replica of and that a closer node confirmed to hold
+    /// (DHT-17).
     pub(super) fn collect(&mut self) {
         let now = self.now;
         let expired = self.store.collect(now);
-        self.reconcile_draining();
+        self.reconcile_holding();
 
-        let dislodged: Vec<KeyId> = self.dislodged.iter().copied().collect();
+        let dislodged = self.take_dislodged();
         for key in &dislodged {
             self.store.remove(key);
         }
-        self.dislodged.clear();
         if expired + dislodged.len() > 0 {
             tracing::debug!(
                 expired,
                 dislodged = dislodged.len(),
-                draining = self.draining.len(),
+                draining = self.draining_count(),
                 stored = self.store.len(),
                 "Collected entries"
             );
         }
-    }
-
-    /// Brings the entries this node is no replica of in line with DHT-24: every one that
-    /// a closer node hasn't confirmed to hold yet drains, whatever role this node had,
-    /// also an entry it just received. Draining ends as by [Dht::settle_draining].
-    pub(super) fn reconcile_draining(&mut self) {
-        self.settle_draining();
-        let undrained: Vec<KeyId> = match self.overlay.as_ref() {
-            Some(overlay) => self
-                .store
-                .entries(self.now)
-                .map(|(key, _)| *key)
-                .filter(|key| !self.draining.contains_key(key) && !self.dislodged.contains(key))
-                .filter(|key| !overlay.is_root(key))
-                .filter(|key| !overlay.is_replica(key, self.config.redundancy))
-                .collect(),
-            None => return,
-        };
-        for key in undrained {
-            self.start_draining(key);
-        }
-    }
-
-    /// Drains the entry `key` this node is no replica of: it keeps it until the closest
-    /// node it knows to the key confirmed that it holds it (DHT-17, DHT-24).
-    ///
-    /// The first acknowledged digest goes out after `jitter(FORWARD_DELAY)` plus the churn
-    /// delay, like a forward (DHT-22); the elements of the entry received meanwhile join it.
-    fn start_draining(&mut self, key: KeyId) {
-        let Some(closest) = self.overlay.as_ref().and_then(|overlay| {
-            overlay
-                .closest(&key, 1)
-                .first()
-                .map(|contact| contact.address)
-        }) else {
-            return;
-        };
-        let draining = Draining {
-            kind: Drain::Dislodge,
-            to: closest,
-            fallback: true,
-        };
-        self.draining.insert(key, draining);
-        let delay = jitter(&mut self.rng, FORWARD_DELAY);
-        self.schedule(delay, Scheduled::Drain { key });
-    }
-
-    /// Whether every entry this node is no replica of drains or was confirmed by a
-    /// closer node: no other entry becomes dislodged (DHT-24).
-    pub(super) fn roles_consistent(&self) -> bool {
-        let Some(overlay) = self.overlay.as_ref() else {
-            return true;
-        };
-        self.store.entries(self.now).all(|(key, _)| {
-            overlay.is_root(key)
-                || overlay.is_replica(key, self.config.redundancy)
-                || self.draining.contains_key(key)
-                || self.dislodged.contains(key)
-        })
     }
 }
