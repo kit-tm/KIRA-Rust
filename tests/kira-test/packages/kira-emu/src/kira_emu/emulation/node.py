@@ -29,6 +29,8 @@ from typing import Any, ClassVar, Literal
 from urllib.parse import urlencode
 
 import dns.edns
+import dns.exception
+import dns.message
 import dns.name
 import dns.query
 import dns.rcode
@@ -97,13 +99,16 @@ class KIRANodeApi:
         params: dict[str, str] | None = None,
         post: bool = False,
         port: int = 8081,
+        timeout: float = 120,
     ) -> dict | None:
         """Calls the REST API of kellyd and returns the decoded JSON response."""
         url = f"localhost:{port}/kelly/{path}"
         if params:
             url += "?" + urlencode(params)
         method = "-X POST " if post else ""
-        p = self.node.exec(f"curl -sf --max-time 120 {method}'{url}'", logfile=PIPE)
+        p = self.node.exec(
+            f"curl -sf --max-time {timeout} {method}'{url}'", logfile=PIPE
+        )
         stdout, _ = p.communicate()
         if p.returncode != 0:
             return None
@@ -130,6 +135,10 @@ class KIRANodeApi:
 
     def kelly_topology(self) -> dict | None:
         return self.kelly("topology")
+
+    def kelly_is_up(self) -> bool:
+        """Returns if kellyd answers on its REST API."""
+        return self.kelly("stats", timeout=1) is not None
 
 
 type EntryType = Literal["single", "array", "dictionary"]
@@ -900,6 +909,19 @@ class KIRANode(Namespace):
 
     def is_down(self) -> bool:
         return not self.is_up()
+
+    def dns_is_up(self) -> bool:
+        """Returns if kira-dns answers the SOA query of its zone at `[::1]:53`."""
+        query = dns.message.make_query(self.dns_zone, "SOA")
+        # the socket stays in the namespace it was created in
+        with self.entered():
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        with sock:
+            try:
+                response = dns.query.udp(query, "::1", timeout=1, sock=sock)
+            except (dns.exception.Timeout, OSError):
+                return False
+        return response.rcode() == dns.rcode.NOERROR
 
     def ping(
         self,

@@ -118,6 +118,9 @@ pub enum Role {
     Root,
     /// One of the replicas of the key.
     Replica,
+    /// Was root of the key; holds the entry until the new root confirmed that it holds
+    /// it (DHT-24).
+    Draining,
     /// No longer a replica of the key.
     ///
     /// Deleted by the next periodic collect; until then never restored or used to answer

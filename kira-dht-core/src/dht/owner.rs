@@ -723,10 +723,14 @@ impl Dht {
                     // without kirad, this node is the root of every key (DHT-21)
                     None => Role::Root,
                     Some(overlay) if overlay.is_root(key) => Role::Root,
+                    Some(_) if self.draining.contains_key(key) => Role::Draining,
                     Some(overlay) if overlay.is_replica(key, self.config.redundancy) => {
                         Role::Replica
                     }
-                    Some(_) => Role::Dislodged,
+                    Some(_) if self.dislodged.contains(key) => Role::Dislodged,
+                    // entries of no replica that aren't dislodged drain: reconciled after
+                    // every input (DHT-24)
+                    Some(_) => Role::Draining,
                 },
                 elements: self.store.local_elements(key, now),
             })

@@ -29,8 +29,9 @@ const LIFETIME: Duration = Duration::from_secs(60 * 60);
 const RENEW: Duration = Duration::from_secs(10 * 60);
 /// Interval of asking kirad for the NodeID and NodeIP of this node.
 const POLL: Duration = Duration::from_secs(10);
-/// Interval of asking kirad while the NodeID and NodeIP are unknown, e.g. on startup.
-const POLL_UNKNOWN: Duration = Duration::from_secs(2);
+/// Delay before asking kirad again after it failed; doubled up to [MAX_RECONNECT_DELAY].
+const MIN_RECONNECT_DELAY: Duration = Duration::from_millis(500);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// Timeout of a request to kirad.
 const KIRAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout of registering or removing a name.
@@ -44,31 +45,35 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 pub async fn maintain(store: &impl NameStore, kirad: &str, identity: &Identity, names: &[String]) {
     let mut next = Instant::now();
     let mut retry = MIN_RETRY;
-    let mut warned = false;
+    let mut reconnect = MIN_RECONNECT_DELAY;
     loop {
-        match node(kirad).await {
-            Ok(node) if identity.get() != Some(node) => {
-                if let Some(previous) = identity.get() {
-                    tracing::warn!(
-                        previous = %previous.id,
-                        node_id = %node.id,
-                        address = %node.address,
-                        "NodeID or NodeIP of this node changed"
-                    );
-                    withdraw(store, previous, names).await;
-                } else {
-                    tracing::info!(node_id = %node.id, address = %node.address, "This node");
+        let poll = match node(kirad).await {
+            Ok(node) => {
+                if identity.get() != Some(node) {
+                    if let Some(previous) = identity.get() {
+                        tracing::warn!(
+                            previous = %previous.id,
+                            node_id = %node.id,
+                            address = %node.address,
+                            "NodeID or NodeIP of this node changed"
+                        );
+                        withdraw(store, previous, names).await;
+                    } else {
+                        tracing::info!(node_id = %node.id, address = %node.address, "This node");
+                    }
+                    identity.set(Some(node));
+                    next = Instant::now();
                 }
-                identity.set(Some(node));
-                next = Instant::now();
+                reconnect = MIN_RECONNECT_DELAY;
+                POLL
             }
-            Ok(_) => {}
-            Err(e) if identity.get().is_none() && !warned => {
-                tracing::warn!(address = kirad, error = %e, "Asking kirad for this node failed, retrying");
-                warned = true;
+            Err(e) => {
+                tracing::warn!(address = kirad, error = %e, retry_in = ?reconnect, "Asking kirad for this node failed");
+                let delay = reconnect;
+                reconnect = (reconnect * 2).min(MAX_RECONNECT_DELAY);
+                delay
             }
-            Err(e) => tracing::debug!(address = kirad, error = %e, "Asking kirad failed"),
-        }
+        };
 
         if let Some(node) = identity.get()
             && next <= Instant::now()
@@ -85,9 +90,10 @@ pub async fn maintain(store: &impl NameStore, kirad: &str, identity: &Identity, 
             }
         }
 
+        // renewals don't wait for kirad
         let wait = match identity.get() {
-            Some(_) => next.saturating_duration_since(Instant::now()).min(POLL),
-            None => POLL_UNKNOWN,
+            Some(_) => poll.min(next.saturating_duration_since(Instant::now())),
+            None => poll,
         };
         tokio::time::sleep(wait).await;
     }

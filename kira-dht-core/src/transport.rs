@@ -102,6 +102,35 @@ impl<P> Transport<P> {
                 to,
                 body,
                 retries: attempts.saturating_sub(1),
+                timeout: self.timeout,
+                deadline: now,
+                purpose,
+            },
+            now,
+        )
+        .map_err(|(_, e)| e)
+    }
+
+    /// Sends a request once and waits `wait` for its response.
+    ///
+    /// Its response is returned by [Transport::receive] with `purpose`, its timeout by
+    /// [Transport::handle_timeout]. The caller decides about further attempts.
+    ///
+    /// Fails right away if the request can't be encoded.
+    pub fn request_within(
+        &mut self,
+        to: Ipv6Addr,
+        body: Body,
+        wait: Duration,
+        purpose: P,
+        now: Instant,
+    ) -> Result<(), RpcFailure> {
+        self.dispatch(
+            Pending {
+                to,
+                body,
+                retries: 0,
+                timeout: wait,
                 deadline: now,
                 purpose,
             },
@@ -122,7 +151,7 @@ impl<P> Transport<P> {
         if let Err(e) = self.send(pending.to, &message) {
             return Err((pending.purpose, e));
         }
-        pending.deadline = now + self.timeout;
+        pending.deadline = now + pending.timeout;
         self.pending.insert(nonce, pending);
         Ok(())
     }
@@ -209,6 +238,8 @@ struct Pending<P> {
     body: Body,
     /// Attempts left after the current one.
     retries: usize,
+    /// How long each attempt waits for the response.
+    timeout: Duration,
     /// When the request times out, or when it is sent again.
     deadline: Instant,
     purpose: P,
@@ -321,6 +352,24 @@ mod tests {
         // three timeouts and two pauses of 0.5–1.5 timeouts
         assert!(now - start >= TIMEOUT * 4 && now - start <= TIMEOUT * 6);
         assert_eq!(pending(&transport), 0);
+        assert_eq!(transport.poll_timeout(), None);
+    }
+
+    #[test]
+    fn request_within_waits_its_own_time_once() {
+        let start = Instant::now();
+        let mut transport = Transport::new(TIMEOUT, 1);
+        let wait = Duration::from_secs(3);
+        transport
+            .request_within(B, request(), wait, "restore", start)
+            .unwrap();
+        assert_eq!(sent(&mut transport).len(), 1);
+        assert_eq!(transport.poll_timeout(), Some(start + wait));
+        assert_eq!(
+            transport.handle_timeout(start + wait),
+            vec![("restore", RpcFailure::Timeout)]
+        );
+        assert!(sent(&mut transport).is_empty());
         assert_eq!(transport.poll_timeout(), None);
     }
 

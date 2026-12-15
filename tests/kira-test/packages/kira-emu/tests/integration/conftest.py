@@ -4,10 +4,13 @@ import random
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from kira_common.paths import REPO_ROOT
+from kira_emu import requirements
 from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
 
@@ -149,6 +152,19 @@ def kira_topo(request) -> Path:
     return request.param
 
 
+@pytest.fixture(scope="session", autouse=True)
+def system_requirements():
+    """Stops the session before the first test if the host misses programs or kernel
+    support the emulation needs, which would make the tests fail like bugs of KIRA.
+    """
+    problems = requirements.missing()
+    if problems:
+        pytest.exit(
+            "the host can't run the emulation:\n  " + "\n  ".join(problems),
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
+
+
 @pytest.fixture(autouse=True)
 def kira_logs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv(KIRANode.ENV_LOG_PATH, str(tmp_path / "log"))
@@ -167,11 +183,18 @@ def stop_daemons():
 class ConnectivityHelpers:
     PING_SWEEP_MAX_PAIRS = PING_SWEEP_MAX_PAIRS
     TRACEROUTE_SWEEP_MAX_PAIRS = TRACEROUTE_SWEEP_MAX_PAIRS
+    # the services `checkup_timeout` checks, by whether they answer on a node
+    SERVICES: ClassVar[dict[str, Callable[[KIRANode], bool]]] = {
+        "kirad": KIRANode.is_up,
+        "kira-dht": lambda node: node.dht.is_up(),
+        "kira-dns": KIRANode.dns_is_up,
+        "kellyd": lambda node: node.api.kelly_is_up(),
+    }
 
     def __init__(self, subtests):
         self.subtests = subtests
 
-    def retry_sweep(  # noqa: PLR0912, PLR0917
+    def retry_sweep(  # noqa: PLR0917
         self,
         test,
         check_func,
@@ -212,22 +235,74 @@ class ConnectivityHelpers:
         if max_pairs is not None and len(pairs) > max_pairs:
             logger.info(f"{test_msg}: checking {max_pairs} of {len(pairs)} node pairs")
             pairs = random.sample(pairs, max_pairs)
-        pending = list(pairs)
 
+        def report(pair, success):
+            src, dst = pair
+            with self.subtests.test(msg=test_msg, src=str(src), dst=str(dst)):
+                if verbose_traceroute_on_fail and not success:
+                    test.traceroute(src, dst, verbose=True)
+                assert success, (
+                    f"{fail_msg} {src} -> {dst} failed after {max_attempts} attempts"
+                )
+
+        return self._retry(
+            pairs,
+            lambda pair: check_func(*pair),
+            report,
+            test_msg=test_msg,
+            max_attempts=max_attempts,
+            cool_down=cool_down,
+            gate=gate,
+        )
+
+    def checkup_timeout(self, test, service, timeout=1, gate=True):
+        """Checks that `service` came up on every node within about `timeout` seconds.
+
+        `service` is one of `SERVICES`. Each one presumes the services it depends on
+        are up, so check those first: kirad before kira-dht and kellyd, kira-dht before
+        kira-dns. Sweeps the nodes 3 times, a third of `timeout` apart.
+        """
+        check = self.SERVICES[service]
+        attempts = 3
+
+        def report(node, success):
+            with self.subtests.test(msg=f"checkup {service}", n=str(node)):
+                assert success, (
+                    f"{service} of {node} failed to come up within {timeout} s"
+                )
+
+        return self._retry(
+            list(test.topology.nodes),
+            check,
+            report,
+            test_msg=f"checkup {service}",
+            max_attempts=attempts,
+            cool_down=timeout / attempts,
+            gate=gate,
+        )
+
+    def _retry(  # noqa: PLR0913
+        self, items, check, report, *, test_msg, max_attempts, cool_down, gate
+    ):
+        """Checks every item, retrying the failed ones up to `max_attempts` times in
+        passes `cool_down` seconds apart; then reports each item. Returns the failed
+        items; with `gate`, fails the test if any is left.
+        """
+        pending = list(items)
         for attempt in range(max_attempts):
             logger.debug(
                 f"\n--- {test_msg.upper()} "
                 f"Sweep Attempt {attempt + 1}/{max_attempts} ---"
             )
             next_pending = []
-            for src, dst in pending:
-                if check_func(src, dst):
+            for item in pending:
+                if check(item):
                     logger.debug(
-                        f"  [SUCCESS] {src} -> {dst} passed on attempt {attempt + 1}",
+                        f"  [SUCCESS] {item} passed on attempt {attempt + 1}",
                     )
                     continue
-                logger.debug(f"  [FAILED]  {src} -> {dst} failed, will retry")
-                next_pending.append((src, dst))
+                logger.debug(f"  [FAILED]  {item} failed, will retry")
+                next_pending.append(item)
 
             pending = next_pending
             if not pending:
@@ -239,39 +314,13 @@ class ConnectivityHelpers:
                 time.sleep(cool_down)
 
         logger.debug(f"\n--- Finalizing {test_msg} Subtest Reports ---")
-        for src, dst in pairs:
-            with self.subtests.test(msg=test_msg, src=str(src), dst=str(dst)):
-                success = (src, dst) not in pending
-                if verbose_traceroute_on_fail and not success:
-                    test.traceroute(src, dst, verbose=True)
-                assert success, (
-                    f"{fail_msg} {src} -> {dst} failed after {max_attempts} attempts"
-                )
+        for item in items:
+            report(item, item not in pending)
 
         if gate:
-            assert not pending, "Gated retry sweep should not fail on subtests"
+            assert not pending, f"{test_msg}: {len(pending)} checks failed"
 
         return pending
-
-    def checkup_timeout(self, test, timeout=1, gate=True):
-        failed = False
-        up_timeout = time.time() + timeout
-
-        def is_up(n) -> bool:
-            # with a DHT, its module has to be up, too
-            return n.is_up() and (test.dht_binary is None or n.dht.is_up())
-
-        for n in test.topology.nodes:
-            with self.subtests.test(msg="checkup", n=str(n)):
-                while not is_up(n):
-                    if time.time() > up_timeout:
-                        failed = True
-                        break
-                    time.sleep(0.05)
-                assert is_up(n), f"Node {n} failed to come up within {timeout} second"
-
-        if gate:
-            assert not failed, "All nodes have to be up"
 
     def converge(self, test, samples=60, timeout=60.0) -> bool:
         """Waits until pings between random node pairs of the same component succeed.

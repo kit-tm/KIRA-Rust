@@ -115,7 +115,7 @@ def test_kbr_delivers_to_key_owner(  # noqa: PLR0914
     kirad_binary, kira_topo, conn_helpers, subtests, tmp_path
 ):
     test = KIRATest[str](kira_topo, kirad_binary=kirad_binary)
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
     if not conn_helpers.converge(test):
         # KeLLy and key-based routing presume converged routing tables
         pytest.skip("KIRA's routing did not converge")
@@ -197,7 +197,7 @@ def _key_routes(node: KIRANode) -> list[dict]:
 
 def test_no_key_routing_installs_no_key_routes(kirad, kira_topo, conn_helpers):
     test = KIRATest[str](kira_topo, kirad_binary=kirad, key_routing=False)
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
     if not conn_helpers.converge(test):
         pytest.skip("KIRA's routing did not converge")
     for node in test.topology.nodes:
@@ -211,7 +211,7 @@ def test_kellyd_enables_key_routing(kirad, kellyd, kira_topo, conn_helpers):
         kira_topo, kirad_binary=kirad, kellyd_binary=kellyd, key_routing=False
     )
     assert test.key_routing
-    conn_helpers.checkup_timeout(test, timeout=1)
+    conn_helpers.checkup_timeout(test, "kirad", timeout=1)
     if not conn_helpers.converge(test):
         pytest.skip("KIRA's routing did not converge")
     # every node owns some keys at least: its own NodeID

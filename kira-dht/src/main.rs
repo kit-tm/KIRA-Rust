@@ -63,9 +63,15 @@ struct Args {
     #[arg(long, env = "KIRA_DHT_SECRET_FILE")]
     secret_file: Option<PathBuf>,
 
+    /// Bucket size of kirad.
+    #[arg(long, env = "KIRA_DHT_BUCKET_SIZE", default_value_t = Config::default().bucket_size)]
+    bucket_size: usize,
+
     /// Redundancy factor k: number of replicas storing an entry, excluding the root.
-    #[arg(long, env = "KIRA_DHT_REDUNDANCY", default_value_t = Config::default().redundancy)]
-    redundancy: usize,
+    ///
+    /// Defaults to half the bucket size, at least 3.
+    #[arg(long, env = "KIRA_DHT_REDUNDANCY")]
+    redundancy: Option<usize>,
 
     /// Lifetime of entries whose put requests none, in seconds.
     #[arg(long, env = "KIRA_DHT_DEFAULT_LIFETIME", default_value_t = Config::default().default_lifetime.as_secs())]
@@ -95,7 +101,11 @@ struct Args {
 impl Args {
     fn config(&self) -> Config {
         Config {
-            redundancy: self.redundancy.max(1),
+            bucket_size: self.bucket_size.max(1),
+            redundancy: self
+                .redundancy
+                .unwrap_or_else(|| Config::redundancy_for(self.bucket_size))
+                .max(1),
             default_lifetime: Duration::from_secs(self.default_lifetime),
             max_lifetime: Duration::from_secs(self.max_lifetime),
             keepalive_interval: Duration::from_secs(self.keepalive_interval),

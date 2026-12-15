@@ -99,6 +99,11 @@ impl Overlay {
         new.then(|| &self.contacts[&id])
     }
 
+    /// Whether `id` is a valid contact.
+    pub fn contains(&self, id: &NodeId) -> bool {
+        self.contacts.contains_key(id)
+    }
+
     /// Up to `n` valid contacts strictly ordered by XOR distance to `key`.
     pub fn closest(&self, key: &NodeId, n: usize) -> Vec<&Contact> {
         let mut contacts: Vec<&Contact> = self.contacts.values().collect();
@@ -164,6 +169,18 @@ impl Overlay {
             return Vec::new();
         }
         self.closest(key, k)
+    }
+
+    /// The contacts closer to `key` than this node and the `k` closest contacts to `key`,
+    /// closest first: the nodes a replica forwards received elements to (DHT-22).
+    ///
+    /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).
+    pub fn forward_targets(&self, key: &NodeId, k: usize) -> Vec<&Contact> {
+        if !self.is_replica(key, k) {
+            return Vec::new();
+        }
+        let closer = self.closer_than(key, &self.local.id);
+        self.closest(key, closer.max(k))
     }
 }
 
