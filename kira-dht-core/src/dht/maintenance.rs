@@ -14,6 +14,7 @@ use super::{
     Drain,
     Draining,
     FALLBACK_ATTEMPTS,
+    FORWARD_DELAY,
     Scheduled,
 };
 use crate::{
@@ -23,6 +24,7 @@ use crate::{
         distance,
     },
     store::Units,
+    util::jitter,
 };
 
 impl Dht {
@@ -159,39 +161,51 @@ impl Dht {
     pub(super) fn collect(&mut self) {
         let now = self.now;
         let expired = self.store.collect(now);
-        self.settle_draining();
+        self.reconcile_draining();
 
-        let Some(overlay) = self.overlay.as_ref() else {
-            return;
-        };
-        let (dislodged, undrained): (Vec<KeyId>, Vec<KeyId>) = self
-            .store
-            .entries(now)
-            .map(|(key, _)| *key)
-            .filter(|key| !self.draining.contains_key(key))
-            .filter(|key| !overlay.is_replica(key, self.config.redundancy))
-            .partition(|key| self.dislodged.contains(key));
+        let dislodged: Vec<KeyId> = self.dislodged.iter().copied().collect();
         for key in &dislodged {
             self.store.remove(key);
-            self.dislodged.remove(key);
         }
-        for key in &undrained {
-            self.drain_dislodged(*key);
-        }
-        if expired + dislodged.len() + undrained.len() > 0 {
+        self.dislodged.clear();
+        if expired + dislodged.len() > 0 {
             tracing::debug!(
                 expired,
                 dislodged = dislodged.len(),
-                draining = undrained.len(),
+                draining = self.draining.len(),
                 stored = self.store.len(),
                 "Collected entries"
             );
         }
     }
 
+    /// Brings the entries this node is no replica of in line with DHT-24: every one that
+    /// a closer node hasn't confirmed to hold yet drains, whatever role this node had,
+    /// also an entry it just received. Draining ends as by [Dht::settle_draining].
+    pub(super) fn reconcile_draining(&mut self) {
+        self.settle_draining();
+        let undrained: Vec<KeyId> = match self.overlay.as_ref() {
+            Some(overlay) => self
+                .store
+                .entries(self.now)
+                .map(|(key, _)| *key)
+                .filter(|key| !self.draining.contains_key(key) && !self.dislodged.contains(key))
+                .filter(|key| !overlay.is_root(key))
+                .filter(|key| !overlay.is_replica(key, self.config.redundancy))
+                .collect(),
+            None => return,
+        };
+        for key in undrained {
+            self.start_draining(key);
+        }
+    }
+
     /// Drains the entry `key` this node is no replica of: it keeps it until the closest
     /// node it knows to the key confirmed that it holds it (DHT-17, DHT-24).
-    pub(super) fn drain_dislodged(&mut self, key: KeyId) {
+    ///
+    /// The first acknowledged digest goes out after `jitter(FORWARD_DELAY)` plus the churn
+    /// delay, like a forward (DHT-22); the elements of the entry received meanwhile join it.
+    fn start_draining(&mut self, key: KeyId) {
         let Some(closest) = self.overlay.as_ref().and_then(|overlay| {
             overlay
                 .closest(&key, 1)
@@ -206,6 +220,21 @@ impl Dht {
             fallback: true,
         };
         self.draining.insert(key, draining);
-        self.restore_draining(key);
+        let delay = jitter(&mut self.rng, FORWARD_DELAY);
+        self.schedule(delay, Scheduled::Drain { key });
+    }
+
+    /// Whether every entry this node is no replica of drains or was confirmed by a
+    /// closer node: no other entry becomes dislodged (DHT-24).
+    pub(super) fn roles_consistent(&self) -> bool {
+        let Some(overlay) = self.overlay.as_ref() else {
+            return true;
+        };
+        self.store.entries(self.now).all(|(key, _)| {
+            overlay.is_root(key)
+                || overlay.is_replica(key, self.config.redundancy)
+                || self.draining.contains_key(key)
+                || self.dislodged.contains(key)
+        })
     }
 }

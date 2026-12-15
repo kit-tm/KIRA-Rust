@@ -727,7 +727,10 @@ impl Dht {
                     Some(overlay) if overlay.is_replica(key, self.config.redundancy) => {
                         Role::Replica
                     }
-                    Some(_) => Role::Dislodged,
+                    Some(_) if self.dislodged.contains(key) => Role::Dislodged,
+                    // entries of no replica that aren't dislodged drain: reconciled after
+                    // every input (DHT-24)
+                    Some(_) => Role::Draining,
                 },
                 elements: self.store.local_elements(key, now),
             })

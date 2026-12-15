@@ -71,8 +71,8 @@ or a node that is no replica of the key anymore.
 ### Dislodged Node
 
 A node that holds an entry but is no replica of its key ([DHT-17](#dht-17-dislodgement)),
-and doesn't drain it: the closest node it knows confirmed that it holds the entry, or the
-node didn't start to drain it yet.
+after it drained the entry: the closest node it knows confirmed that it holds the entry.
+An entry is dislodged only after draining, whatever the node's role was before.
 
 ### Cache Node
 
@@ -485,10 +485,13 @@ it MUST NOT delete it as dislodged ([DHT-17](#dht-17-dislodgement)) before, as i
 It drains an entry
 
 * as root that hands it off to a closer contact C ([DHT-13](#dht-13-proactive-restore)), with the values; and
-* as dislodged node, found by the periodic expiry ([DHT-16](#dht-16-expiry)) or when it received the entry
-  ([DHT-22](#dht-22-forwarding-restore)): it sends an acknowledged digest
-  only to the closest contact it knows to the key, with every periodic restore ([DHT-14](#dht-14-periodic-restore)),
-  which acknowledges it once it holds the entry ([DHT-15](#dht-15-digest-restore)).
+* as soon as it holds an entry it is neither root nor replica of, whatever its role was before:
+  when its contacts change, or when it receives the entry, e.g. from a node that took it for the root
+  ([DHT-22](#dht-22-forwarding-restore)).
+  It sends an acknowledged digest only to the closest contact it knows to the key,
+  after a delay like a forward and again with every periodic restore ([DHT-14](#dht-14-periodic-restore));
+  the contact acknowledges it once it holds the entry ([DHT-15](#dht-15-digest-restore)).
+  A dislodged entry that receives values again drains again, as they may be newer.
 
 The draining ends as follows:
 
@@ -515,7 +518,8 @@ Cleanup runs periodically with jitter.
 A node that is no replica of the key of an entry anymore (dislodged) drains it first
 ([DHT-24](#dht-24-draining)): it deletes it only once the closest node it knows confirmed that it holds it,
 as it may hold the only copy, e.g. after receiving it from a node that didn't know the root.
-The check runs with the periodic expiry ([DHT-16](#dht-16-expiry)), not on every contact event, to avoid flapping.
+The deletion runs with the periodic expiry ([DHT-16](#dht-16-expiry)), not on every contact event, to avoid flapping;
+a node that is a replica again before the closest node confirmed stops draining.
 Apart from draining, it MUST NOT restore a dislodged entry ([DHT-14](#dht-14-periodic-restore)).
 As nothing keeps it up to date, it MUST NOT answer a `Fetch` or `Stat` with it
 ([DHT-6](#dht-6-per-hop-entry-lookup)); it forwards them instead.

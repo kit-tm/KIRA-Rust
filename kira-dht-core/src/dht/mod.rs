@@ -171,6 +171,9 @@ enum Scheduled {
         key: KeyId,
         handoff: bool,
     },
+    /// The acknowledged digest of the draining entry `key` at the closest contact
+    /// (DHT-24).
+    Drain { key: KeyId },
     /// A one-way Restore of the `units` of `key` this node received from the nodes `from`
     /// at its closer contacts (DHT-22).
     Forward {
@@ -352,6 +355,11 @@ impl Dht {
             Input::Datagram(datagram) => self.receive(&datagram),
             Input::Kira(event) => self.kira(event),
         }
+        self.reconcile_draining();
+        debug_assert!(
+            self.roles_consistent(),
+            "an entry is dislodged without draining"
+        );
     }
 
     /// Handles the timeouts due by `now`.
@@ -479,6 +487,11 @@ impl Dht {
         match task {
             Scheduled::Restore { to, key, handoff } => self.restore_acknowledged(to, key, handoff),
             Scheduled::Forward { key, units, from } => self.forward(key, &units, &from),
+            Scheduled::Drain { key } => {
+                if self.draining.contains_key(&key) {
+                    self.restore_draining(key);
+                }
+            }
         }
     }
 
@@ -752,6 +765,7 @@ impl Dht {
             (None, None) => {}
         }
         if let Some(units) = received {
+            self.dislodged.remove(&request.key);
             self.forward_received(request.origin, request.key, &units);
         }
     }
@@ -848,8 +862,12 @@ impl Dht {
                 .store(request, self.config.max_lifetime, self.now)
                 .map(|_| ())
         };
-        if let Err(e) = result {
-            tracing::debug!(%key, authoritative, error = ?e, "Relayed store not applied");
+        match result {
+            // a newer revision may reach a dislodged entry: it drains again (DHT-24)
+            Ok(()) => {
+                self.dislodged.remove(&key);
+            }
+            Err(e) => tracing::debug!(%key, authoritative, error = ?e, "Relayed store not applied"),
         }
     }
 
@@ -901,13 +919,8 @@ impl Dht {
                 tracing::debug!(%key, "Not forwarding received elements: no closer node known");
                 return;
             }
-            Some(overlay) if !overlay.is_replica(&key, k) => {
-                if !self.draining.contains_key(&key) {
-                    tracing::debug!(%key, "Draining received elements: no replica");
-                    self.drain_dislodged(key);
-                }
-                return;
-            }
+            // it drains the entry instead (DHT-24)
+            Some(overlay) if !overlay.is_replica(&key, k) => return,
             Some(overlay) => overlay
                 .forward_targets(&key, k)
                 .into_iter()
@@ -1174,6 +1187,7 @@ impl Dht {
         };
         let authoritative = self.is_authoritative(&key, &from.id);
         self.store.restore(key, entry, authoritative, self.now);
+        self.dislodged.remove(&key);
         let units = if received.is_empty() {
             Units::All
         } else {

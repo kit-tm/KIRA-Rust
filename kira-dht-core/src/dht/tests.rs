@@ -820,11 +820,14 @@ fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
     sim.spawn(1, &config);
     hand_off_from_128(&mut sim, &config);
     assert!(sim.holds(1, KEY));
-    // 1 isn't among the 3 closest contacts of 128
-    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+    // 1 confirmed the hand-off while 128 still knew only 1; it isn't among the 3 closest
+    // contacts of 128 now, so 128 drains the entry again before it is dislodged
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
 
     let sent = sim.sent_by(128);
-    sim.advance(Duration::from_secs(300));
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+    sim.advance(Duration::from_secs(290));
     assert!(!sim.holds(128, KEY));
     for neighbor in [129, 130, 131] {
         assert!(!sim.holds(neighbor, KEY));
@@ -861,9 +864,11 @@ fn received_entries_of_no_replica_drain_to_the_root() {
             address: address(32),
         }),
     );
-    // 32 hands the entry off to 16, which it takes for the new root
+    // 32 hands the entry off to 16, which it takes for the new root; 16 drains it on
+    // receipt, it never was root or replica
     sim.knows(32, &[16]);
     assert!(sim.holds(16, KEY));
+    assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
     sim.set_down(1, false);
     assert!(!sim.holds(1, KEY));
 
@@ -1012,7 +1017,11 @@ fn dislodged_entries_answer_no_fetches() {
     sim.spawn(200, &config);
     sim.knows(200, &[128]);
 
-    // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131)
+    // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131): it drains the
+    // entry until 1 confirmed to hold the key (DHT-24), then it is dislodged
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
+    sim.advance(Duration::from_secs(10));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
     assert!(sim.holds(128, KEY));
     assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
@@ -1561,6 +1570,7 @@ fn dislodged_entries_drain_back_to_replica() {
         sim.spawn(id, &config);
     }
     sim.knows(16, &[17, 18, 19]);
+    assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
     sim.advance(Duration::from_secs(200));
     assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
 
@@ -1571,4 +1581,31 @@ fn dislodged_entries_drain_back_to_replica() {
     assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
     sim.advance(Duration::from_secs(200));
     assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
+}
+
+/// A dislodged entry that receives values again drains again before it is dislodged,
+/// as they may be newer than what the closest node confirmed (DHT-24).
+#[test]
+fn dislodged_entries_receiving_values_drain_again() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        collect_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.spawn(1, &config);
+    hand_off_from_128(&mut sim, &config);
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+
+    // 1 restores the values at 128
+    sim.knows(1, &[128]);
+    let dht = sim.nodes.get_mut(&address(1)).expect("running");
+    dht.restore_acknowledged(address(128), NodeId::from(KEY), false);
+    sim.take_outputs(address(1));
+    sim.settle();
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
 }
