@@ -138,6 +138,8 @@ pub async fn run(
     let mut responders: HashMap<RequestId, oneshot::Sender<Response>> = HashMap::new();
     let mut next_id = 0;
     let mut buffer = vec![0; MAX_DATAGRAM];
+    // a closed channel is ready at once, so polling it again would spin
+    let mut kirad_events = true;
 
     loop {
         while let Some(output) = dht.poll_output() {
@@ -167,9 +169,10 @@ pub async fn run(
                 Ok(recv_len) => dht.handle_input(Input::Datagram(buffer[..recv_len].to_vec()), now()),
                 Err(e) => tracing::warn!(error = %e, "Receiving datagram failed"),
             },
-            event = kira.recv() => {
+            event = kira.recv(), if kirad_events => {
                 let Some(event) = event else {
                     tracing::warn!("Indefinite isolation: kirad events ended");
+                    kirad_events = false;
                     continue
                 };
                 dht.handle_input(Input::Kira(event), now())
