@@ -10,6 +10,7 @@ from typing import ClassVar
 
 import pytest
 from kira_common.paths import REPO_ROOT
+from kira_emu import requirements
 from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
 
@@ -149,6 +150,19 @@ def kellyd(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="session", params=_topo_files(), ids=lambda p: p.name)
 def kira_topo(request) -> Path:
     return request.param
+
+
+@pytest.fixture(scope="session", autouse=True)
+def system_requirements():
+    """Stops the session before the first test if the host misses programs or kernel
+    support the emulation needs, which would make the tests fail like bugs of KIRA.
+    """
+    problems = requirements.missing()
+    if problems:
+        pytest.exit(
+            "the host can't run the emulation:\n  " + "\n  ".join(problems),
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
 
 
 @pytest.fixture(autouse=True)

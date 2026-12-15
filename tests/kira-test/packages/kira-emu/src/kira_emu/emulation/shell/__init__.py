@@ -17,6 +17,7 @@ from kira_common.domain import (
 )
 from kira_common.paths import REPO_ROOT
 
+from kira_emu import requirements
 from kira_emu.unshare import probe_netns_cap, unshare_emulation
 
 if TYPE_CHECKING:
@@ -253,6 +254,8 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         graph = nx.readwrite.read_gml(args.test_gml)
 
     cluster = cluster_from_args(parser, args, graph)
+    for problem in requirements.missing(cluster=cluster is not None):
+        logger.warning(problem)
 
     if cluster is not None:
         # the VXLAN tunnels need the network of the host
