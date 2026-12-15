@@ -1158,9 +1158,10 @@ fn large_proactive_restores_are_sent_in_chunks() {
         sim.knows(id, &[1]);
     }
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
-    // one acknowledgement per chunk and no Pull; the received pairs are forwarded to
-    // the other two of the k closest (DHT-22)
-    assert_eq!(sim.sent_by(1), 4 + 4 * 2);
+    // one acknowledgement per chunk and no Pull; as root, 1 knows no closer node and
+    // doesn't forward the received pairs (DHT-22)
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.sent_by(1), 4);
 }
 
 /// The values of a large Dictionary don't fit into one Pulled response: the receiver of
@@ -1286,6 +1287,10 @@ fn received_entries_reach_the_root_behind_the_sender() {
     sim.knows(8, &[2]);
     sim.knows(2, &[8]);
     sim.settle();
+    assert!(sim.holds(2, KEY));
+    // 2 forwards it after a jittered delay of about 3 s
+    assert!(!sim.holds(1, KEY));
+    sim.advance(Duration::from_secs(5));
 
     assert!(sim.holds(1, KEY));
     assert_eq!(sim.values(1, KEY), Ok(vec![b"8".to_vec()]));
@@ -1446,4 +1451,45 @@ fn only_the_new_root_confirms_a_hand_off() {
     sim.advance(Duration::from_secs(10));
     assert!(sim.holds(2, KEY));
     assert_eq!(sim.dump(4)[0].role, api::Role::Draining);
+}
+
+/// The elements of a key received in several datagrams are forwarded at once (DHT-22).
+#[test]
+fn received_elements_are_forwarded_at_once() {
+    let mut sim = Sim::new();
+    let config = Config::default();
+    // 1 is the root of KEY; 2 knows it, 8 only knows 2
+    for id in [1, 2, 8] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(1, &[2]);
+    sim.knows(2, &[1]);
+    sim.event(8, KiraEvent::Disconnected);
+    // 4 datagrams of two pairs each
+    let value = vec![7; config.max_value_size];
+    for id in 0..8 {
+        sim.put(
+            8,
+            KEY,
+            EntryType::Dictionary,
+            identifier(&id.to_string()),
+            &value,
+        )
+        .unwrap();
+    }
+    sim.event(
+        8,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(8),
+            address: address(8),
+        }),
+    );
+
+    let sent = sim.sent_by(2);
+    sim.knows(8, &[2]);
+    sim.knows(2, &[8]);
+    sim.advance(Duration::from_secs(5));
+    assert_eq!(sim.dump(1)[0].elements.len(), 8);
+    // 4 acknowledgements to 8, one forwarded digest to 1 and the 4 Pulled responses
+    assert_eq!(sim.sent_by(2) - sent, 4 + 1 + 4);
 }

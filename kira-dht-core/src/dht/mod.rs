@@ -171,6 +171,13 @@ enum Scheduled {
         key: KeyId,
         handoff: bool,
     },
+    /// A one-way Restore of the `units` of `key` this node received from the nodes `from`
+    /// at its closer contacts (DHT-22).
+    Forward {
+        key: KeyId,
+        units: Units,
+        from: BTreeSet<NodeId>,
+    },
 }
 
 /// The acknowledgement a received Restore asked for.
@@ -204,6 +211,10 @@ struct Draining {
 
 /// Attempts of a Pull without a response.
 const REQUEST_ATTEMPTS: usize = 3;
+
+/// Delay of forwarding received elements, jittered (DHT-22): the elements of a key that
+/// arrive in several datagrams are forwarded at once.
+const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 /// Attempts of a proactive Restore without an acknowledgement (DHT-13).
 const RESTORE_ATTEMPTS: u32 = 5;
@@ -452,6 +463,7 @@ impl Dht {
     fn run_scheduled(&mut self, task: Scheduled) {
         match task {
             Scheduled::Restore { to, key, handoff } => self.restore_acknowledged(to, key, handoff),
+            Scheduled::Forward { key, units, from } => self.forward(key, &units, &from),
         }
     }
 
@@ -826,22 +838,55 @@ impl Dht {
         }
     }
 
-    /// Restores the `units` of `key` this node just pulled from `from` at the contacts
-    /// closer to the key and the *k* closest contacts, without acknowledgement (DHT-22).
+    /// Forwards the `units` of `key` this node received from `from` after
+    /// `jitter(FORWARD_DELAY)` plus the churn delay (DHT-22).
     ///
     /// The node that sent the entry may not know the root: otherwise the entry would wait
     /// for the periodic restore of a node that knows it, which the restores of the sender
-    /// keep suppressing (DHT-14). Nodes holding the revision pull nothing and stop the
-    /// forwarding.
+    /// keep suppressing (DHT-14). Elements of the key received meanwhile join the forward.
     fn forward_received(&mut self, from: Origin, key: KeyId, units: &Units) {
+        let pending = self.scheduled.iter_mut().find_map(|(_, task)| match task {
+            Scheduled::Forward {
+                key: scheduled,
+                units,
+                from,
+            } if *scheduled == key => Some((units, from)),
+            _ => None,
+        });
+        if let Some((scheduled, senders)) = pending {
+            *scheduled = match (std::mem::replace(scheduled, Units::All), units) {
+                (Units::Pairs(mut pairs), Units::Pairs(more)) => {
+                    pairs.extend(more.iter().cloned());
+                    Units::Pairs(pairs)
+                }
+                _ => Units::All,
+            };
+            senders.insert(from.id);
+            return;
+        }
+        let delay = jitter(&mut self.rng, FORWARD_DELAY);
+        let task = Scheduled::Forward {
+            key,
+            units: units.clone(),
+            from: BTreeSet::from([from.id]),
+        };
+        self.schedule(delay, task);
+    }
+
+    /// Restores the received `units` of `key` at the contacts closer to the key and the
+    /// *k* closest contacts, except the senders `from`, without acknowledgement, if this
+    /// node knows a closer node to the key (DHT-22).
+    ///
+    /// Nodes holding the revision pull nothing and stop the forwarding.
+    fn forward(&mut self, key: KeyId, units: &Units, from: &BTreeSet<NodeId>) {
         let targets: Vec<Ipv6Addr> = match &self.overlay {
-            Some(overlay) => overlay
+            Some(overlay) if overlay.next_hop(&key).is_some() => overlay
                 .forward_targets(&key, self.config.redundancy)
                 .into_iter()
-                .filter(|contact| contact.id != from.id)
+                .filter(|contact| !from.contains(&contact.id))
                 .map(|contact| contact.address)
                 .collect(),
-            None => return,
+            _ => return,
         };
         for target in targets {
             self.restore(target, key, units);

@@ -452,7 +452,9 @@ A replica that received the values of elements of an entry, by a `Pull` ([DHT-15
 or an acknowledged `Restore` ([DHT-13](#dht-13-proactive-restore)),
 MUST send a `Restore` of these elements, without acknowledgement, to the valid contacts
 it knows that are closer to the key than itself or among the *k* closest to the key,
-except the sender of the elements.
+except the senders of the elements, if it knows a valid contact closer to the key than itself.
+It sends it after a delay of 3 s, jittered by ±50 %, plus the churn delay ([DHT-23](#dht-23-churn-signal));
+elements of the entry received meanwhile are sent with it.
 A node that already holds the elements in that revision pulls nothing and forwards nothing.
 
 The sender of an entry need not know the root: e.g. a node that stored an entry while isolated
