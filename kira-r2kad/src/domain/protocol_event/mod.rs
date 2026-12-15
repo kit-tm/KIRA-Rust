@@ -16,20 +16,14 @@ pub use crate::use_cases::northbound::NorthboundRequest;
 use crate::{
     domain::{
         NodeId,
-        protocol_message::{
-            Nonce,
-            ProtocolMessage,
-        },
+        protocol_message::ProtocolMessage,
         underlay::{
             UnderlayNeighborDestination,
             UnderlayNeighborId,
             UnderlayNeighborUpdate,
         },
     },
-    use_cases::{
-        InjectionMessageData,
-        UseCaseEvent,
-    },
+    use_cases::UseCaseEvent,
 };
 
 /// Events to externally control the [R2Kad](crate::R2Kad) protocol instance.
@@ -71,13 +65,6 @@ pub enum Output {
     SendProtocolMessage(ProtocolMessage, UnderlayNeighborDestination),
     /// Request to update information in the forwarding functionality.
     UpdateForwardingTables(ForwardingTablesUpdate),
-}
-
-/// Events for debugging the protocol instance.
-#[derive(Debug, Clone)]
-pub enum DebugEvent {
-    /// Inject message with [Nonce] into the KIRA network from this protocol instance.
-    InjectMessage(Option<Nonce>, InjectionMessageData),
 }
 
 impl From<Input> for UseCaseEvent {

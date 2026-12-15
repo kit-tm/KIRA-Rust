@@ -81,11 +81,6 @@ use crate::{
 
 /// Buffer sizes of channels used to connect components.
 mod buffer_size {
-    /// Buffer size of debug requests.
-    ///
-    /// Kept small to induce back pressure if daemon is busy with other things.
-    pub const API: usize = 16;
-
     /// Buffer size of received messages.
     pub const RECV_MESSAGE: usize = 16;
 
@@ -177,9 +172,6 @@ where
             })
             .unwrap();
 
-        // debugging, no source connected
-        let (_, api_rx) = mpsc::channel(buffer_size::API);
-
         let (pm_receiver_tx, pm_receiver_rx) = mpsc::channel(buffer_size::RECV_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Receiver channel").spawn(async move {
             while let Some(recv) = pm_receiver.recv().await {
@@ -220,7 +212,6 @@ where
         }).unwrap();
 
         let rx_channels = R2KadInputChannels {
-            debug: api_rx,
             protocol_input: pm_receiver_rx,
             underlay: underlay_rx,
             northbound: None,
