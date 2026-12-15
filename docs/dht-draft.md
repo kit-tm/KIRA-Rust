@@ -62,9 +62,16 @@ is one if its *k* closest contacts:
 `closest(key, 1) ∈ closest(node, k)`.
 The root node is always a replica.
 
+### Draining Node
+
+A node that was root of an entry and holds it until the new root confirmed that it holds it
+([DHT-24](#dht-24-draining)).
+It may be a replica of the key as well.
+
 ### Dislodged Node
 
-A node that holds an entry but is no replica of its key ([DHT-17](#dht-17-dislodgement)).
+A node that holds an entry but is no replica of its key ([DHT-17](#dht-17-dislodgement)),
+and doesn't drain it.
 
 ### Cache Node
 
@@ -412,7 +419,8 @@ The DHT module of C may not be up yet, so the root makes up to 5 attempts with
 binary exponential backoff: attempt *i* (from 0) waits `3 s × 2^i`, jittered by ±50 %,
 for the acknowledgement before the next attempt.
 The `Restore` and each attempt are delayed by the churn delay ([DHT-23](#dht-23-churn-signal)).
-If C is closer than the node, C becomes root and the node becomes
+If C is closer than the node, C becomes root and the node drains the entry
+until C acknowledges the `Restore` ([DHT-24](#dht-24-draining)); then it is
 a replica if it remains within the *k* closest.
 Nodes that are not root MUST NOT push entries to closer nodes on contact events.
 
@@ -423,13 +431,17 @@ the *k* closest other nodes every `restore_interval` ([PARAM-5](#param-5-restore
 by sending a `Restore` with the current revision number.
 A node SHOULD skip the restore of an entry if it received a `Restore` with the
 locally stored revision number for that entry within the interval.
+A draining node whose hand-off failed restores the entry regardless, also if it is no replica,
+and asks the closest of the *k* closest nodes for an acknowledgement ([DHT-24](#dht-24-draining)).
 The timer MUST include random jitter (±50 %) to avoid synchronization and traffic spikes.
 
 ### DHT-15 (Digest Restore)
 
 A one-way `Restore` carries a digest only (per element: selector, revision, existence, remaining lifetime, token).
-An acknowledged `Restore` carries the values as well ([DHT-13](#dht-13-proactive-restore)).
-It is only answered if it asks for an acknowledgement.
+An acknowledged `Restore` carries the values as well ([DHT-13](#dht-13-proactive-restore)),
+except the one of a draining node ([DHT-24](#dht-24-draining)).
+It is only answered if it asks for an acknowledgement:
+once the receiver holds its elements, right away or after pulling the values it lacks.
 The receiver pulls the values of the elements it lacks or holds in an older revision
 from the sender of the `Restore` ([RPC-7](#rpc-7-restore-pull)).
 A lost one-way `Restore` is repaired by the next periodic restore ([DHT-14](#dht-14-periodic-restore)).
@@ -462,6 +474,21 @@ than the average and `churn_alpha_down` otherwise ([PARAM-10](#param-10-churn-we
 Proactive restores ([DHT-13](#dht-13-proactive-restore)) and their retries are delayed by
 `min(churn × churn_window, max_churn_delay)` ([PARAM-11](#param-11-maximum-churn-delay)).
 
+### DHT-24 (Draining)
+
+A root that hands an entry off to a closer contact C ([DHT-13](#dht-13-proactive-restore)) drains it:
+it MUST NOT delete it as dislodged ([DHT-17](#dht-17-dislodgement)) until the hand-off is confirmed,
+as it may hold the only copy.
+
+* Confirmed: C acknowledges the `Restore` of the hand-off; then the node is a replica, or dislodged.
+* Failed: if all attempts of the hand-off fail, the node restores the entry with every periodic restore
+  ([DHT-14](#dht-14-periodic-restore)): a digest to the *k* closest contacts to the key, of which the closest
+  acknowledges it once it holds the entry, after pulling the values it lacks
+  ([DHT-15](#dht-15-digest-restore)). That acknowledgement confirms the hand-off.
+  Only C, or after a failed hand-off the closest of a periodic restore, confirms it.
+* Root again: if no valid contact is closer to the key anymore, the node is root again and stops draining.
+* The draining ends as well when the entry expires ([DHT-16](#dht-16-expiry)).
+
 ## Cleanup
 
 ### DHT-16 (Expiry)
@@ -471,7 +498,8 @@ Cleanup runs periodically with jitter.
 
 ### DHT-17 (Dislodgement)
 
-A node deletes an entry once it is no replica of its key anymore (dislodged).
+A node deletes an entry once it is no replica of its key anymore (dislodged),
+unless it drains the entry ([DHT-24](#dht-24-draining)).
 The check runs with the periodic expiry ([DHT-16](#dht-16-expiry)), not on every contact event, to avoid flapping.
 Until then, it MUST NOT restore a dislodged entry ([DHT-14](#dht-14-periodic-restore)).
 As nothing keeps it up to date, it MUST NOT answer a `Fetch` or `Stat` with it
@@ -590,8 +618,10 @@ Common request fields are:
 * Triggered by: [DHT-11](#dht-11-root-driven-state-replication) (refresh), [DHT-13](#dht-13-proactive-restore), [DHT-14](#dht-14-periodic-restore), [DHT-22](#dht-22-forwarding-restore).
 * `Restore`: `acknowledge` flag and list of elements `{ selector, revision, existence, remaining_lifetime, token }`,
   with acknowledgement also their values ([DHT-15](#dht-15-digest-restore)).
-  With `acknowledge`, the receiver answers `Restored` once it merged the `Restore`;
-  the sender retries until then ([DHT-13](#dht-13-proactive-restore)).
+  With `acknowledge`, the receiver answers `Restored` once it holds the elements:
+  right after merging the `Restore`, or after it pulled the values it lacks
+  ([DHT-15](#dht-15-digest-restore)); not if a `Pull` fails.
+  The sender retries until then ([DHT-13](#dht-13-proactive-restore), [DHT-24](#dht-24-draining)).
   Otherwise, it is fire-and-forget ([DHT-11](#dht-11-root-driven-state-replication), [DHT-14](#dht-14-periodic-restore), [DHT-22](#dht-22-forwarding-restore)).
 * The receiver merges the `Restore` ([DHT-12](#dht-12-merge)).
   For the elements it lacks or holds in an older revision, it sends a `Pull` with their selectors

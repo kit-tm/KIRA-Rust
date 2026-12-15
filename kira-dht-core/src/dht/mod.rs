@@ -4,6 +4,7 @@
 
 use std::{
     collections::{
+        BTreeMap,
         BTreeSet,
         VecDeque,
     },
@@ -138,19 +139,24 @@ pub enum Output {
 enum Purpose {
     /// The current operation on the key, see [owner].
     Operation(KeyId),
-    /// Pulling the `needed` units of `key` from `from`, the sender of a Restore.
+    /// Pulling the `needed` units of `key` from `from`, the sender of a Restore, which is
+    /// acknowledged once they are merged if it asked for it.
     Pull {
         from: Origin,
         key: KeyId,
         needed: Units,
+        acknowledge: Option<Acknowledge>,
     },
-    /// Attempt `attempt` of the acknowledged Restore `chunk` of `key` at `to`, followed by
-    /// the `remaining` chunks.
+    /// Attempt `attempt` of `attempts` of the acknowledged Restore `chunk` of `key` at
+    /// `to`, followed by the `remaining` chunks; a hand-off of a draining entry if
+    /// `handoff`.
     Restore {
         to: Ipv6Addr,
         key: KeyId,
         chunk: Body,
         attempt: u32,
+        attempts: u32,
+        handoff: bool,
         remaining: VecDeque<Body>,
     },
 }
@@ -158,8 +164,42 @@ enum Purpose {
 /// A proactive restore waiting for its time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scheduled {
-    /// An acknowledged Restore of `key` at the new contact `to` (DHT-13).
-    Restore { to: Ipv6Addr, key: KeyId },
+    /// An acknowledged Restore of `key` at the new contact `to` (DHT-13); the hand-off to
+    /// a new root if `handoff`.
+    Restore {
+        to: Ipv6Addr,
+        key: KeyId,
+        handoff: bool,
+    },
+}
+
+/// The acknowledgement a received Restore asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Acknowledge {
+    to: Ipv6Addr,
+    nonce: u64,
+}
+
+/// One attempt of an acknowledged Restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Attempt {
+    to: Ipv6Addr,
+    key: KeyId,
+    /// Counted from 0.
+    number: u32,
+    /// Number of attempts.
+    of: u32,
+    /// The hand-off of a draining entry (DHT-24).
+    handoff: bool,
+}
+
+/// An entry this node was root of, not yet handed off to the new root (DHT-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Draining {
+    /// The new root the entry is handed off to.
+    to: Ipv6Addr,
+    /// The hand-off failed: periodic restores confirm it at the closest replica.
+    fallback: bool,
 }
 
 /// Attempts of a Pull without a response.
@@ -167,6 +207,10 @@ const REQUEST_ATTEMPTS: usize = 3;
 
 /// Attempts of a proactive Restore without an acknowledgement (DHT-13).
 const RESTORE_ATTEMPTS: u32 = 5;
+
+/// Attempts of the acknowledged periodic Restore of a draining entry (DHT-24); the next
+/// periodic restore tries again.
+const FALLBACK_ATTEMPTS: u32 = 3;
 
 /// How long the first attempt of a proactive Restore waits for its acknowledgement;
 /// doubled for each further attempt (DHT-13).
@@ -230,6 +274,8 @@ pub struct Dht {
     churn: churn::Churn,
     /// Proactive restores and when they are due.
     scheduled: Vec<(Instant, Scheduled)>,
+    /// Entries not yet handed off to their new root (DHT-24).
+    draining: BTreeMap<KeyId, Draining>,
 }
 
 /// How a key-based routed request continues at this node.
@@ -262,6 +308,7 @@ impl Dht {
             next_restore,
             churn: churn::Churn::new(&config, now),
             scheduled: Vec::new(),
+            draining: BTreeMap::new(),
             config,
             secret,
             rng,
@@ -379,6 +426,7 @@ impl Dht {
                     .and_then(|overlay| overlay.apply(event).cloned())
             }
         };
+        self.settle_draining();
         if let Some(contact) = appeared {
             self.contact_appeared(&contact);
         }
@@ -403,7 +451,7 @@ impl Dht {
     /// Runs a scheduled proactive restore.
     fn run_scheduled(&mut self, task: Scheduled) {
         match task {
-            Scheduled::Restore { to, key } => self.restore_acknowledged(to, key),
+            Scheduled::Restore { to, key, handoff } => self.restore_acknowledged(to, key, handoff),
         }
     }
 
@@ -456,11 +504,11 @@ impl Dht {
             }
             Body::StoreDirect(request) => self.stored_direct(request),
             Body::Restore(request) => {
-                let acknowledge = request.acknowledge.then_some(request.origin.address);
-                self.restored(request);
-                if let Some(to) = acknowledge {
-                    self.send(to, &Message::new(nonce, Body::Restored));
-                }
+                let acknowledge = request.acknowledge.then_some(Acknowledge {
+                    to: request.origin.address,
+                    nonce,
+                });
+                self.restored(request, acknowledge);
             }
             Body::Pull(request) => {
                 let to = request.origin.address;
@@ -475,14 +523,30 @@ impl Dht {
     fn rpc_done(&mut self, purpose: Purpose, result: Result<Body, RpcFailure>) {
         match purpose {
             Purpose::Operation(key) => self.resume_operation(key, result.map_err(Into::into)),
-            Purpose::Pull { from, key, needed } => self.pull_done(from, key, needed, result),
+            Purpose::Pull {
+                from,
+                key,
+                needed,
+                acknowledge,
+            } => self.pull_done(from, key, needed, acknowledge, result),
             Purpose::Restore {
                 to,
                 key,
                 chunk,
                 attempt,
+                attempts,
+                handoff,
                 remaining,
-            } => self.restore_acknowledged_done(to, key, chunk, attempt, remaining, result),
+            } => {
+                let attempt = Attempt {
+                    to,
+                    key,
+                    number: attempt,
+                    of: attempts,
+                    handoff,
+                };
+                self.restore_acknowledged_done(attempt, chunk, remaining, result)
+            }
         }
     }
 
@@ -627,7 +691,10 @@ impl Dht {
 
     /// Merges the digest of a Restore and pulls the values this node needs from its
     /// sender (DHT-15).
-    fn restored(&mut self, request: RestoreReq) {
+    ///
+    /// A Restore asking for an acknowledgement is acknowledged once this node holds its
+    /// units: right away, or after pulling the values it lacks (DHT-15).
+    fn restored(&mut self, request: RestoreReq, acknowledge: Option<Acknowledge>) {
         let authoritative = self.is_authoritative(&request.key, &request.origin.id);
         // a proactive restore carries the values instead of a digest (DHT-13)
         let received = request
@@ -652,8 +719,10 @@ impl Dht {
             self.store
                 .restore(request.key, entry, authoritative, self.now)
         });
-        if let Some(needed) = needed {
-            self.pull(request.origin, request.key, needed);
+        match (needed, acknowledge) {
+            (Some(needed), _) => self.pull(request.origin, request.key, needed, acknowledge),
+            (None, Some(acknowledge)) => self.acknowledge(acknowledge),
+            (None, None) => {}
         }
         if let Some(units) = received {
             self.forward_received(request.origin, request.key, &units);
@@ -791,68 +860,143 @@ impl Dht {
     }
 
     /// Sends the values of `key` to `to` and waits for its acknowledgement, repeating it
-    /// with backoff (DHT-13).
-    fn restore_acknowledged(&mut self, to: Ipv6Addr, key: KeyId) {
-        let mut chunks: VecDeque<Body> = self.restores(key, &Units::All, true, false).into();
-        if let Some(first) = chunks.pop_front() {
-            self.request_restore(to, key, first, 0, chunks);
-        }
+    /// with backoff (DHT-13); the hand-off of a draining entry if `handoff` (DHT-24).
+    fn restore_acknowledged(&mut self, to: Ipv6Addr, key: KeyId, handoff: bool) {
+        let chunks = self.restores(key, &Units::All, true, false);
+        self.request_restores(to, key, chunks, RESTORE_ATTEMPTS, handoff);
     }
 
-    /// Sends attempt `attempt` of one chunk of an acknowledged Restore; the `remaining`
-    /// follow one by one.
-    ///
-    /// The attempt waits `jitter(RESTORE_RETRY × 2^attempt)` plus the churn delay
-    /// (DHT-23) for the acknowledgement.
-    fn request_restore(
+    /// Sends the acknowledged Restores `chunks` of `key` to `to` one after another, each
+    /// with up to `attempts` attempts.
+    fn request_restores(
         &mut self,
         to: Ipv6Addr,
         key: KeyId,
-        chunk: Body,
-        attempt: u32,
-        remaining: VecDeque<Body>,
+        chunks: Vec<Body>,
+        attempts: u32,
+        handoff: bool,
     ) {
-        let backoff = RESTORE_RETRY * 2u32.saturating_pow(attempt);
-        let wait = jitter(&mut self.rng, backoff) + self.churn.delay(self.now);
-        let purpose = Purpose::Restore {
+        let mut chunks: VecDeque<Body> = chunks.into();
+        let attempt = Attempt {
             to,
             key,
+            number: 0,
+            of: attempts,
+            handoff,
+        };
+        match chunks.pop_front() {
+            Some(first) => self.request_restore(attempt, first, chunks),
+            None => self.restore_failed(attempt),
+        }
+    }
+
+    /// Sends one attempt of one chunk of an acknowledged Restore; the `remaining` follow
+    /// one by one.
+    ///
+    /// The attempt waits `jitter(RESTORE_RETRY × 2^attempt)` plus the churn delay
+    /// (DHT-23) for the acknowledgement.
+    fn request_restore(&mut self, attempt: Attempt, chunk: Body, remaining: VecDeque<Body>) {
+        let backoff = RESTORE_RETRY * 2u32.saturating_pow(attempt.number);
+        let wait = jitter(&mut self.rng, backoff) + self.churn.delay(self.now);
+        let purpose = Purpose::Restore {
+            to: attempt.to,
+            key: attempt.key,
             chunk: chunk.clone(),
-            attempt,
+            attempt: attempt.number,
+            attempts: attempt.of,
+            handoff: attempt.handoff,
             remaining,
         };
         if let Err(e) = self
             .transport
-            .request_within(to, chunk, wait, purpose, self.now)
+            .request_within(attempt.to, chunk, wait, purpose, self.now)
         {
-            tracing::debug!(%to, %key, error = %e, "Restore failed");
+            tracing::debug!(to = %attempt.to, key = %attempt.key, error = %e, "Restore failed");
+            self.restore_failed(attempt);
         }
     }
 
     /// The acknowledgement of a Restore arrived, or none in time.
     fn restore_acknowledged_done(
         &mut self,
-        to: Ipv6Addr,
-        key: KeyId,
+        attempt: Attempt,
         chunk: Body,
-        attempt: u32,
         mut remaining: VecDeque<Body>,
         result: Result<Body, RpcFailure>,
     ) {
+        let Attempt { to, key, .. } = attempt;
         match result {
-            Ok(Body::Restored) => {
-                if let Some(next) = remaining.pop_front() {
-                    self.request_restore(to, key, next, 0, remaining);
-                }
+            Ok(Body::Restored) => match remaining.pop_front() {
+                Some(next) => self.request_restore(
+                    Attempt {
+                        number: 0,
+                        ..attempt
+                    },
+                    next,
+                    remaining,
+                ),
+                None if attempt.handoff => self.handed_off(key, to),
+                None => {}
+            },
+            Err(RpcFailure::Timeout) if attempt.number + 1 < attempt.of => {
+                let next = Attempt {
+                    number: attempt.number + 1,
+                    ..attempt
+                };
+                self.request_restore(next, chunk, remaining);
             }
-            Ok(other) => tracing::debug!(%to, %key, ?other, "Unexpected response to a restore"),
-            Err(RpcFailure::Timeout) if attempt + 1 < RESTORE_ATTEMPTS => {
-                self.request_restore(to, key, chunk, attempt + 1, remaining);
+            Ok(other) => {
+                tracing::debug!(%to, %key, ?other, "Unexpected response to a restore");
+                self.restore_failed(attempt);
             }
             Err(e) => {
-                tracing::debug!(%to, %key, attempts = attempt + 1, error = %e, "Restore failed")
+                tracing::debug!(%to, %key, attempts = attempt.number + 1, error = %e, "Restore failed");
+                self.restore_failed(attempt);
             }
         }
+    }
+
+    /// An acknowledged Restore failed for good: a draining entry falls back to periodic
+    /// restores that confirm the hand-off (DHT-24).
+    fn restore_failed(&mut self, attempt: Attempt) {
+        if attempt.handoff
+            && let Some(draining) = self.draining.get_mut(&attempt.key)
+            && draining.to == attempt.to
+        {
+            draining.fallback = true;
+        }
+    }
+
+    /// `to` confirmed that it holds the draining entry `key` (DHT-24).
+    ///
+    /// Only the new root confirms the hand-off; after it failed, the closest replica of a
+    /// periodic restore does.
+    fn handed_off(&mut self, key: KeyId, to: Ipv6Addr) {
+        if self
+            .draining
+            .get(&key)
+            .is_some_and(|draining| draining.fallback || draining.to == to)
+        {
+            self.draining.remove(&key);
+            tracing::debug!(%key, %to, "Handed off an entry");
+        }
+    }
+
+    /// Drops the draining state of the entries this node is root of again, or doesn't
+    /// hold anymore (DHT-24).
+    fn settle_draining(&mut self) {
+        let (store, overlay, now) = (&self.store, self.overlay.as_ref(), self.now);
+        self.draining.retain(|key, _| {
+            store.get(key, now).is_some() && overlay.is_some_and(|overlay| !overlay.is_root(key))
+        });
+    }
+
+    /// Sends the acknowledgement a Restore asked for.
+    fn acknowledge(&mut self, acknowledge: Acknowledge) {
+        self.send(
+            acknowledge.to,
+            &Message::new(acknowledge.nonce, Body::Restored),
+        );
     }
 
     /// The Restores carrying the `units` of `key`, one per datagram: a digest, or the
@@ -886,7 +1030,7 @@ impl Dht {
     ///
     /// A response holds as many units as fit into one datagram, so the remaining pairs are
     /// pulled again as long as some arrive ([Dht::pull_done]).
-    fn pull(&mut self, from: Origin, key: KeyId, needed: Units) {
+    fn pull(&mut self, from: Origin, key: KeyId, needed: Units, acknowledge: Option<Acknowledge>) {
         let Some(origin) = self.origin() else {
             return;
         };
@@ -895,7 +1039,12 @@ impl Dht {
             key,
             needed: PullReq::wire_needed(needed.clone()),
         });
-        let purpose = Purpose::Pull { from, key, needed };
+        let purpose = Purpose::Pull {
+            from,
+            key,
+            needed,
+            acknowledge,
+        };
         if let Err(e) =
             self.transport
                 .request(from.address, request, REQUEST_ATTEMPTS, purpose, self.now)
@@ -905,11 +1054,14 @@ impl Dht {
     }
 
     /// Merges the values of a Pull and pulls the remaining ones.
+    ///
+    /// The Restore the pull is for is acknowledged once all needed units arrived.
     fn pull_done(
         &mut self,
         from: Origin,
         key: KeyId,
         needed: Units,
+        acknowledge: Option<Acknowledge>,
         result: Result<Body, RpcFailure>,
     ) {
         let response = match result {
@@ -938,15 +1090,22 @@ impl Dht {
             Units::Pairs(received.clone())
         };
         self.forward_received(from, key, &units);
-        match needed {
+        let complete = match needed {
             Units::Pairs(ids) if !received.is_empty() => {
                 let remaining: BTreeSet<String> = ids.difference(&received).cloned().collect();
-                if !remaining.is_empty() {
-                    self.pull(from, key, Units::Pairs(remaining));
+                let complete = remaining.is_empty();
+                if !complete {
+                    self.pull(from, key, Units::Pairs(remaining), acknowledge);
                 }
+                complete
             }
-            // Single and Array entries are one unit; no progress ends the pull
-            _ => {}
+            // no progress ends the pull
+            Units::Pairs(_) => false,
+            // Single and Array entries are one unit
+            Units::All => true,
+        };
+        if complete && let Some(acknowledge) = acknowledge {
+            self.acknowledge(acknowledge);
         }
     }
 }

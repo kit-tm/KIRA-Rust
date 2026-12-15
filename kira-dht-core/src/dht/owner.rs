@@ -723,6 +723,7 @@ impl Dht {
                     // without kirad, this node is the root of every key (DHT-21)
                     None => Role::Root,
                     Some(overlay) if overlay.is_root(key) => Role::Root,
+                    Some(_) if self.draining.contains_key(key) => Role::Draining,
                     Some(overlay) if overlay.is_replica(key, self.config.redundancy) => {
                         Role::Replica
                     }

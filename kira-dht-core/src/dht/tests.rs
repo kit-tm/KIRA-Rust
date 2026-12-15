@@ -789,6 +789,23 @@ fn entries_stored_while_disconnected_reach_the_root() {
     assert_eq!(sim.dump(9)[0].role, api::Role::Replica);
 }
 
+/// The isolated node 128 stores KEY, then learns 1, the closest node to the key, and
+/// 129, 130 and 131, its own 3 closest contacts: it hands the entry off to 1 (DHT-13).
+fn hand_off_from_128(sim: &mut Sim, config: &Config) {
+    sim.mesh(&[129, 130, 131], config);
+    sim.spawn(128, config);
+    sim.event(128, KiraEvent::Disconnected);
+    sim.put(128, KEY, EntryType::Single, None, b"a").unwrap();
+    sim.event(
+        128,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+        }),
+    );
+    sim.knows(128, &[1, 129, 130, 131]);
+}
+
 /// A node that isn't a replica of a key anymore never restores its entry and deletes it
 /// with the next collect (DHT-17).
 #[test]
@@ -801,24 +818,10 @@ fn dislodged_entries_are_collected_without_restores() {
         collect_interval: Duration::from_secs(240),
         ..Config::default()
     };
-    sim.mesh(&[129, 130, 131], &config);
-    sim.spawn(128, &config);
-    sim.event(128, KiraEvent::Disconnected);
-    sim.put(128, KEY, EntryType::Single, None, b"a").unwrap();
-
-    sim.event(
-        128,
-        KiraEvent::Connected(Node {
-            id: NodeId::from(128),
-            address: address(128),
-        }),
-    );
-    // 1 is the closest node to the key; it isn't running, so the restore to it (DHT-13)
-    // gets lost and this node stays the only holder
-    sim.knows(128, &[1, 129, 130, 131]);
-    // the restore to 1 gives up
-    sim.advance(Duration::from_secs(30));
-    // 1 isn't among the 3 closest contacts of this node (129, 130 and 131)
+    sim.spawn(1, &config);
+    hand_off_from_128(&mut sim, &config);
+    // 1 confirmed the hand-off; it isn't among the 3 closest contacts of 128
+    assert!(sim.holds(1, KEY));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
 
     let sent = sim.sent_by(128);
@@ -831,6 +834,115 @@ fn dislodged_entries_are_collected_without_restores() {
     assert!(sim.holds(128, KEY));
     sim.advance(Duration::from_secs(400));
     assert!(!sim.holds(128, KEY));
+}
+
+/// A root never deletes an entry it didn't hand off: it drains, restoring it
+/// periodically, until the new root confirms that it holds it or the entry expires
+/// (DHT-24).
+#[test]
+fn entries_drain_until_the_hand_off_is_confirmed() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(20),
+        collect_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    // the DHT module of 1 isn't running: all attempts of the hand-off fail
+    hand_off_from_128(&mut sim, &config);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    // through collects and the fallback restores to 1, 129 and 130
+    sim.advance(Duration::from_secs(300));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    assert!(sim.holds(129, KEY) && sim.holds(130, KEY));
+    // the entry expires after 600 s, which ends the draining
+    sim.advance(Duration::from_secs(400));
+    assert!(!sim.holds(128, KEY));
+}
+
+impl Sim {
+    /// Lets the node `id` restore its draining entry `key` now, like its periodic restore
+    /// does after the hand-off failed (DHT-24).
+    fn restore_draining(&mut self, id: u128, key: u128) {
+        let dht = self.nodes.get_mut(&address(id)).expect("running");
+        dht.restore_draining(NodeId::from(key));
+        self.take_outputs(address(id));
+    }
+}
+
+/// 128 drains KEY: all attempts of the hand-off to 1 failed while 1 was unreachable.
+fn failed_hand_off_from_128(sim: &mut Sim) {
+    let config = Config {
+        redundancy: 3,
+        // no periodic restores within the test
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    hand_off_from_128(sim, &config);
+    sim.advance(Duration::from_secs(200));
+    sim.set_down(1, false);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+}
+
+/// The new root that lacks a draining entry pulls it and only then acknowledges the
+/// digest, which ends the draining; with the Pull lost, it isn't confirmed (DHT-24).
+#[test]
+fn draining_ends_once_the_new_root_pulled_the_entry() {
+    let mut sim = Sim::new();
+    failed_hand_off_from_128(&mut sim);
+    assert!(!sim.holds(1, KEY));
+
+    // the digests leave 128, then 128 is cut off: the Pulls of 1, 129 and 130 get lost
+    sim.restore_draining(128, KEY);
+    sim.set_down(128, true);
+    sim.settle();
+    sim.set_down(128, false);
+    assert!(!sim.holds(1, KEY));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    sim.restore_draining(128, KEY);
+    sim.settle();
+    assert!(sim.holds(1, KEY));
+    // 1 isn't among the 3 closest contacts of 128
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
+/// The new root that already holds a draining entry acknowledges the digest right away,
+/// without pulling (DHT-24).
+#[test]
+fn draining_ends_at_once_if_the_new_root_holds_the_entry() {
+    let mut sim = Sim::new();
+    failed_hand_off_from_128(&mut sim);
+    // 1 gets the entry by a restore that isn't the hand-off
+    let dht = sim.nodes.get_mut(&address(128)).expect("running");
+    dht.restore_acknowledged(address(1), NodeId::from(KEY), false);
+    sim.take_outputs(address(128));
+    sim.settle();
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    let sent = sim.sent_by(1);
+    sim.restore_draining(128, KEY);
+    sim.settle();
+    // the acknowledgement only
+    assert_eq!(sim.sent_by(1) - sent, 1);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
+/// A draining node that becomes root again, as the closer contacts vanished, keeps the
+/// entry as root (DHT-24).
+#[test]
+fn draining_entries_return_to_root() {
+    let mut sim = Sim::new();
+    failed_hand_off_from_128(&mut sim);
+    sim.event(128, KiraEvent::Contact(ContactEvent::Invalid(contact(1))));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
+    // a later collect keeps it
+    sim.advance(Duration::from_secs(200));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
 }
 
 /// A dislodged entry may be outdated, so the node forwards Fetches instead of answering
@@ -1061,11 +1173,11 @@ fn large_digests_are_pulled_in_rounds() {
         restore_interval: Duration::from_secs(60),
         ..Config::default()
     };
-    sim.spawn(2, &config);
+    sim.spawn(1, &config);
     let value = vec![7; config.max_value_size];
     for id in 0..8 {
         sim.put(
-            2,
+            1,
             KEY,
             EntryType::Dictionary,
             identifier(&id.to_string()),
@@ -1074,22 +1186,30 @@ fn large_digests_are_pulled_in_rounds() {
         .unwrap();
     }
 
-    // the DHT module of 1 is down during all attempts of the proactive restore
-    sim.spawn(1, &config);
-    sim.set_down(1, true);
-    sim.knows(1, &[2]);
+    // the DHT module of 2 is down during all attempts of the proactive restore; 1 stays
+    // root
+    sim.spawn(2, &config);
+    sim.set_down(2, true);
     sim.knows(2, &[1]);
+    sim.knows(1, &[2]);
     sim.advance(Duration::from_secs(300));
-    sim.set_down(1, false);
-    assert!(!sim.holds(1, KEY));
+    sim.set_down(2, false);
+    assert!(!sim.holds(2, KEY));
 
-    // the next periodic restore of 2, a digest; the ones sent while 1 was down count as
+    // the next periodic restore of 1, a digest; the ones sent while 2 was down count as
     // recent restores (DHT-14)
-    let sent = sim.sent_by(1);
-    sim.advance(config.restore_interval * 2);
-    assert_eq!(sim.dump(1)[0].elements.len(), 8);
+    let sent = sim.sent_by(2);
+    let deadline = sim.now + config.restore_interval * 2;
+    while sim
+        .dump(2)
+        .first()
+        .is_none_or(|entry| entry.elements.len() < 8)
+    {
+        assert!(sim.now < deadline, "not pulled");
+        sim.advance(Duration::from_secs(1));
+    }
     // one Pull per round
-    assert_eq!(sim.sent_by(1) - sent, 4);
+    assert_eq!(sim.sent_by(2) - sent, 4);
 }
 
 /// The proactive restore (DHT-13) is acknowledged and repeated until the new contact's
@@ -1270,4 +1390,60 @@ fn proactive_restores_reach_a_contact_up_after_half_a_minute() {
     assert!(!sim.holds(1, KEY));
     sim.advance(Duration::from_secs(70));
     assert!(sim.holds(1, KEY));
+}
+
+/// A root that remains a replica after the hand-off drains until the new root confirmed
+/// it, then is a replica (DHT-24).
+#[test]
+fn draining_entries_end_as_replica() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.spawn(2, &config);
+    sim.put(2, KEY, EntryType::Single, None, b"v").unwrap();
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2]);
+    // 1 is closer to the key: 2 hands the entry off, and stays a replica
+    sim.knows(2, &[1]);
+    assert_eq!(sim.dump(2)[0].role, api::Role::Draining);
+
+    sim.set_down(1, false);
+    sim.advance(Duration::from_secs(10));
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(2)[0].role, api::Role::Replica);
+}
+
+/// The late acknowledgement of an earlier hand-off doesn't confirm a later one to
+/// another node (DHT-24).
+#[test]
+fn only_the_new_root_confirms_a_hand_off() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.spawn(4, &config);
+    sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
+    for id in [1, 2] {
+        sim.spawn(id, &config);
+        sim.set_down(id, true);
+    }
+    // hand-off to 2, which then vanishes: 4 is root again
+    sim.knows(4, &[2]);
+    sim.event(4, KiraEvent::Contact(ContactEvent::Invalid(contact(2))));
+    assert_eq!(sim.dump(4)[0].role, api::Role::Root);
+    // hand-off to 1
+    sim.knows(4, &[1]);
+    assert_eq!(sim.dump(4)[0].role, api::Role::Draining);
+
+    // 2 comes up and acknowledges the earlier hand-off; 1 is still unreachable
+    sim.set_down(2, false);
+    sim.advance(Duration::from_secs(10));
+    assert!(sim.holds(2, KEY));
+    assert_eq!(sim.dump(4)[0].role, api::Role::Draining);
 }

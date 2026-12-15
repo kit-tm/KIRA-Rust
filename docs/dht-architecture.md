@@ -146,6 +146,7 @@ its response or timeout arrives:
 | `Operation` (routed Store/Fetch of an app op) | 1 | 1 (`transport.request` without retry) |
 | `Pull` | `REQUEST_ATTEMPTS = 3`, new nonce, jittered pause | `request_retrying` |
 | `Restore` (acknowledged, DHT-13) | 5, each waiting `jitter(3 s × 2^i)` plus the churn delay; values, chunks one after another | async loop over chunks |
+| `Restore` (acknowledged digest of a draining entry, DHT-24) | 3, like DHT-13; again with the next periodic restore | — |
 
 ## 6. Application operations (`node/owner.rs`)
 
