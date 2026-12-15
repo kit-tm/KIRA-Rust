@@ -64,14 +64,15 @@ The root node is always a replica.
 
 ### Draining Node
 
-A node that was root of an entry and holds it until the new root confirmed that it holds it
-([DHT-24](#dht-24-draining)).
-It may be a replica of the key as well.
+A node that holds an entry until a closer node confirmed that it holds it
+([DHT-24](#dht-24-draining)): a former root that handed it off, which may be a replica as well,
+or a node that is no replica of the key anymore.
 
 ### Dislodged Node
 
 A node that holds an entry but is no replica of its key ([DHT-17](#dht-17-dislodgement)),
-and doesn't drain it.
+and doesn't drain it: the closest node it knows confirmed that it holds the entry, or the
+node didn't start to drain it yet.
 
 ### Cache Node
 
@@ -478,9 +479,16 @@ Proactive restores ([DHT-13](#dht-13-proactive-restore)) and their retries are d
 
 ### DHT-24 (Draining)
 
-A root that hands an entry off to a closer contact C ([DHT-13](#dht-13-proactive-restore)) drains it:
-it MUST NOT delete it as dislodged ([DHT-17](#dht-17-dislodgement)) until the hand-off is confirmed,
-as it may hold the only copy.
+A node drains an entry it holds until a closer node confirmed that it holds it;
+it MUST NOT delete it as dislodged ([DHT-17](#dht-17-dislodgement)) before, as it may hold the only copy.
+It drains an entry
+
+* as root that hands it off to a closer contact C ([DHT-13](#dht-13-proactive-restore)), with the values; and
+* as dislodged node, found by the periodic expiry ([DHT-16](#dht-16-expiry)): it sends an acknowledged digest
+  only to the closest contact it knows to the key, with every periodic restore ([DHT-14](#dht-14-periodic-restore)),
+  which acknowledges it once it holds the entry ([DHT-15](#dht-15-digest-restore)).
+
+The draining ends as follows:
 
 * Confirmed: C acknowledges the `Restore` of the hand-off; then the node is a replica, or dislodged.
 * Failed: if all attempts of the hand-off fail, the node restores the entry with every periodic restore
@@ -489,6 +497,8 @@ as it may hold the only copy.
   ([DHT-15](#dht-15-digest-restore)). That acknowledgement confirms the hand-off.
   Only C, or after a failed hand-off the closest of a periodic restore, confirms it.
 * Root again: if no valid contact is closer to the key anymore, the node is root again and stops draining.
+* Replica again: a dislodged node that is a replica of the key again stops draining.
+  A former root keeps draining as replica until its hand-off is confirmed.
 * The draining ends as well when the entry expires ([DHT-16](#dht-16-expiry)).
 
 ## Cleanup
@@ -500,10 +510,11 @@ Cleanup runs periodically with jitter.
 
 ### DHT-17 (Dislodgement)
 
-A node deletes an entry once it is no replica of its key anymore (dislodged),
-unless it drains the entry ([DHT-24](#dht-24-draining)).
+A node that is no replica of the key of an entry anymore (dislodged) drains it first
+([DHT-24](#dht-24-draining)): it deletes it only once the closest node it knows confirmed that it holds it,
+as it may hold the only copy, e.g. after receiving it from a node that didn't know the root.
 The check runs with the periodic expiry ([DHT-16](#dht-16-expiry)), not on every contact event, to avoid flapping.
-Until then, it MUST NOT restore a dislodged entry ([DHT-14](#dht-14-periodic-restore)).
+Apart from draining, it MUST NOT restore a dislodged entry ([DHT-14](#dht-14-periodic-restore)).
 As nothing keeps it up to date, it MUST NOT answer a `Fetch` or `Stat` with it
 ([DHT-6](#dht-6-per-hop-entry-lookup)); it forwards them instead.
 

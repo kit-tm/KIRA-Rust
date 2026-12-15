@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::{
     Dht,
+    Drain,
     Draining,
     FALLBACK_ATTEMPTS,
     Scheduled,
@@ -59,6 +60,7 @@ impl Dht {
         for (key, handoff) in keys {
             if handoff {
                 let draining = Draining {
+                    kind: Drain::HandOff,
                     to: contact.address,
                     fallback: false,
                 };
@@ -125,10 +127,16 @@ impl Dht {
     /// Restores the draining entry `key` at the *k* closest contacts to it with a digest;
     /// the closest acknowledges it once it holds the entry, which ends the draining
     /// (DHT-24).
+    ///
+    /// A dislodged entry is only restored at the closest contact: this node is no replica.
     pub(super) fn restore_draining(&mut self, key: KeyId) {
+        let n = match self.draining.get(&key).map(|draining| draining.kind) {
+            Some(Drain::Dislodge) => 1,
+            _ => self.config.redundancy,
+        };
         let replicas: Vec<std::net::Ipv6Addr> = match self.overlay.as_ref() {
             Some(overlay) => overlay
-                .closest(&key, self.config.redundancy)
+                .closest(&key, n)
                 .into_iter()
                 .map(|contact| contact.address)
                 .collect(),
@@ -146,34 +154,58 @@ impl Dht {
     }
 
     /// Removes expired entries (including tombstones) (DHT-16), and entries this node is
-    /// no replica of anymore (dislodgement, DHT-17), unless they drain (DHT-24).
+    /// no replica of anymore once a closer node confirmed to hold them (dislodgement,
+    /// DHT-17). The other entries this node is no replica of start draining (DHT-24).
     pub(super) fn collect(&mut self) {
         let now = self.now;
         let expired = self.store.collect(now);
         self.settle_draining();
 
-        let mut dislodged = 0;
-        if let Some(overlay) = self.overlay.as_ref() {
-            // a draining entry may be the only copy
-            let keys: Vec<KeyId> = self
-                .store
-                .entries(now)
-                .map(|(key, _)| *key)
-                .filter(|key| !self.draining.contains_key(key))
-                .filter(|key| !overlay.is_replica(key, self.config.redundancy))
-                .collect();
-            dislodged = keys.len();
-            for key in keys {
-                self.store.remove(&key);
-            }
+        let Some(overlay) = self.overlay.as_ref() else {
+            return;
+        };
+        let (dislodged, undrained): (Vec<KeyId>, Vec<KeyId>) = self
+            .store
+            .entries(now)
+            .map(|(key, _)| *key)
+            .filter(|key| !self.draining.contains_key(key))
+            .filter(|key| !overlay.is_replica(key, self.config.redundancy))
+            .partition(|key| self.dislodged.contains(key));
+        for key in &dislodged {
+            self.store.remove(key);
+            self.dislodged.remove(key);
         }
-        if expired + dislodged > 0 {
+        for key in &undrained {
+            self.drain_dislodged(*key);
+        }
+        if expired + dislodged.len() + undrained.len() > 0 {
             tracing::debug!(
                 expired,
-                dislodged,
+                dislodged = dislodged.len(),
+                draining = undrained.len(),
                 stored = self.store.len(),
                 "Collected entries"
             );
         }
+    }
+
+    /// Drains the entry `key` this node is no replica of: it keeps it until the closest
+    /// node it knows to the key confirmed that it holds it (DHT-17, DHT-24).
+    fn drain_dislodged(&mut self, key: KeyId) {
+        let Some(closest) = self.overlay.as_ref().and_then(|overlay| {
+            overlay
+                .closest(&key, 1)
+                .first()
+                .map(|contact| contact.address)
+        }) else {
+            return;
+        };
+        let draining = Draining {
+            kind: Drain::Dislodge,
+            to: closest,
+            fallback: true,
+        };
+        self.draining.insert(key, draining);
+        self.restore_draining(key);
     }
 }

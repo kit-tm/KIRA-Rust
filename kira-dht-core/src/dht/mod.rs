@@ -200,13 +200,24 @@ struct Attempt {
     handoff: bool,
 }
 
-/// An entry this node was root of, not yet handed off to the new root (DHT-24).
+/// An entry this node holds until a closer node confirmed that it holds it (DHT-24).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Draining {
-    /// The new root the entry is handed off to.
+    kind: Drain,
+    /// The node the entry is handed off to.
     to: Ipv6Addr,
-    /// The hand-off failed: periodic restores confirm it at the closest replica.
+    /// Periodic restores confirm the hand-off at the closest replica: the proactive
+    /// restore of a hand-off failed, or the entry is dislodged.
     fallback: bool,
+}
+
+/// Why an entry drains (DHT-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drain {
+    /// This node was root and handed the entry off to a closer contact.
+    HandOff,
+    /// This node is no replica of the key anymore (DHT-17).
+    Dislodge,
 }
 
 /// Attempts of a Pull without a response.
@@ -285,8 +296,11 @@ pub struct Dht {
     churn: churn::Churn,
     /// Proactive restores and when they are due.
     scheduled: Vec<(Instant, Scheduled)>,
-    /// Entries not yet handed off to their new root (DHT-24).
+    /// Entries not yet handed off to a closer node (DHT-24).
     draining: BTreeMap<KeyId, Draining>,
+    /// Entries this node is no replica of that a closer node confirmed to hold: deleted
+    /// by the next collect (DHT-17).
+    dislodged: BTreeSet<KeyId>,
 }
 
 /// How a key-based routed request continues at this node.
@@ -320,6 +334,7 @@ impl Dht {
             churn: churn::Churn::new(&config, now),
             scheduled: Vec::new(),
             draining: BTreeMap::new(),
+            dislodged: BTreeSet::new(),
             config,
             secret,
             rng,
@@ -1012,28 +1027,44 @@ impl Dht {
         }
     }
 
-    /// `to` confirmed that it holds the draining entry `key` (DHT-24).
+    /// `to` confirmed that it holds the draining entry `key` (DHT-24): this node is a
+    /// replica of it, or the entry is dislodged.
     ///
-    /// Only the new root confirms the hand-off; after it failed, the closest replica of a
-    /// periodic restore does.
+    /// Only the target of the hand-off confirms it; with periodic restores, the closest
+    /// replica does.
     fn handed_off(&mut self, key: KeyId, to: Ipv6Addr) {
-        if self
+        if !self
             .draining
             .get(&key)
             .is_some_and(|draining| draining.fallback || draining.to == to)
         {
-            self.draining.remove(&key);
-            tracing::debug!(%key, %to, "Handed off an entry");
+            return;
+        }
+        self.draining.remove(&key);
+        tracing::debug!(%key, %to, "Handed off an entry");
+        let k = self.config.redundancy;
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| !overlay.is_replica(&key, k))
+        {
+            self.dislodged.insert(key);
         }
     }
 
-    /// Drops the draining state of the entries this node is root of again, or doesn't
-    /// hold anymore (DHT-24).
+    /// Drops the draining state of the entries this node doesn't hold anymore or is root
+    /// of again, and of dislodged entries this node is a replica of again (DHT-24).
     fn settle_draining(&mut self) {
         let (store, overlay, now) = (&self.store, self.overlay.as_ref(), self.now);
-        self.draining.retain(|key, _| {
-            store.get(key, now).is_some() && overlay.is_some_and(|overlay| !overlay.is_root(key))
+        let k = self.config.redundancy;
+        let held = |key: &KeyId| store.get(key, now).is_some();
+        let replica = |key: &KeyId| overlay.is_none_or(|overlay| overlay.is_replica(key, k));
+        self.draining.retain(|key, draining| {
+            held(key)
+                && overlay.is_some_and(|overlay| !overlay.is_root(key))
+                && (draining.kind == Drain::HandOff || !replica(key))
         });
+        self.dislodged.retain(|key| held(key) && !replica(key));
     }
 
     /// Sends the acknowledgement a Restore asked for.

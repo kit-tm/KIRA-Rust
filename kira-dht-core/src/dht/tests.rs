@@ -806,34 +806,72 @@ fn hand_off_from_128(sim: &mut Sim, config: &Config) {
     sim.knows(128, &[1, 129, 130, 131]);
 }
 
-/// A node that isn't a replica of a key anymore never restores its entry and deletes it
-/// with the next collect (DHT-17).
+/// A node that isn't a replica of a key anymore deletes its entry once the closest node
+/// it knows confirmed to hold it, and restores it nowhere else (DHT-17, DHT-24).
 #[test]
-fn dislodged_entries_are_collected_without_restores() {
+fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
-        restore_interval: Duration::from_secs(20),
-        // the first collect runs after 120 s at the earliest
-        collect_interval: Duration::from_secs(240),
+        restore_interval: Duration::from_secs(3600),
+        collect_interval: Duration::from_secs(60),
         ..Config::default()
     };
     sim.spawn(1, &config);
     hand_off_from_128(&mut sim, &config);
-    // 1 confirmed the hand-off; it isn't among the 3 closest contacts of 128
     assert!(sim.holds(1, KEY));
+    // 1 isn't among the 3 closest contacts of 128
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
 
     let sent = sim.sent_by(128);
-    sim.advance(config.restore_interval * 3);
-    assert_eq!(sim.sent_by(128), sent);
+    sim.advance(Duration::from_secs(300));
+    assert!(!sim.holds(128, KEY));
     for neighbor in [129, 130, 131] {
         assert!(!sim.holds(neighbor, KEY));
     }
-    // kept until the next collect, which deletes it before it expires after 600 s
-    assert!(sim.holds(128, KEY));
-    sim.advance(Duration::from_secs(400));
-    assert!(!sim.holds(128, KEY));
+    // the acknowledged digest to 1
+    assert_eq!(sim.sent_by(128) - sent, 1);
+}
+
+/// A node that received an entry without being root or replica of its key, e.g. by a
+/// hand-off from a node that didn't know the root, keeps it until the root confirmed to
+/// hold it (DHT-24).
+#[test]
+fn received_entries_of_no_replica_drain_to_the_root() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        collect_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    // 1 is the root of KEY; 16 knows it, but 17, 18 and 19 are its closest contacts
+    for id in [1, 16, 17, 18, 19, 32] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(16, &[1, 17, 18, 19]);
+    // 1 can't be reached while 16 receives the entry: its forward to 1 gets lost
+    sim.set_down(1, true);
+    sim.event(32, KiraEvent::Disconnected);
+    sim.put(32, KEY, EntryType::Single, None, b"v").unwrap();
+    sim.event(
+        32,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(32),
+            address: address(32),
+        }),
+    );
+    // 32 hands the entry off to 16, which it takes for the new root
+    sim.knows(32, &[16]);
+    assert!(sim.holds(16, KEY));
+    sim.advance(Duration::from_secs(30));
+    sim.set_down(1, false);
+    assert!(!sim.holds(1, KEY));
+
+    // 16's collects drain the entry to 1 instead of deleting it
+    sim.advance(Duration::from_secs(300));
+    assert!(sim.holds(1, KEY));
+    assert!(!sim.holds(16, KEY));
 }
 
 /// A root never deletes an entry it didn't hand off: it drains, restoring it
@@ -1492,4 +1530,43 @@ fn received_elements_are_forwarded_at_once() {
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
     // 4 acknowledgements to 8, one forwarded digest to 1 and the 4 Pulled responses
     assert_eq!(sim.sent_by(2) - sent, 4 + 1 + 4);
+}
+
+/// A node draining an entry it is no replica of keeps it as replica when it becomes one
+/// again (DHT-24).
+#[test]
+fn dislodged_entries_drain_back_to_replica() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        collect_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    // 16 holds KEY as replica while it only knows 1, the root
+    for id in [1, 16] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(1, &[16]);
+    sim.knows(16, &[1]);
+    sim.put(16, KEY, EntryType::Single, None, b"v").unwrap();
+    assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
+
+    // 16 learns closer contacts of its own and isn't a replica anymore; 1 is unreachable,
+    // so the draining isn't confirmed
+    sim.set_down(1, true);
+    for id in [17, 18, 19] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(16, &[17, 18, 19]);
+    sim.advance(Duration::from_secs(200));
+    assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
+
+    // they vanish: 16 is a replica again
+    for id in [17, 18, 19] {
+        sim.event(16, KiraEvent::Contact(ContactEvent::Invalid(contact(id))));
+    }
+    assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
+    sim.advance(Duration::from_secs(200));
+    assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
 }
