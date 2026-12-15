@@ -64,11 +64,12 @@ use crate::{
         wire_units,
     },
     store::{
-        RestoreEntry,
+        Sender,
         Store,
         StoreError,
         StoreMode,
         StoreRequest,
+        SyncEntry,
         Target,
         Units,
     },
@@ -774,11 +775,17 @@ impl Dht {
         result.unwrap_or_else(|e| rpc::Response::Error(e.into()))
     }
 
-    /// Whether `sender` is authoritative for `key` from this node's view (DHT-2).
-    fn is_authoritative(&self, key: &KeyId, sender: &NodeId) -> bool {
-        self.overlay
+    /// Who `sender` is for `key` from this node's view (DHT-2).
+    fn sender(&self, key: &KeyId, sender: &NodeId) -> Sender {
+        if self
+            .overlay
             .as_ref()
             .is_some_and(|overlay| overlay.is_authoritative(key, sender))
+        {
+            Sender::Authoritative
+        } else {
+            Sender::Peer
+        }
     }
 
     /// Merges the digest of a Restore and pulls the values this node needs from its
@@ -787,7 +794,7 @@ impl Dht {
     /// A Restore asking for an acknowledgement is acknowledged once this node holds its
     /// units: right away, or after pulling the values it lacks (DHT-15).
     fn restored(&mut self, request: SyncReq, acknowledge: Option<Acknowledge>) {
-        let authoritative = self.is_authoritative(&request.key, &request.origin.id);
+        let sender = self.sender(&request.key, &request.origin.id);
         // a proactive restore carries the values instead of a digest (DHT-13)
         let received = match &request.content {
             SyncContent::Digest(_) => None,
@@ -804,10 +811,8 @@ impl Dht {
                 })
             }
         };
-        let needed = received_entry(request.entry_type, request.content).and_then(|entry| {
-            self.store
-                .restore(request.key, entry, authoritative, self.now)
-        });
+        let needed = received_entry(request.entry_type, request.content)
+            .and_then(|entry| self.store.merge(request.key, entry, sender, self.now));
         match (needed, acknowledge) {
             (Some(needed), _) => self.pull(request.origin, request.key, needed, acknowledge),
             (None, Some(acknowledge)) => self.acknowledge(acknowledge),
@@ -826,7 +831,7 @@ impl Dht {
         let Some(needed) = request.needed() else {
             return rpc::Response::Error(RpcError::Invalid);
         };
-        let Some(entry) = self.store.restore_entry(&key, &needed, false, self.now) else {
+        let Some(entry) = self.store.sync_entry(&key, &needed, self.now) else {
             return rpc::Response::Error(RpcError::NotFound);
         };
         let (entry_type, units) = wire_units(entry);
@@ -865,7 +870,7 @@ impl Dht {
         if replicas.is_empty() {
             return;
         }
-        self.store.mark_restored(&request.key, self.now);
+        self.store.mark_synced(&request.key, self.now);
         let request = rpc::Request::Replicate(PublishReq { origin, ..request });
         for replica in replicas {
             if let Err(e) = self.transport.notify(replica, request.clone()) {
@@ -881,7 +886,7 @@ impl Dht {
         if replicas.is_empty() {
             return;
         }
-        self.store.mark_restored(&key, self.now);
+        self.store.mark_synced(&key, self.now);
         for replica in replicas {
             self.restore(replica, key, &units);
         }
@@ -892,7 +897,7 @@ impl Dht {
     /// Authoritative if no valid contact is closer to the key than the sender (DHT-2);
     /// otherwise, e.g. while the overlay views differ, the rules of the root apply.
     fn replicated(&mut self, request: PublishReq) {
-        let authoritative = self.is_authoritative(&request.key, &request.origin.id);
+        let sender = self.sender(&request.key, &request.origin.id);
         let key = request.key;
         let target = match Target::new(request.entry_type.into(), request.selector.into()) {
             Ok(target) => target,
@@ -909,12 +914,12 @@ impl Dht {
             token: request.token,
             mode: StoreMode::from(request.mode),
         };
-        let result = if authoritative {
-            self.store.store_authoritative(request, self.now)
-        } else {
-            self.store
+        let result = match sender {
+            Sender::Authoritative => self.store.store_authoritative(request, self.now),
+            Sender::Peer => self
+                .store
                 .store(request, self.config.max_lifetime, self.now)
-                .map(|_| ())
+                .map(|_| ()),
         };
         match result {
             // a newer revision may reach a dislodged entry: it drains again (DHT-24)
@@ -922,7 +927,7 @@ impl Dht {
                 self.dislodged.remove(&key);
             }
             Err(e) => {
-                tracing::debug!(%key, authoritative, error = ?e, "Replicated store not applied")
+                tracing::debug!(%key, ?sender, error = ?e, "Replicated store not applied")
             }
         }
     }
@@ -1174,7 +1179,7 @@ impl Dht {
         let Some(origin) = self.origin() else {
             return Vec::new();
         };
-        let Some(entry) = self.store.restore_entry(&key, units, false, self.now) else {
+        let Some(entry) = self.store.sync_entry(&key, units, self.now) else {
             return Vec::new();
         };
         let (entry_type, units) = wire_units(entry);
@@ -1258,11 +1263,11 @@ impl Dht {
             return;
         };
         let received: BTreeSet<String> = match &entry {
-            RestoreEntry::Dictionary(pairs) => pairs.keys().cloned().collect(),
-            RestoreEntry::Single(_) | RestoreEntry::Array(_) => BTreeSet::new(),
+            SyncEntry::Dictionary(pairs) => pairs.keys().cloned().collect(),
+            SyncEntry::Single(_) | SyncEntry::Array(_) => BTreeSet::new(),
         };
-        let authoritative = self.is_authoritative(&key, &from.id);
-        self.store.restore(key, entry, authoritative, self.now);
+        let sender = self.sender(&key, &from.id);
+        self.store.merge(key, entry, sender, self.now);
         self.dislodged.remove(&key);
         let units = if received.is_empty() {
             Units::All

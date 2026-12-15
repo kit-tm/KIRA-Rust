@@ -45,9 +45,9 @@ use crate::{
     store::{
         Content,
         Elements,
-        RestoreEntry,
-        RestoreUnit,
         StoreMode,
+        SyncEntry,
+        SyncUnit,
         UnitStat,
         Units,
     },
@@ -470,7 +470,7 @@ pub struct WireUnit {
 }
 
 /// The units of `entry` with their values, for a [SyncContent::Values] or [PulledRsp].
-pub fn wire_units(entry: RestoreEntry) -> (WireEntryType, Vec<WireUnit>) {
+pub fn wire_units(entry: SyncEntry) -> (WireEntryType, Vec<WireUnit>) {
     let bytes = |value: Vec<u8>| WireUnitValue::Bytes(Bytes(value));
     let array = |elements: Elements| {
         WireUnitValue::Array(List(
@@ -485,9 +485,9 @@ pub fn wire_units(entry: RestoreEntry) -> (WireEntryType, Vec<WireUnit>) {
     };
     let entry_type = entry.entry_type().into();
     let units = match entry {
-        RestoreEntry::Single(unit) => vec![wire_unit(None, unit, bytes)],
-        RestoreEntry::Array(unit) => vec![wire_unit(None, unit, array)],
-        RestoreEntry::Dictionary(pairs) => pairs
+        SyncEntry::Single(unit) => vec![wire_unit(None, unit, bytes)],
+        SyncEntry::Array(unit) => vec![wire_unit(None, unit, array)],
+        SyncEntry::Dictionary(pairs) => pairs
             .into_iter()
             .map(|(id, unit)| wire_unit(Some(id), unit, bytes))
             .collect(),
@@ -503,13 +503,13 @@ pub fn wire_digests(units: Vec<WireUnit>) -> Vec<WireDigest> {
 /// `unit` on the wire, `wire` encodes its value.
 fn wire_unit<V: Default>(
     key: Option<String>,
-    unit: RestoreUnit<V>,
+    unit: SyncUnit<V>,
     wire: impl Fn(V) -> WireUnitValue,
 ) -> WireUnit {
     let (exists, value) = match unit.content {
         Content::Digest { exists } => (exists, V::default()),
         // a tombstone carries the empty value of its type
-        Content::Full(value) => (value.is_some(), value.unwrap_or_default()),
+        Content::Value(value) => (value.is_some(), value.unwrap_or_default()),
     };
     WireUnit {
         digest: WireDigest {
@@ -527,7 +527,7 @@ fn wire_unit<V: Default>(
 ///
 /// Units that don't fit the type are left out.
 /// [`None`] if a Single entry or an Array has no unit left.
-pub fn received_entry(entry_type: WireEntryType, content: SyncContent) -> Option<RestoreEntry> {
+pub fn received_entry(entry_type: WireEntryType, content: SyncContent) -> Option<SyncEntry> {
     let bytes = |value| match value {
         WireUnitValue::Bytes(value) => Some(value.0),
         WireUnitValue::Array(_) => None,
@@ -555,12 +555,12 @@ pub fn received_entry(entry_type: WireEntryType, content: SyncContent) -> Option
         EntryType::Single => units
             .filter(|(digest, _)| digest.key.0.is_none())
             .find_map(|(digest, value)| received_unit(digest, value, bytes))
-            .map(RestoreEntry::Single),
+            .map(SyncEntry::Single),
         EntryType::Array => units
             .filter(|(digest, _)| digest.key.0.is_none())
             .find_map(|(digest, value)| received_unit(digest, value, array))
-            .map(RestoreEntry::Array),
-        EntryType::Dictionary => Some(RestoreEntry::Dictionary(
+            .map(SyncEntry::Array),
+        EntryType::Dictionary => Some(SyncEntry::Dictionary(
             units
                 .filter_map(|(mut digest, value)| {
                     let id = digest.key.0.take()?.0;
@@ -578,17 +578,17 @@ fn received_unit<V>(
     digest: WireDigest,
     value: Option<WireUnitValue>,
     decode: impl Fn(WireUnitValue) -> Option<V>,
-) -> Option<RestoreUnit<V>> {
+) -> Option<SyncUnit<V>> {
     let content = match value {
         None => Content::Digest {
             exists: digest.exists,
         },
         Some(wire) => {
             let value = decode(wire)?;
-            Content::Full(digest.exists.then_some(value))
+            Content::Value(digest.exists.then_some(value))
         }
     };
-    Some(RestoreUnit {
+    Some(SyncUnit {
         revision: digest.revision,
         remaining: digest.remaining.into(),
         token: digest.token,
@@ -1073,27 +1073,27 @@ mod tests {
 
     #[test]
     fn received_entries_roundtrip() {
-        fn unit<V>(content: Content<V>) -> RestoreUnit<V> {
-            RestoreUnit {
+        fn unit<V>(content: Content<V>) -> SyncUnit<V> {
+            SyncUnit {
                 revision: 3,
                 remaining: Duration::from_secs(1),
                 token: Token([7; 32]),
                 content,
             }
         }
-        let single = RestoreEntry::Single(unit(Content::Full(Some(b"v".to_vec()))));
+        let single = SyncEntry::Single(unit(Content::Value(Some(b"v".to_vec()))));
         let entries = [
             single.clone(),
-            RestoreEntry::Single(unit(Content::Full(None))),
-            RestoreEntry::Array(unit(Content::Full(Some(Elements::from([(
+            SyncEntry::Single(unit(Content::Value(None))),
+            SyncEntry::Array(unit(Content::Value(Some(Elements::from([(
                 1,
                 b"a".to_vec(),
             )]))))),
-            RestoreEntry::Array(unit(Content::Full(None))),
-            RestoreEntry::Dictionary(
+            SyncEntry::Array(unit(Content::Value(None))),
+            SyncEntry::Dictionary(
                 [
-                    ("a".to_string(), unit(Content::Full(None))),
-                    ("b".to_string(), unit(Content::Full(Some(b"x".to_vec())))),
+                    ("a".to_string(), unit(Content::Value(None))),
+                    ("b".to_string(), unit(Content::Value(Some(b"x".to_vec())))),
                 ]
                 .into(),
             ),
@@ -1105,10 +1105,10 @@ mod tests {
         }
 
         // a digest carries the existence of a unit, not its value
-        let dictionary = RestoreEntry::Dictionary(
+        let dictionary = SyncEntry::Dictionary(
             [
-                ("a".to_string(), unit(Content::Full(None))),
-                ("b".to_string(), unit(Content::Full(Some(b"x".to_vec())))),
+                ("a".to_string(), unit(Content::Value(None))),
+                ("b".to_string(), unit(Content::Value(Some(b"x".to_vec())))),
             ]
             .into(),
         );
@@ -1116,7 +1116,7 @@ mod tests {
         let digest = SyncContent::Digest(List(wire_digests(units)));
         assert_eq!(
             received_entry(entry_type, digest),
-            Some(RestoreEntry::Dictionary(
+            Some(SyncEntry::Dictionary(
                 [
                     ("a".to_string(), unit(Content::Digest { exists: false })),
                     ("b".to_string(), unit(Content::Digest { exists: true })),
@@ -1131,7 +1131,7 @@ mod tests {
         assert_eq!(received_entry(WireEntryType::Array, values()), None);
         assert_eq!(
             received_entry(WireEntryType::Dictionary, values()),
-            Some(RestoreEntry::Dictionary(Default::default()))
+            Some(SyncEntry::Dictionary(Default::default()))
         );
 
         for needed in [Units::All, Units::Pairs(["a".to_string()].into())] {

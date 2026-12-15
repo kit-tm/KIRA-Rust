@@ -106,7 +106,7 @@ impl Dht {
             store
                 .entries(now)
                 .filter(|(key, _)| !fallbacks.contains(key))
-                .filter(|(key, _)| !store.restored_within(key, interval, now))
+                .filter(|(key, _)| !store.synced_within(key, interval, now))
                 .map(|(key, _)| {
                     let replicas = overlay
                         .other_replicas(key, k)
@@ -119,7 +119,7 @@ impl Dht {
                 .collect()
         };
         for (key, replicas) in restores {
-            self.store.mark_restored(&key, now);
+            self.store.mark_synced(&key, now);
             for replica in replicas {
                 self.restore(replica, key, &Units::All);
             }
@@ -147,7 +147,7 @@ impl Dht {
         let Some((closest, others)) = replicas.split_first() else {
             return;
         };
-        self.store.mark_restored(&key, self.now);
+        self.store.mark_synced(&key, self.now);
         let chunks = self.restores(key, &Units::All, true, true);
         self.request_restores(*closest, key, chunks, FALLBACK_ATTEMPTS, true);
         for replica in others {
