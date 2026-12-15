@@ -48,8 +48,8 @@ pub struct Metadata {
     pub token: Token,
     /// Monotonic expiry time.
     pub deadline: Instant,
-    /// Last restore sent or received with the current revision.
-    pub last_restore: Option<Instant>,
+    /// Last sync sent or received with the current revision.
+    pub last_sync: Option<Instant>,
 }
 
 impl Metadata {
@@ -330,7 +330,7 @@ impl From<UnitStat> for ElementStat {
     }
 }
 
-/// Units of an entry selected for a Restore.
+/// Units of an entry selected for a sync.
 ///
 /// Single and Array entries have one unit, which is always selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,7 +350,31 @@ impl Units {
     }
 }
 
-/// What a Restore carries of a unit.
+/// Who sent a unit to merge, from this node's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sender {
+    /// The root of the key: neither this node nor any valid contact is closer to the key
+    /// than the sender. Its state prevails.
+    Authoritative,
+    /// Any other node.
+    Peer,
+}
+
+/// What merging a unit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Merged {
+    /// Took the unit: it was newer, or the sender is authoritative.
+    Taken,
+    /// Holds the revision already; only the lifetime may have changed.
+    Current,
+    /// Kept the own unit: another owner's or an older one from a peer, or one that
+    /// expired or doesn't fit.
+    Rejected,
+    /// Would take the unit of a digest, but lacks its value.
+    NeedsValue,
+}
+
+/// What a sync carries of a unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content<V> {
     /// A digest: The metadata only.
@@ -361,12 +385,12 @@ pub enum Content<V> {
     /// The value.
     ///
     /// [`None`] for a tombstone.
-    Full(Option<V>),
+    Value(Option<V>),
 }
 
-/// State of a unit as carried by a Restore.
+/// State of a unit as carried by a sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreUnit<V> {
+pub struct SyncUnit<V> {
     /// Revision of the unit.
     pub revision: u64,
     /// Remaining lifetime at the sender.
@@ -377,35 +401,30 @@ pub struct RestoreUnit<V> {
     pub content: Content<V>,
 }
 
-impl<V: Clone> RestoreUnit<V> {
-    fn new(unit: &Unit<V>, digest: bool, now: Instant) -> Self {
+impl<V: Clone> SyncUnit<V> {
+    /// The state of `unit` with its value.
+    fn new(unit: &Unit<V>, now: Instant) -> Self {
         Self {
             revision: unit.meta.revision,
             remaining: unit.meta.remaining(now),
             token: unit.meta.token,
-            content: if digest {
-                Content::Digest {
-                    exists: unit.exists(),
-                }
-            } else {
-                Content::Full(unit.value.clone())
-            },
+            content: Content::Value(unit.value.clone()),
         }
     }
 }
 
-/// An entry as carried by a Restore.
+/// An entry as carried by a sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RestoreEntry {
+pub enum SyncEntry {
     /// A Single entry.
-    Single(RestoreUnit<Vec<u8>>),
+    Single(SyncUnit<Vec<u8>>),
     /// An Array.
-    Array(RestoreUnit<Elements>),
+    Array(SyncUnit<Elements>),
     /// Pairs of a Dictionary.
-    Dictionary(BTreeMap<String, RestoreUnit<Vec<u8>>>),
+    Dictionary(BTreeMap<String, SyncUnit<Vec<u8>>>),
 }
 
-impl RestoreEntry {
+impl SyncEntry {
     /// Type of the entry.
     pub fn entry_type(&self) -> EntryType {
         match self {
@@ -515,12 +534,12 @@ impl Store {
         result
     }
 
-    /// Applies a Write or Delete relayed directly by the root (DHT-11) as an authoritative
+    /// Applies a Write or Delete replicated directly by the root (DHT-11) as an authoritative
     /// store (DHT-2): regardless of token and revision, with the lifetime the root granted
     /// instead of the lifetime policy (DHT-4). The token of the request replaces the stored
     /// one; another type replaces the entry.
     ///
-    /// Refreshes are relayed as digest restores instead.
+    /// Refreshes are replicated as digest syncs instead.
     pub fn store_authoritative(
         &mut self,
         request: StoreRequest,
@@ -546,7 +565,7 @@ impl Store {
             revision,
             token,
             deadline: now + lifetime,
-            last_restore: Some(now),
+            last_sync: Some(now),
         };
         let mut entry = self
             .take_live(&key, now)
@@ -673,103 +692,95 @@ impl Store {
         before - self.entries.len()
     }
 
-    /// The `units` of the live entry `key` for a Restore: digests if `digest`, values
-    /// otherwise.
-    pub fn restore_entry(
-        &self,
-        key: &KeyId,
-        units: &Units,
-        digest: bool,
-        now: Instant,
-    ) -> Option<RestoreEntry> {
+    /// The `units` of the live entry `key` with their values, for a sync.
+    pub fn sync_entry(&self, key: &KeyId, units: &Units, now: Instant) -> Option<SyncEntry> {
         Some(match self.get(key, now)? {
-            StoredEntry::Single(unit) => RestoreEntry::Single(RestoreUnit::new(unit, digest, now)),
-            StoredEntry::Array(unit) => RestoreEntry::Array(RestoreUnit::new(unit, digest, now)),
-            StoredEntry::Dictionary(pairs) => RestoreEntry::Dictionary(
+            StoredEntry::Single(unit) => SyncEntry::Single(SyncUnit::new(unit, now)),
+            StoredEntry::Array(unit) => SyncEntry::Array(SyncUnit::new(unit, now)),
+            StoredEntry::Dictionary(pairs) => SyncEntry::Dictionary(
                 pairs
                     .iter()
                     .filter(|(id, unit)| unit.meta.is_live(now) && units.selects(id))
-                    .map(|(id, unit)| (id.clone(), RestoreUnit::new(unit, digest, now)))
+                    .map(|(id, unit)| (id.clone(), SyncUnit::new(unit, now)))
                     .collect(),
             ),
         })
     }
 
-    /// Records that a restore with the current revisions of `key` was sent
-    /// or received.
+    /// Records that a sync with the current revisions of `key` was sent or received.
     ///
-    /// Suppresses periodic restores.
-    pub fn mark_restored(&mut self, key: &KeyId, now: Instant) {
+    /// Suppresses re-replication.
+    pub fn mark_synced(&mut self, key: &KeyId, now: Instant) {
         if let Some(entry) = self.entries.get_mut(key) {
             for meta in entry.metadata_mut() {
-                meta.last_restore = Some(now);
+                meta.last_sync = Some(now);
             }
         }
     }
 
-    /// Whether a restore of `key` was sent or received within `interval` (DHT-14).
-    pub fn restored_within(&self, key: &KeyId, interval: Duration, now: Instant) -> bool {
+    /// Whether a sync of `key` was sent or received within `interval` (DHT-14).
+    pub fn synced_within(&self, key: &KeyId, interval: Duration, now: Instant) -> bool {
         self.get(key, now).is_some_and(|entry| {
             entry.live(now).all(|unit| {
                 unit.meta
-                    .last_restore
+                    .last_sync
                     .is_some_and(|last| now.saturating_duration_since(last) < interval)
             })
         })
     }
 
-    /// Merges a Restore from another replica and returns the units whose
-    /// values are needed: Digests of units this node lacks or holds in an older revision.
+    /// Merges an entry received from `sender` and returns the units whose values are
+    /// needed: digests of units this node would take but lacks the value of.
     ///
-    /// If `authoritative` (no valid contact is closer to the key than the sender), the
-    /// units are taken regardless of token and revision, including their lifetime.
-    /// Otherwise a unit is only taken from the same owner with a higher revision, and an
-    /// existing deadline is never extended.
-    pub fn restore(
+    /// From an [authoritative](Sender::Authoritative) sender, the units are taken
+    /// regardless of token and revision, including their lifetime. From a
+    /// [peer](Sender::Peer), a unit is only taken from the same owner with a higher
+    /// revision, and an existing deadline is never extended.
+    pub fn merge(
         &mut self,
         key: KeyId,
-        restored: RestoreEntry,
-        authoritative: bool,
+        received: SyncEntry,
+        sender: Sender,
         now: Instant,
     ) -> Option<Units> {
         let max_value_size = self.max_value_size;
         let mut entry = self.take_live(&key, now);
-        if let Some(current) = entry.take_if(|entry| entry.entry_type() != restored.entry_type())
-            && !authoritative
+        if let Some(current) = entry.take_if(|entry| entry.entry_type() != received.entry_type())
+            && sender == Sender::Peer
         {
             self.entries.insert(key, current);
             return None;
         }
 
-        let (entry, needed) = match restored {
-            RestoreEntry::Single(restored) => {
+        let (entry, needed) = match received {
+            SyncEntry::Single(received) => {
                 let mut unit = match entry {
                     Some(StoredEntry::Single(unit)) => Some(unit),
                     _ => None,
                 };
                 let fits = |value: &Vec<u8>| value.len() <= max_value_size;
-                let needed = merge(&mut unit, restored, authoritative, now, &fits);
+                let needed = merge(&mut unit, received, sender, now, &fits) == Merged::NeedsValue;
                 (unit.map(StoredEntry::Single), needed.then_some(Units::All))
             }
-            RestoreEntry::Array(restored) => {
+            SyncEntry::Array(received) => {
                 let mut unit = match entry {
                     Some(StoredEntry::Array(unit)) => Some(unit),
                     _ => None,
                 };
                 let fits = |value: &Elements| elements_size(value) <= max_value_size;
-                let needed = merge(&mut unit, restored, authoritative, now, &fits);
+                let needed = merge(&mut unit, received, sender, now, &fits) == Merged::NeedsValue;
                 (unit.map(StoredEntry::Array), needed.then_some(Units::All))
             }
-            RestoreEntry::Dictionary(restored) => {
+            SyncEntry::Dictionary(received) => {
                 let mut pairs = match entry {
                     Some(StoredEntry::Dictionary(pairs)) => pairs,
                     _ => BTreeMap::new(),
                 };
                 let fits = |value: &Vec<u8>| value.len() <= max_value_size;
                 let mut needed = BTreeSet::new();
-                for (id, restored) in restored {
+                for (id, received) in received {
                     let mut unit = pairs.remove(&id);
-                    if merge(&mut unit, restored, authoritative, now, &fits) {
+                    if merge(&mut unit, received, sender, now, &fits) == Merged::NeedsValue {
                         needed.insert(id.clone());
                     }
                     if let Some(unit) = unit {
@@ -839,7 +850,7 @@ impl Change<'_> {
                 revision: self.request.revision,
                 token: self.request.token,
                 deadline: self.deadline(),
-                last_restore: None,
+                last_sync: None,
             },
             value: Some(value),
         }
@@ -951,7 +962,7 @@ impl Change<'_> {
                     return Err(StoreError::NotFound);
                 }
                 unit.meta.revision = self.request.revision;
-                unit.meta.last_restore = None;
+                unit.meta.last_sync = None;
                 Ok(Stored::Updated(unit.meta.remaining(self.now)))
             }
             (StoreMode::Delete, None) => Ok(self.deleted(unit)),
@@ -991,7 +1002,7 @@ impl Change<'_> {
     fn written(&self, meta: &mut Metadata, created: bool) -> Stored {
         meta.revision = self.request.revision;
         meta.deadline = self.deadline();
-        meta.last_restore = None;
+        meta.last_sync = None;
         if created {
             Stored::Created(self.lifetime)
         } else {
@@ -1004,7 +1015,7 @@ impl Change<'_> {
         // the tombstone keeps the token and expires with the entry
         unit.value = None;
         unit.meta.revision = self.request.revision;
-        unit.meta.last_restore = None;
+        unit.meta.last_sync = None;
         Stored::Updated(unit.meta.remaining(self.now))
     }
 
@@ -1043,7 +1054,7 @@ fn store_authoritative(
         (Target::Index(index), value) => {
             let Some(StoredEntry::Array(unit)) = entry else {
                 let Some(value) = value else {
-                    // the root holds the rest of the array; restores bring it
+                    // the root holds the rest of the array; syncs bring it
                     return Err(StoreError::NotFound);
                 };
                 *entry = Some(StoredEntry::Array(Unit {
@@ -1098,7 +1109,7 @@ fn store_authoritative(
                 {
                     unit.value = None;
                     unit.meta.revision = meta.revision;
-                    unit.meta.last_restore = meta.last_restore;
+                    unit.meta.last_sync = meta.last_sync;
                 }
             }
         }
@@ -1118,53 +1129,52 @@ fn replaced<V>(current: Option<Unit<V>>, mut meta: Metadata, value: Option<V>) -
     Unit { meta, value }
 }
 
-/// Merges a `restored` unit into `unit`. Returns whether its value is needed.
+/// Merges a `received` unit from `sender` into `unit`.
 ///
-/// See [Store::restore]. Values that don't `fit` the size limit are ignored.
+/// See [Store::merge]. Values that don't `fit` the size limit are rejected.
 fn merge<V>(
     unit: &mut Option<Unit<V>>,
-    restored: RestoreUnit<V>,
-    authoritative: bool,
+    received: SyncUnit<V>,
+    sender: Sender,
     now: Instant,
     fits: &dyn Fn(&V) -> bool,
-) -> bool {
-    if restored.remaining.is_zero() {
-        return false;
+) -> Merged {
+    if received.remaining.is_zero() {
+        return Merged::Rejected;
     }
-    if let Content::Full(Some(value)) = &restored.content
+    if let Content::Value(Some(value)) = &received.content
         && !fits(value)
     {
-        return false;
+        return Merged::Rejected;
     }
     let meta = Metadata {
-        revision: restored.revision,
-        token: restored.token,
-        deadline: now + restored.remaining,
-        last_restore: Some(now),
+        revision: received.revision,
+        token: received.token,
+        deadline: now + received.remaining,
+        last_sync: Some(now),
     };
     if let Some(current) = unit {
         let same_owner = current.meta.token == meta.token;
         if same_owner && current.meta.revision == meta.revision {
-            // the current revision: only the lifetime may change
-            if !authoritative {
-                current.meta.deadline = current.meta.deadline.min(meta.deadline);
-            } else {
-                current.meta.deadline = meta.deadline;
-            }
-            current.meta.last_restore = Some(now);
-            return false;
+            // the current revision: only the root extends the lifetime
+            current.meta.deadline = match sender {
+                Sender::Authoritative => meta.deadline,
+                Sender::Peer => current.meta.deadline.min(meta.deadline),
+            };
+            current.meta.last_sync = Some(now);
+            return Merged::Current;
         }
         let newer = same_owner && meta.revision > current.meta.revision;
-        if !authoritative && !newer {
-            return false;
+        if sender == Sender::Peer && !newer {
+            return Merged::Rejected;
         }
     }
-    match restored.content {
-        Content::Full(value) => {
+    match received.content {
+        Content::Value(value) => {
             *unit = Some(Unit { meta, value });
-            false
+            Merged::Taken
         }
-        Content::Digest { .. } => true,
+        Content::Digest { .. } => Merged::NeedsValue,
     }
 }
 
@@ -1597,8 +1607,8 @@ mod tests {
             .unwrap();
         assert!(stat.owned);
         assert_eq!(stat.revision, 1);
-        // the replica is in sync: no periodic restore needed right away
-        assert!(replica.restored_within(&KEY, Duration::from_secs(1), now));
+        // the replica is in sync: no re-replication needed right away
+        assert!(replica.synced_within(&KEY, Duration::from_secs(1), now));
 
         // deleting keeps the deadline of the entry
         let later = now + Duration::from_secs(10);
@@ -1610,7 +1620,7 @@ mod tests {
         assert!(!stat.exists);
         assert_eq!(stat.lifetime, HOUR - Duration::from_secs(10));
 
-        // refreshes are relayed as digests
+        // refreshes are replicated as digests
         let refresh = owner.request(Target::Single, 2, StoreMode::Refresh);
         assert_eq!(
             replica.store_authoritative(refresh, later),
@@ -1660,7 +1670,7 @@ mod tests {
             vec![(id("c"), b"2".to_vec())]
         );
 
-        // another type replaces the entry; arrays need the rest from restores
+        // another type replaces the entry; arrays need the rest from syncs
         replica
             .store_authoritative(alice.write(Target::Index(2), 6, b"x"), now)
             .unwrap();
@@ -1680,16 +1690,37 @@ mod tests {
         );
     }
 
-    /// The unit of a Single entry.
-    fn single(entry: RestoreEntry) -> RestoreUnit<Vec<u8>> {
+    /// The digest of `entry`: its units without values.
+    fn digest_of(entry: SyncEntry) -> SyncEntry {
+        fn unit<V>(unit: SyncUnit<V>) -> SyncUnit<V> {
+            let exists = match &unit.content {
+                Content::Value(value) => value.is_some(),
+                Content::Digest { exists } => *exists,
+            };
+            SyncUnit {
+                content: Content::Digest { exists },
+                ..unit
+            }
+        }
         match entry {
-            RestoreEntry::Single(unit) => unit,
+            SyncEntry::Single(u) => SyncEntry::Single(unit(u)),
+            SyncEntry::Array(u) => SyncEntry::Array(unit(u)),
+            SyncEntry::Dictionary(pairs) => {
+                SyncEntry::Dictionary(pairs.into_iter().map(|(id, u)| (id, unit(u))).collect())
+            }
+        }
+    }
+
+    /// The unit of a Single entry.
+    fn single(entry: SyncEntry) -> SyncUnit<Vec<u8>> {
+        match entry {
+            SyncEntry::Single(unit) => unit,
             other => panic!("not a Single entry: {other:?}"),
         }
     }
 
     #[test]
-    fn restore_merges_by_revision() {
+    fn merge_by_revision() {
         let owner = Owner::new();
         let now = Instant::now();
         let mut root = Store::new(100);
@@ -1698,40 +1729,43 @@ mod tests {
             .unwrap();
 
         // a digest of an unknown entry asks for the value
-        let digest = root.restore_entry(&KEY, &Units::All, true, now).unwrap();
+        let digest = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
         assert!(matches!(
             single(digest.clone()).content,
             Content::Digest { exists: true }
         ));
         assert_eq!(
-            replica.restore(KEY, digest.clone(), false, now),
+            replica.merge(KEY, digest.clone(), Sender::Peer, now),
             Some(Units::All)
         );
         assert!(replica.is_empty());
 
-        let full = root.restore_entry(&KEY, &Units::All, false, now).unwrap();
-        assert_eq!(replica.restore(KEY, full.clone(), false, now), None);
+        let full = root.sync_entry(&KEY, &Units::All, now).unwrap();
+        assert_eq!(replica.merge(KEY, full.clone(), Sender::Peer, now), None);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"a".to_vec())]
         );
         // the current revision: nothing needed
-        assert_eq!(replica.restore(KEY, digest, false, now), None);
+        assert_eq!(replica.merge(KEY, digest, Sender::Peer, now), None);
 
         // a newer revision is needed and taken
         root.store(owner.write(Target::Single, 2, b"b"), MAX, now)
             .unwrap();
-        let newer = root.restore_entry(&KEY, &Units::All, true, now).unwrap();
-        assert_eq!(replica.restore(KEY, newer, false, now), Some(Units::All));
-        let newer = root.restore_entry(&KEY, &Units::All, false, now).unwrap();
-        replica.restore(KEY, newer, false, now);
+        let newer = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
+        assert_eq!(
+            replica.merge(KEY, newer, Sender::Peer, now),
+            Some(Units::All)
+        );
+        let newer = root.sync_entry(&KEY, &Units::All, now).unwrap();
+        replica.merge(KEY, newer, Sender::Peer, now);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"b".to_vec())]
         );
 
         // an older revision is ignored
-        assert_eq!(replica.restore(KEY, full, false, now), None);
+        assert_eq!(replica.merge(KEY, full, Sender::Peer, now), None);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"b".to_vec())]
@@ -1739,7 +1773,7 @@ mod tests {
     }
 
     #[test]
-    fn non_authoritative_restore_never_extends_or_changes_owner() {
+    fn peers_never_extend_lifetimes_or_change_owners() {
         let owner = Owner::new();
         let squatter = Owner::new();
         let now = Instant::now();
@@ -1747,42 +1781,47 @@ mod tests {
         let mut replica = Store::new(100);
         root.store(owner.write(Target::Single, 1, b"a"), MAX, now)
             .unwrap();
-        let unit = single(root.restore_entry(&KEY, &Units::All, false, now).unwrap());
-        replica.restore(KEY, RestoreEntry::Single(unit.clone()), false, now);
+        let unit = single(root.sync_entry(&KEY, &Units::All, now).unwrap());
+        replica.merge(KEY, SyncEntry::Single(unit.clone()), Sender::Peer, now);
 
         // same revision with a longer lifetime
-        let longer = RestoreEntry::Single(RestoreUnit {
+        let longer = SyncEntry::Single(SyncUnit {
             remaining: HOUR,
             ..unit.clone()
         });
-        replica.restore(KEY, longer.clone(), false, now);
+        replica.merge(KEY, longer.clone(), Sender::Peer, now);
         let lifetime =
             |store: &Store| store.fetch(&KEY, None, None, now).unwrap().elements[0].lifetime;
         assert_eq!(lifetime(&replica), Duration::from_secs(100));
 
         // another owner with a higher revision
-        let foreign = RestoreEntry::Single(RestoreUnit {
+        let foreign = SyncEntry::Single(SyncUnit {
             token: squatter.token,
             revision: 9,
-            content: Content::Full(Some(b"x".to_vec())),
+            content: Content::Value(Some(b"x".to_vec())),
             ..unit
         });
-        replica.restore(KEY, foreign.clone(), false, now);
+        replica.merge(KEY, foreign.clone(), Sender::Peer, now);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"a".to_vec())]
         );
         // another type
-        replica.restore(KEY, RestoreEntry::Dictionary(BTreeMap::new()), false, now);
+        replica.merge(
+            KEY,
+            SyncEntry::Dictionary(BTreeMap::new()),
+            Sender::Peer,
+            now,
+        );
         assert_eq!(
             replica.fetch(&KEY, None, None, now).unwrap().entry_type,
             EntryType::Single
         );
 
-        // an authoritative restore takes both (DHT-2)
-        replica.restore(KEY, longer, true, now);
+        // an authoritative sender prevails (DHT-2)
+        replica.merge(KEY, longer, Sender::Authoritative, now);
         assert_eq!(lifetime(&replica), HOUR);
-        replica.restore(KEY, foreign, true, now);
+        replica.merge(KEY, foreign, Sender::Authoritative, now);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"x".to_vec())]
@@ -1790,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_merges_dictionaries_per_pair() {
+    fn dictionaries_merge_per_pair() {
         let alice = Owner::new();
         let now = Instant::now();
         let mut root = Store::new(100);
@@ -1799,21 +1838,21 @@ mod tests {
             .unwrap();
         root.store(alice.write(pair("b"), 2, b"2"), MAX, now)
             .unwrap();
-        let full = root.restore_entry(&KEY, &Units::All, false, now).unwrap();
-        replica.restore(KEY, full, false, now);
+        let full = root.sync_entry(&KEY, &Units::All, now).unwrap();
+        replica.merge(KEY, full, Sender::Peer, now);
 
         root.store(alice.write(pair("b"), 3, b"3"), MAX, now)
             .unwrap();
-        let digest = root.restore_entry(&KEY, &Units::All, true, now).unwrap();
-        let needed = replica.restore(KEY, digest, false, now).unwrap();
+        let digest = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
+        let needed = replica.merge(KEY, digest, Sender::Peer, now).unwrap();
         assert_eq!(needed, Units::Pairs(BTreeSet::from(["b".to_string()])));
 
-        let full = root.restore_entry(&KEY, &needed, false, now).unwrap();
-        let RestoreEntry::Dictionary(pairs) = &full else {
+        let full = root.sync_entry(&KEY, &needed, now).unwrap();
+        let SyncEntry::Dictionary(pairs) = &full else {
             panic!("not a Dictionary: {full:?}");
         };
         assert_eq!(pairs.len(), 1);
-        assert_eq!(replica.restore(KEY, full, false, now), None);
+        assert_eq!(replica.merge(KEY, full, Sender::Peer, now), None);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(id("a"), b"1".to_vec()), (id("b"), b"3".to_vec())]
@@ -1821,7 +1860,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_suppress_periodic_restores() {
+    fn syncs_suppress_re_replication() {
         let owner = Owner::new();
         let now = Instant::now();
         let mut store = Store::new(100);
@@ -1829,14 +1868,14 @@ mod tests {
             .store(owner.write(Target::Single, 1, b"a"), MAX, now)
             .unwrap();
         let interval = Duration::from_secs(10);
-        assert!(!store.restored_within(&KEY, interval, now));
-        store.mark_restored(&KEY, now);
-        assert!(store.restored_within(&KEY, interval, now + Duration::from_secs(9)));
-        assert!(!store.restored_within(&KEY, interval, now + Duration::from_secs(10)));
-        // a new revision needs a restore
+        assert!(!store.synced_within(&KEY, interval, now));
+        store.mark_synced(&KEY, now);
+        assert!(store.synced_within(&KEY, interval, now + Duration::from_secs(9)));
+        assert!(!store.synced_within(&KEY, interval, now + Duration::from_secs(10)));
+        // a new revision needs a sync
         store
             .store(owner.write(Target::Single, 2, b"b"), MAX, now)
             .unwrap();
-        assert!(!store.restored_within(&KEY, interval, now));
+        assert!(!store.synced_within(&KEY, interval, now));
     }
 }

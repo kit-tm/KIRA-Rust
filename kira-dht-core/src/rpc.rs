@@ -8,12 +8,13 @@
 //!
 //! Requests carry their [Origin], the response goes straight to its address.
 //! Key-based routed requests (Store, Fetch) also count their overlay hops.
-//! The root relays accepted writes and deletes directly to the replicas ([Body::StoreDirect]).
+//! The root replicates accepted writes and deletes directly to the replicas
+//! ([Request::Replicate]).
 //!
-//! Replicas restore entries with a digest ([Body::Restore]), which is only answered
-//! ([Body::Restored]) if it asks for an acknowledgement. The receiver pulls the values
-//! it lacks or holds in an older revision from the sender ([Body::Pull], answered by
-//! [Body::Pulled]).
+//! Holders synchronize entries ([Request::Sync]) with a digest or with the values; a sync
+//! is only answered ([Response::SyncAck]) if it asks for an acknowledgement. The receiver
+//! pulls the values it lacks or holds in an older revision from the sender
+//! ([Request::Pull], answered by [Response::Pulled]).
 
 use std::{
     io::{
@@ -44,9 +45,9 @@ use crate::{
     store::{
         Content,
         Elements,
-        RestoreEntry,
-        RestoreUnit,
         StoreMode,
+        SyncEntry,
+        SyncUnit,
         UnitStat,
         Units,
     },
@@ -80,11 +81,11 @@ pub struct Message {
 
 impl Message {
     /// A message of the current version.
-    pub fn new(nonce: u64, body: Body) -> Self {
+    pub fn new(nonce: u64, body: impl Into<Body>) -> Self {
         Self {
             version: VERSION,
             nonce,
-            body,
+            body: body.into(),
         }
     }
 
@@ -113,73 +114,73 @@ impl Message {
     }
 }
 
-/// Body of a [Message].
+/// Body of a [Message]: a request or the response to one.
+#[binrw]
+#[brw(big)]
+#[derive(Debug, Clone, PartialEq, Eq, From)]
+pub enum Body {
+    /// A request.
+    #[brw(magic = 1u8)]
+    Request(Request),
+    /// The response to a request.
+    #[brw(magic = 2u8)]
+    Response(Response),
+}
+
+/// A request to another DHT module.
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Body {
-    /// Store, Delete or Refresh.
+pub enum Request {
+    /// Write, Delete or Refresh of the data owner, routed to the root by key.
     ///
-    /// Sent by the data owner to the root (kbr).
+    /// Answered by [Response::Published].
     #[brw(magic = 1u8)]
-    Store(StoreReq),
-    /// Successful Store.
+    Publish(PublishReq),
+    /// A Write or Delete the root accepted, sent directly to the replicas with the
+    /// granted lifetime. The origin is the root. Not answered.
     #[brw(magic = 2u8)]
-    Stored(StoreRsp),
-    /// Fetch or Stat.
+    Replicate(PublishReq),
+    /// Fetch or Stat of a requester, routed by key to the first holder or the root.
     ///
-    /// Sent by a requester. Terminated at the first holder of the value or at
-    /// the root (kbr).
+    /// Answered by [Response::Values] or [Response::Stat].
     #[brw(magic = 3u8)]
     Fetch(FetchReq),
-    /// Values of an entry, the response to a Fetch.
+    /// State of an entry, sent directly to another holder.
+    ///
+    /// Answered by [Response::SyncAck] only if it asks for an acknowledgement.
     #[brw(magic = 4u8)]
-    Values(ValuesRsp),
-    /// Metadata of an entry, the response to a Stat.
+    Sync(SyncReq),
+    /// Values needed after a [Request::Sync], requested from its sender.
+    ///
+    /// Answered by [Response::Pulled].
     #[brw(magic = 5u8)]
-    Stat(StatRsp),
-    /// Digest of an entry.
-    ///
-    /// Sent between replicas (dr). Only answered if it asks for an acknowledgement.
-    #[brw(magic = 6u8)]
-    Restore(RestoreReq),
-    /// Values needed after a [Body::Restore], requested from its sender (dr).
-    #[brw(magic = 7u8)]
     Pull(PullReq),
-    /// The request failed.
-    #[brw(magic = 8u8)]
-    Error(RpcError),
-    /// A Write or Delete accepted by the root.
-    ///
-    /// Relayed directly to the other replicas (dr) with the granted lifetime.
-    /// The origin is the root. Not answered.
-    #[brw(magic = 9u8)]
-    StoreDirect(StoreReq),
-    /// The pulled values, the response to a [Body::Pull].
-    #[brw(magic = 10u8)]
-    Pulled(PulledRsp),
-    /// Acknowledges a [Body::Restore] that asked for it.
-    #[brw(magic = 11u8)]
-    Restored,
 }
 
-impl Body {
-    /// Whether this is a request rather than a response.
-    pub fn is_request(&self) -> bool {
-        match self {
-            Self::Store(_)
-            | Self::StoreDirect(_)
-            | Self::Fetch(_)
-            | Self::Restore(_)
-            | Self::Pull(_) => true,
-            Self::Stored(_)
-            | Self::Values(_)
-            | Self::Stat(_)
-            | Self::Pulled(_)
-            | Self::Restored
-            | Self::Error(_) => false,
-        }
-    }
+/// The response to a [Request].
+#[binrw]
+#[brw(big)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Response {
+    /// The root accepted a [Request::Publish].
+    #[brw(magic = 1u8)]
+    Published(PublishRsp),
+    /// Values of an entry, the response to a Fetch.
+    #[brw(magic = 2u8)]
+    Values(ValuesRsp),
+    /// Metadata of an entry, the response to a Stat.
+    #[brw(magic = 3u8)]
+    Stat(StatRsp),
+    /// The receiver holds the units of a [Request::Sync] that asked for it.
+    #[brw(magic = 4u8)]
+    SyncAck,
+    /// The pulled values, the response to a [Request::Pull].
+    #[brw(magic = 5u8)]
+    Pulled(PulledRsp),
+    /// The request failed.
+    #[brw(magic = 6u8)]
+    Error(RpcError),
 }
 
 /// The node that sent a request.
@@ -197,11 +198,11 @@ pub struct Origin {
     pub address: Ipv6Addr,
 }
 
-/// Store, Delete or Refresh at the root.
+/// Write, Delete or Refresh at the root.
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreReq {
+pub struct PublishReq {
     /// The data owner.
     pub origin: Origin,
     /// Overlay hops so far.
@@ -223,14 +224,14 @@ pub struct StoreReq {
     #[bw(map = |token: &Token| token.0)]
     pub token: Token,
     /// What to do.
-    pub mode: WireStoreMode,
+    pub mode: WirePublishMode,
 }
 
-/// Mode of a [StoreReq].
+/// Mode of a [PublishReq].
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WireStoreMode {
+pub enum WirePublishMode {
     /// Write the value.
     #[brw(magic = 0u8)]
     Write(Bytes),
@@ -242,17 +243,17 @@ pub enum WireStoreMode {
     Refresh,
 }
 
-impl From<WireStoreMode> for StoreMode {
-    fn from(mode: WireStoreMode) -> Self {
+impl From<WirePublishMode> for StoreMode {
+    fn from(mode: WirePublishMode) -> Self {
         match mode {
-            WireStoreMode::Write(value) => Self::Write(value.0),
-            WireStoreMode::Delete => Self::Delete,
-            WireStoreMode::Refresh => Self::Refresh,
+            WirePublishMode::Write(value) => Self::Write(value.0),
+            WirePublishMode::Delete => Self::Delete,
+            WirePublishMode::Refresh => Self::Refresh,
         }
     }
 }
 
-impl From<StoreMode> for WireStoreMode {
+impl From<StoreMode> for WirePublishMode {
     fn from(mode: StoreMode) -> Self {
         match mode {
             StoreMode::Write(value) => Self::Write(Bytes(value)),
@@ -262,11 +263,11 @@ impl From<StoreMode> for WireStoreMode {
     }
 }
 
-/// Successful [StoreReq].
+/// Successful [PublishReq].
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StoreRsp {
+pub struct PublishRsp {
     /// Created a new entry, pair or index rather than updating one.
     #[br(map = |created: u8| created != 0)]
     #[bw(map = |created: &bool| u8::from(*created))]
@@ -396,14 +397,14 @@ impl From<WireUnitStat> for UnitStat {
     }
 }
 
-/// Digest of an entry: The metadata of its units without values.
+/// State of an entry sent to another holder.
 ///
-/// Whether the restore is authoritative is decided by the receiver.
+/// Whether it is authoritative is decided by the receiver.
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreReq {
-    /// The sending replica.
+pub struct SyncReq {
+    /// The sending holder.
     pub origin: Origin,
     /// The entry.
     #[br(map = |bytes: [u8; NodeId::SIZE]| NodeId::from(bytes))]
@@ -411,21 +412,34 @@ pub struct RestoreReq {
     pub key: NodeId,
     /// Type of the entry.
     pub entry_type: WireEntryType,
-    /// Whether the receiver answers with [Body::Restored].
+    /// Whether the receiver answers with [Response::SyncAck] once it holds the units.
     ///
-    /// Otherwise the restore is one-way.
+    /// Otherwise the sync is one-way.
     #[br(map = |acknowledge: u8| acknowledge != 0)]
     #[bw(map = |acknowledge: &bool| u8::from(*acknowledge))]
     pub acknowledge: bool,
-    /// The units without their values.
-    pub units: List<WireUnit>,
+    /// The units.
+    pub content: SyncContent,
 }
 
-/// State of a unit in a [RestoreReq] or [PulledRsp].
+/// The units of a [SyncReq].
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireUnit {
+pub enum SyncContent {
+    /// Metadata only; the receiver pulls the values it needs.
+    #[brw(magic = 1u8)]
+    Digest(List<WireDigest>),
+    /// With their values.
+    #[brw(magic = 2u8)]
+    Values(List<WireUnit>),
+}
+
+/// Metadata of a unit in a digest.
+#[binrw]
+#[brw(big)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireDigest {
     /// Identifier of a pair.
     ///
     /// `None` for Single and Array entries.
@@ -442,12 +456,21 @@ pub struct WireUnit {
     #[br(map = Token)]
     #[bw(map = |token: &Token| token.0)]
     pub token: Token,
-    /// The value, or [`None`] for a digest.
-    pub value: WireOption<WireUnitValue>,
 }
 
-/// The units of `entry` for a [RestoreReq] or [PulledRsp].
-pub fn wire_units(entry: RestoreEntry) -> (WireEntryType, Vec<WireUnit>) {
+/// A unit with its value, in a [SyncContent::Values] or [PulledRsp].
+#[binrw]
+#[brw(big)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireUnit {
+    /// The metadata.
+    pub digest: WireDigest,
+    /// The value; the empty value of the type for a tombstone.
+    pub value: WireUnitValue,
+}
+
+/// The units of `entry` with their values, for a [SyncContent::Values] or [PulledRsp].
+pub fn wire_units(entry: SyncEntry) -> (WireEntryType, Vec<WireUnit>) {
     let bytes = |value: Vec<u8>| WireUnitValue::Bytes(Bytes(value));
     let array = |elements: Elements| {
         WireUnitValue::Array(List(
@@ -462,9 +485,9 @@ pub fn wire_units(entry: RestoreEntry) -> (WireEntryType, Vec<WireUnit>) {
     };
     let entry_type = entry.entry_type().into();
     let units = match entry {
-        RestoreEntry::Single(unit) => vec![wire_unit(None, unit, bytes)],
-        RestoreEntry::Array(unit) => vec![wire_unit(None, unit, array)],
-        RestoreEntry::Dictionary(pairs) => pairs
+        SyncEntry::Single(unit) => vec![wire_unit(None, unit, bytes)],
+        SyncEntry::Array(unit) => vec![wire_unit(None, unit, array)],
+        SyncEntry::Dictionary(pairs) => pairs
             .into_iter()
             .map(|(id, unit)| wire_unit(Some(id), unit, bytes))
             .collect(),
@@ -472,32 +495,39 @@ pub fn wire_units(entry: RestoreEntry) -> (WireEntryType, Vec<WireUnit>) {
     (entry_type, units)
 }
 
+/// The digest of `units`: their metadata without values.
+pub fn wire_digests(units: Vec<WireUnit>) -> Vec<WireDigest> {
+    units.into_iter().map(|unit| unit.digest).collect()
+}
+
 /// `unit` on the wire, `wire` encodes its value.
 fn wire_unit<V: Default>(
     key: Option<String>,
-    unit: RestoreUnit<V>,
+    unit: SyncUnit<V>,
     wire: impl Fn(V) -> WireUnitValue,
 ) -> WireUnit {
     let (exists, value) = match unit.content {
-        Content::Digest { exists } => (exists, None),
+        Content::Digest { exists } => (exists, V::default()),
         // a tombstone carries the empty value of its type
-        Content::Full(value) => (value.is_some(), Some(wire(value.unwrap_or_default()))),
+        Content::Value(value) => (value.is_some(), value.unwrap_or_default()),
     };
     WireUnit {
-        key: WireOption(key.map(Text)),
-        revision: unit.revision,
-        exists,
-        remaining: unit.remaining.into(),
-        token: unit.token,
-        value: WireOption(value),
+        digest: WireDigest {
+            key: WireOption(key.map(Text)),
+            revision: unit.revision,
+            exists,
+            remaining: unit.remaining.into(),
+            token: unit.token,
+        },
+        value: wire(value),
     }
 }
 
-/// The entry carried by the `units` of a [RestoreReq] or [PulledRsp] of `entry_type`.
+/// The entry carried by a [SyncContent] or the units of a [PulledRsp] of `entry_type`.
 ///
 /// Units that don't fit the type are left out.
 /// [`None`] if a Single entry or an Array has no unit left.
-pub fn restore_entry(entry_type: WireEntryType, units: Vec<WireUnit>) -> Option<RestoreEntry> {
+pub fn received_entry(entry_type: WireEntryType, content: SyncContent) -> Option<SyncEntry> {
     let bytes = |value| match value {
         WireUnitValue::Bytes(value) => Some(value.0),
         WireUnitValue::Array(_) => None,
@@ -512,47 +542,56 @@ pub fn restore_entry(entry_type: WireEntryType, units: Vec<WireUnit>) -> Option<
         ),
         WireUnitValue::Bytes(_) => None,
     };
+    let units: Vec<(WireDigest, Option<WireUnitValue>)> = match content {
+        SyncContent::Digest(digests) => digests.0.into_iter().map(|d| (d, None)).collect(),
+        SyncContent::Values(units) => units
+            .0
+            .into_iter()
+            .map(|unit| (unit.digest, Some(unit.value)))
+            .collect(),
+    };
     let units = units.into_iter();
     match EntryType::from(entry_type) {
         EntryType::Single => units
-            .filter(|unit| unit.key.0.is_none())
-            .find_map(|unit| restore_unit(unit, bytes))
-            .map(RestoreEntry::Single),
+            .filter(|(digest, _)| digest.key.0.is_none())
+            .find_map(|(digest, value)| received_unit(digest, value, bytes))
+            .map(SyncEntry::Single),
         EntryType::Array => units
-            .filter(|unit| unit.key.0.is_none())
-            .find_map(|unit| restore_unit(unit, array))
-            .map(RestoreEntry::Array),
-        EntryType::Dictionary => Some(RestoreEntry::Dictionary(
+            .filter(|(digest, _)| digest.key.0.is_none())
+            .find_map(|(digest, value)| received_unit(digest, value, array))
+            .map(SyncEntry::Array),
+        EntryType::Dictionary => Some(SyncEntry::Dictionary(
             units
-                .filter_map(|mut unit| {
-                    let id = unit.key.0.take()?.0;
-                    Some((id, restore_unit(unit, bytes)?))
+                .filter_map(|(mut digest, value)| {
+                    let id = digest.key.0.take()?.0;
+                    Some((id, received_unit(digest, value, bytes)?))
                 })
                 .collect(),
         )),
     }
 }
 
-/// The state of `unit`.
+/// The state of a received unit: a digest without `value`.
 ///
-/// [`None`] if `value` can't decode its value.
-fn restore_unit<V>(
-    unit: WireUnit,
-    value: impl Fn(WireUnitValue) -> Option<V>,
-) -> Option<RestoreUnit<V>> {
-    let content = match unit.value.0 {
+/// [`None`] if `decode` can't decode its value.
+fn received_unit<V>(
+    digest: WireDigest,
+    value: Option<WireUnitValue>,
+    decode: impl Fn(WireUnitValue) -> Option<V>,
+) -> Option<SyncUnit<V>> {
+    let content = match value {
         None => Content::Digest {
-            exists: unit.exists,
+            exists: digest.exists,
         },
         Some(wire) => {
-            let value = value(wire)?;
-            Content::Full(unit.exists.then_some(value))
+            let value = decode(wire)?;
+            Content::Value(digest.exists.then_some(value))
         }
     };
-    Some(RestoreUnit {
-        revision: unit.revision,
-        remaining: unit.remaining.into(),
-        token: unit.token,
+    Some(SyncUnit {
+        revision: digest.revision,
+        remaining: digest.remaining.into(),
+        token: digest.token,
         content,
     })
 }
@@ -581,7 +620,7 @@ pub struct WireIndexed {
     pub value: Bytes,
 }
 
-/// Values needed after a [RestoreReq], requested from its sender.
+/// Values needed after a [SyncReq], requested from its sender.
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -936,10 +975,20 @@ mod tests {
         encoded
     }
 
+    fn digest(key: Option<&str>, revision: u64, exists: bool) -> WireDigest {
+        WireDigest {
+            key: WireOption(key.map(|key| Text(key.to_string()))),
+            revision,
+            exists,
+            remaining: Millis(1000),
+            token: Token([7; 32]),
+        }
+    }
+
     #[test]
     fn requests_roundtrip() {
         let token = Token([7; 32]);
-        let encoded = roundtrip(Body::Store(StoreReq {
+        let publish = PublishReq {
             origin: origin(),
             hops: 3,
             key: NodeId::from(42),
@@ -948,33 +997,41 @@ mod tests {
             revision: 9,
             lifetime: Duration::from_secs(60).into(),
             token,
-            mode: WireStoreMode::Write(Bytes(b"value".to_vec())),
-        }));
+            mode: WirePublishMode::Write(Bytes(b"value".to_vec())),
+        };
+        let encoded = roundtrip(Request::Publish(publish.clone()).into());
         assert_eq!(&encoded[..5], b"KDHT\x01");
         assert_eq!(&encoded[5..13], &0xdead_beef_u64.to_be_bytes());
-        assert_eq!(encoded[13], 1);
+        // a request, a Publish
+        assert_eq!(encoded[13..15], [1, 1]);
 
-        roundtrip(Body::Fetch(FetchReq {
-            origin: origin(),
-            hops: 0,
-            key: NodeId::from(42),
-            entry_type: WireOption(None),
-            selector: WireSelector::Index(7),
-            mode: FetchMode::Stat(token.fingerprint()),
-        }));
-        roundtrip(Body::Restore(RestoreReq {
-            origin: origin(),
-            key: NodeId::from(42),
-            entry_type: WireEntryType::Array,
-            acknowledge: true,
-            units: List(vec![
-                WireUnit {
-                    key: WireOption(None),
-                    revision: 1,
-                    exists: true,
-                    remaining: Millis(1000),
-                    token,
-                    value: WireOption(Some(WireUnitValue::Array(List(vec![
+        roundtrip(
+            Request::Replicate(PublishReq {
+                mode: WirePublishMode::Delete,
+                ..publish
+            })
+            .into(),
+        );
+        roundtrip(
+            Request::Fetch(FetchReq {
+                origin: origin(),
+                hops: 0,
+                key: NodeId::from(42),
+                entry_type: WireOption(None),
+                selector: WireSelector::Index(7),
+                mode: FetchMode::Stat(token.fingerprint()),
+            })
+            .into(),
+        );
+        roundtrip(
+            Request::Sync(SyncReq {
+                origin: origin(),
+                key: NodeId::from(42),
+                entry_type: WireEntryType::Array,
+                acknowledge: true,
+                content: SyncContent::Values(List(vec![WireUnit {
+                    digest: digest(None, 1, true),
+                    value: WireUnitValue::Array(List(vec![
                         WireIndexed {
                             index: 1,
                             value: Bytes(b"a".to_vec()),
@@ -983,67 +1040,98 @@ mod tests {
                             index: 5,
                             value: Bytes(b"b".to_vec()),
                         },
-                    ])))),
-                },
-                WireUnit {
-                    key: WireOption(Some(Text("x".to_string()))),
-                    revision: 2,
-                    exists: false,
-                    remaining: Millis(5),
-                    token,
-                    value: WireOption(None),
-                },
-            ]),
-        }));
-        roundtrip(Body::Pull(PullReq {
-            origin: origin(),
-            key: NodeId::from(1),
-            needed: List(vec![
-                WireOption(None),
-                WireOption(Some(Text("a".to_string()))),
-            ]),
-        }));
+                    ])),
+                }])),
+            })
+            .into(),
+        );
+        roundtrip(
+            Request::Sync(SyncReq {
+                origin: origin(),
+                key: NodeId::from(42),
+                entry_type: WireEntryType::Dictionary,
+                acknowledge: false,
+                content: SyncContent::Digest(List(vec![
+                    digest(Some("x"), 2, false),
+                    digest(Some("y"), 3, true),
+                ])),
+            })
+            .into(),
+        );
+        roundtrip(
+            Request::Pull(PullReq {
+                origin: origin(),
+                key: NodeId::from(1),
+                needed: List(vec![
+                    WireOption(None),
+                    WireOption(Some(Text("a".to_string()))),
+                ]),
+            })
+            .into(),
+        );
     }
 
     #[test]
-    fn restore_entries_roundtrip() {
-        fn unit<V>(content: Content<V>) -> RestoreUnit<V> {
-            RestoreUnit {
+    fn received_entries_roundtrip() {
+        fn unit<V>(content: Content<V>) -> SyncUnit<V> {
+            SyncUnit {
                 revision: 3,
                 remaining: Duration::from_secs(1),
                 token: Token([7; 32]),
                 content,
             }
         }
-        let single = RestoreEntry::Single(unit(Content::Full(Some(b"v".to_vec()))));
+        let single = SyncEntry::Single(unit(Content::Value(Some(b"v".to_vec()))));
         let entries = [
             single.clone(),
-            RestoreEntry::Single(unit(Content::Full(None))),
-            RestoreEntry::Array(unit(Content::Full(Some(Elements::from([(
+            SyncEntry::Single(unit(Content::Value(None))),
+            SyncEntry::Array(unit(Content::Value(Some(Elements::from([(
                 1,
                 b"a".to_vec(),
             )]))))),
-            RestoreEntry::Array(unit(Content::Full(None))),
-            RestoreEntry::Array(unit(Content::Digest { exists: true })),
-            RestoreEntry::Dictionary(
+            SyncEntry::Array(unit(Content::Value(None))),
+            SyncEntry::Dictionary(
                 [
-                    ("a".to_string(), unit(Content::Digest { exists: false })),
-                    ("b".to_string(), unit(Content::Full(Some(b"x".to_vec())))),
+                    ("a".to_string(), unit(Content::Value(None))),
+                    ("b".to_string(), unit(Content::Value(Some(b"x".to_vec())))),
                 ]
                 .into(),
             ),
         ];
         for entry in entries {
             let (entry_type, units) = wire_units(entry.clone());
-            assert_eq!(restore_entry(entry_type, units), Some(entry));
+            let values = SyncContent::Values(List(units));
+            assert_eq!(received_entry(entry_type, values), Some(entry));
         }
+
+        // a digest carries the existence of a unit, not its value
+        let dictionary = SyncEntry::Dictionary(
+            [
+                ("a".to_string(), unit(Content::Value(None))),
+                ("b".to_string(), unit(Content::Value(Some(b"x".to_vec())))),
+            ]
+            .into(),
+        );
+        let (entry_type, units) = wire_units(dictionary);
+        let digest = SyncContent::Digest(List(wire_digests(units)));
+        assert_eq!(
+            received_entry(entry_type, digest),
+            Some(SyncEntry::Dictionary(
+                [
+                    ("a".to_string(), unit(Content::Digest { exists: false })),
+                    ("b".to_string(), unit(Content::Digest { exists: true })),
+                ]
+                .into(),
+            ))
+        );
 
         // units that don't fit the type are left out
         let (_, units) = wire_units(single);
-        assert_eq!(restore_entry(WireEntryType::Array, units.clone()), None);
+        let values = || SyncContent::Values(List(units.clone()));
+        assert_eq!(received_entry(WireEntryType::Array, values()), None);
         assert_eq!(
-            restore_entry(WireEntryType::Dictionary, units),
-            Some(RestoreEntry::Dictionary(Default::default()))
+            received_entry(WireEntryType::Dictionary, values()),
+            Some(SyncEntry::Dictionary(Default::default()))
         );
 
         for needed in [Units::All, Units::Pairs(["a".to_string()].into())] {
@@ -1064,60 +1152,57 @@ mod tests {
 
     #[test]
     fn responses_roundtrip() {
-        roundtrip(Body::Stored(StoreRsp {
-            created: true,
-            lifetime: Millis(100),
-        }));
-        roundtrip(Body::Values(ValuesRsp {
-            entry_type: WireEntryType::Single,
-            elements: List(vec![WireElement {
-                selector: WireSelector::None,
-                lifetime: Millis(1),
-                value: Bytes(vec![0; 1000]),
-            }]),
-        }));
-        roundtrip(Body::Stat(StatRsp {
-            entry_type: WireEntryType::Dictionary,
-            exists: true,
-            revision: u64::MAX,
-            lifetime: Millis(2),
-            owned: false,
-            element: WireOption(Some(WireUnitStat {
-                exists: false,
-                revision: 3,
-                lifetime: Millis(4),
-            })),
-        }));
-        roundtrip(Body::Pulled(PulledRsp {
-            entry_type: WireEntryType::Single,
-            units: List(vec![WireUnit {
-                key: WireOption(None),
-                revision: 1,
+        roundtrip(
+            Response::Published(PublishRsp {
+                created: true,
+                lifetime: Millis(100),
+            })
+            .into(),
+        );
+        roundtrip(
+            Response::Values(ValuesRsp {
+                entry_type: WireEntryType::Single,
+                elements: List(vec![WireElement {
+                    selector: WireSelector::None,
+                    lifetime: Millis(1),
+                    value: Bytes(vec![0; 1000]),
+                }]),
+            })
+            .into(),
+        );
+        roundtrip(
+            Response::Stat(StatRsp {
+                entry_type: WireEntryType::Dictionary,
                 exists: true,
-                remaining: Millis(1000),
-                token: Token([3; 32]),
-                value: WireOption(Some(WireUnitValue::Bytes(Bytes(b"v".to_vec())))),
-            }]),
-        }));
-        roundtrip(Body::Restored);
-        roundtrip(Body::Error(RpcError::Outdated { revision: 17 }));
-        roundtrip(Body::Error(RpcError::HopLimit));
-        roundtrip(Body::StoreDirect(StoreReq {
-            origin: origin(),
-            hops: 0,
-            key: NodeId::from(42),
-            entry_type: WireEntryType::Single,
-            selector: WireSelector::None,
-            revision: 3,
-            lifetime: Millis(10),
-            token: Token([2; 32]),
-            mode: WireStoreMode::Delete,
-        }));
+                revision: u64::MAX,
+                lifetime: Millis(2),
+                owned: false,
+                element: WireOption(Some(WireUnitStat {
+                    exists: false,
+                    revision: 3,
+                    lifetime: Millis(4),
+                })),
+            })
+            .into(),
+        );
+        roundtrip(
+            Response::Pulled(PulledRsp {
+                entry_type: WireEntryType::Single,
+                units: List(vec![WireUnit {
+                    digest: digest(None, 1, true),
+                    value: WireUnitValue::Bytes(Bytes(b"v".to_vec())),
+                }]),
+            })
+            .into(),
+        );
+        roundtrip(Response::SyncAck.into());
+        roundtrip(Response::Error(RpcError::Outdated { revision: 17 }).into());
+        roundtrip(Response::Error(RpcError::HopLimit).into());
     }
 
     #[test]
     fn rejects_malformed_datagrams() {
-        let encoded = Message::new(1, Body::Error(RpcError::NotFound))
+        let encoded = Message::new(1, Response::Error(RpcError::NotFound))
             .encode()
             .unwrap();
         assert!(Message::decode(&encoded[..encoded.len() - 1]).is_err());
@@ -1131,7 +1216,7 @@ mod tests {
 
         let invalid_utf8 = Message::new(
             1,
-            Body::Pull(PullReq {
+            Request::Pull(PullReq {
                 origin: origin(),
                 key: NodeId::from(1),
                 needed: List(vec![WireOption(Some(Text("é".to_string())))]),
@@ -1149,7 +1234,7 @@ mod tests {
     fn refuses_to_encode_overlong_values() {
         let message = Message::new(
             1,
-            Body::Values(ValuesRsp {
+            Response::Values(ValuesRsp {
                 entry_type: WireEntryType::Single,
                 elements: List(vec![WireElement {
                     selector: WireSelector::None,

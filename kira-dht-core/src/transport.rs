@@ -24,6 +24,8 @@ use crate::{
         Body,
         MAX_DATAGRAM,
         Message,
+        Request,
+        Response,
     },
     util::jitter,
 };
@@ -34,7 +36,7 @@ use crate::{
 /// [Transport] encodes messages into datagrams the driver sends ([Transport::poll_datagram]).
 /// It keeps the requests waiting for a response by nonce. Incoming datagrams
 /// are handed to [Transport::receive], which returns either a request for the
-/// [DHT core](crate::node::Dht) or the response together with the purpose of its pending request.
+/// [DHT core](crate::dht::Dht) or the response together with the purpose of its pending request.
 /// A request without a response in time is sent again with a new nonce after a jittered
 /// pause, or given up ([Transport::handle_timeout]).
 ///
@@ -64,10 +66,20 @@ impl<P> Transport<P> {
         }
     }
 
-    /// Sends `message` to `to`.
+    /// Sends the `response` to the request `nonce` to `to`.
     ///
     /// Fails if it can't be encoded into a datagram.
-    pub fn send(&mut self, to: Ipv6Addr, message: &Message) -> Result<(), RpcFailure> {
+    pub fn respond(
+        &mut self,
+        to: Ipv6Addr,
+        nonce: u64,
+        response: Response,
+    ) -> Result<(), RpcFailure> {
+        self.send(to, &Message::new(nonce, response))
+    }
+
+    /// Sends `message` to `to`.
+    fn send(&mut self, to: Ipv6Addr, message: &Message) -> Result<(), RpcFailure> {
         let datagram = message.encode().map_err(|_| RpcFailure::TooLarge)?;
         if datagram.len() > MAX_DATAGRAM {
             return Err(RpcFailure::TooLarge);
@@ -76,10 +88,21 @@ impl<P> Transport<P> {
         Ok(())
     }
 
-    /// Sends a request without waiting for a response, e.g. a full restore.
-    pub fn notify(&mut self, to: Ipv6Addr, body: Body) -> Result<(), RpcFailure> {
+    /// Sends a request without waiting for a response, e.g. a replication.
+    pub fn notify(&mut self, to: Ipv6Addr, request: Request) -> Result<(), RpcFailure> {
         let nonce = self.rng.random();
-        self.send(to, &Message::new(nonce, body))
+        self.send(to, &Message::new(nonce, request))
+    }
+
+    /// Forwards a request towards its key with its original `nonce`: the response goes
+    /// straight to its origin.
+    pub fn forward(
+        &mut self,
+        to: Ipv6Addr,
+        nonce: u64,
+        request: Request,
+    ) -> Result<(), RpcFailure> {
+        self.send(to, &Message::new(nonce, request))
     }
 
     /// Sends a request and waits for its response.
@@ -92,7 +115,7 @@ impl<P> Transport<P> {
     pub fn request(
         &mut self,
         to: Ipv6Addr,
-        body: Body,
+        request: Request,
         attempts: usize,
         purpose: P,
         now: Instant,
@@ -100,7 +123,7 @@ impl<P> Transport<P> {
         self.dispatch(
             Pending {
                 to,
-                body,
+                request,
                 retries: attempts.saturating_sub(1),
                 timeout: self.timeout,
                 deadline: now,
@@ -120,7 +143,7 @@ impl<P> Transport<P> {
     pub fn request_within(
         &mut self,
         to: Ipv6Addr,
-        body: Body,
+        request: Request,
         wait: Duration,
         purpose: P,
         now: Instant,
@@ -128,7 +151,7 @@ impl<P> Transport<P> {
         self.dispatch(
             Pending {
                 to,
-                body,
+                request,
                 retries: 0,
                 timeout: wait,
                 deadline: now,
@@ -147,7 +170,7 @@ impl<P> Transport<P> {
                 break nonce;
             }
         };
-        let message = Message::new(nonce, pending.body.clone());
+        let message = Message::new(nonce, pending.request.clone());
         if let Err(e) = self.send(pending.to, &message) {
             return Err((pending.purpose, e));
         }
@@ -168,11 +191,12 @@ impl<P> Transport<P> {
                 return None;
             }
         };
-        if message.body.is_request() {
-            return Some(Received::Request(message));
-        }
+        let response = match message.body {
+            Body::Request(request) => return Some(Received::Request(message.nonce, request)),
+            Body::Response(response) => response,
+        };
         match self.pending.remove(&message.nonce) {
-            Some(pending) => Some(Received::Response(pending.purpose, message.body)),
+            Some(pending) => Some(Received::Response(pending.purpose, response)),
             None => {
                 tracing::debug!(nonce = message.nonce, "Dropping unexpected response");
                 None
@@ -235,7 +259,7 @@ impl<P> Transport<P> {
 #[derive(Debug)]
 struct Pending<P> {
     to: Ipv6Addr,
-    body: Body,
+    request: Request,
     /// Attempts left after the current one.
     retries: usize,
     /// How long each attempt waits for the response.
@@ -259,10 +283,10 @@ pub enum RpcFailure {
 /// What an incoming datagram is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Received<P> {
-    /// A request for the DHT core to handle.
-    Request(Message),
+    /// A request for the DHT core to handle, with its nonce.
+    Request(u64, Request),
     /// The response to a pending request, with the purpose given to [Transport::request].
-    Response(P, Body),
+    Response(P, Response),
 }
 
 #[cfg(test)]
@@ -279,8 +303,8 @@ mod tests {
         t.pending.len() + t.retrying.len()
     }
 
-    fn request() -> Body {
-        Body::Restore(crate::rpc::RestoreReq {
+    fn sync(units: Vec<crate::rpc::WireUnit>) -> Request {
+        Request::Sync(crate::rpc::SyncReq {
             origin: crate::rpc::Origin {
                 id: 1.into(),
                 address: A,
@@ -288,8 +312,12 @@ mod tests {
             key: 1.into(),
             entry_type: crate::rpc::WireEntryType::Single,
             acknowledge: true,
-            units: crate::rpc::List(Vec::new()),
+            content: crate::rpc::SyncContent::Values(crate::rpc::List(units)),
         })
+    }
+
+    fn request() -> Request {
+        sync(Vec::new())
     }
 
     fn sent(transport: &mut Transport<&'static str>) -> Vec<(Ipv6Addr, Message)> {
@@ -304,20 +332,20 @@ mod tests {
         let mut a = Transport::new(TIMEOUT, 1);
         let mut b = Transport::<()>::new(TIMEOUT, 2);
 
-        a.request(B, request(), 1, "restore", now).unwrap();
+        a.request(B, request(), 1, "sync", now).unwrap();
         let [(to, request)] = sent(&mut a).try_into().unwrap();
         assert_eq!(to, B);
-        let Some(Received::Request(request)) = b.receive(&request.encode().unwrap()) else {
+        let Some(Received::Request(nonce, _)) = b.receive(&request.encode().unwrap()) else {
             panic!("a request");
         };
 
         // an unrelated response is dropped
-        let unrelated = Message::new(request.nonce ^ 1, Body::Error(RpcError::NotFound));
+        let unrelated = Message::new(nonce ^ 1, Response::Error(RpcError::NotFound));
         assert_eq!(a.receive(&unrelated.encode().unwrap()), None);
-        let response = Message::new(request.nonce, Body::Error(RpcError::Token));
+        let response = Message::new(nonce, Response::Error(RpcError::Token));
         assert_eq!(
             a.receive(&response.encode().unwrap()),
-            Some(Received::Response("restore", Body::Error(RpcError::Token)))
+            Some(Received::Response("sync", Response::Error(RpcError::Token)))
         );
         assert_eq!(pending(&a), 0);
         // a duplicate is dropped
@@ -328,9 +356,7 @@ mod tests {
     fn retries_with_new_nonces_and_times_out() {
         let start = Instant::now();
         let mut transport = Transport::new(TIMEOUT, 1);
-        transport
-            .request(B, request(), 3, "restore", start)
-            .unwrap();
+        transport.request(B, request(), 3, "sync", start).unwrap();
         let mut nonces = vec![sent(&mut transport)[0].1.nonce];
 
         let (now, failed) = loop {
@@ -345,7 +371,7 @@ mod tests {
                 break (now, failed);
             }
         };
-        assert_eq!(failed, vec![("restore", RpcFailure::Timeout)]);
+        assert_eq!(failed, vec![("sync", RpcFailure::Timeout)]);
         assert_eq!(nonces.len(), 3);
         nonces.dedup();
         assert_eq!(nonces.len(), 3);
@@ -361,13 +387,13 @@ mod tests {
         let mut transport = Transport::new(TIMEOUT, 1);
         let wait = Duration::from_secs(3);
         transport
-            .request_within(B, request(), wait, "restore", start)
+            .request_within(B, request(), wait, "sync", start)
             .unwrap();
         assert_eq!(sent(&mut transport).len(), 1);
         assert_eq!(transport.poll_timeout(), Some(start + wait));
         assert_eq!(
             transport.handle_timeout(start + wait),
-            vec![("restore", RpcFailure::Timeout)]
+            vec![("sync", RpcFailure::Timeout)]
         );
         assert!(sent(&mut transport).is_empty());
         assert_eq!(transport.poll_timeout(), None);
@@ -377,36 +403,33 @@ mod tests {
     fn late_responses_are_dropped() {
         let now = Instant::now();
         let mut transport = Transport::new(TIMEOUT, 1);
-        transport.request(B, request(), 1, "restore", now).unwrap();
+        transport.request(B, request(), 1, "sync", now).unwrap();
         let nonce = sent(&mut transport)[0].1.nonce;
         assert_eq!(
             transport.handle_timeout(now + TIMEOUT),
-            vec![("restore", RpcFailure::Timeout)]
+            vec![("sync", RpcFailure::Timeout)]
         );
-        let response = Message::new(nonce, Body::Restored);
+        let response = Message::new(nonce, Response::SyncAck);
         assert_eq!(transport.receive(&response.encode().unwrap()), None);
     }
 
     #[test]
     fn refuses_oversized_messages() {
         let mut transport = Transport::<&str>::new(TIMEOUT, 1);
-        let mut body = request();
-        if let Body::Restore(restore) = &mut body {
-            let unit = crate::rpc::WireUnit {
+        let unit = crate::rpc::WireUnit {
+            digest: crate::rpc::WireDigest {
                 key: crate::rpc::WireOption(None),
                 revision: 1,
                 exists: true,
                 remaining: crate::rpc::Millis(1),
                 token: crate::token::Token([0; 32]),
-                value: crate::rpc::WireOption(Some(crate::rpc::WireUnitValue::Bytes(
-                    crate::rpc::Bytes(vec![0; 60_000]),
-                ))),
-            };
-            restore.units.0 = vec![unit.clone(), unit];
-        }
+            },
+            value: crate::rpc::WireUnitValue::Bytes(crate::rpc::Bytes(vec![0; 60_000])),
+        };
+        let body = sync(vec![unit.clone(), unit]);
         assert_eq!(transport.notify(B, body.clone()), Err(RpcFailure::TooLarge));
         assert_eq!(
-            transport.request(B, body, 3, "restore", Instant::now()),
+            transport.request(B, body, 3, "sync", Instant::now()),
             Err(RpcFailure::TooLarge)
         );
         assert_eq!(transport.poll_datagram(), None);

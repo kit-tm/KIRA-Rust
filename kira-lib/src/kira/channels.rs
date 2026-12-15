@@ -30,7 +30,6 @@ use kira_r2kad::domain::{
     UnderlayNeighborDestination,
     UnderlayNeighborUpdate,
     protocol_event::{
-        DebugEvent,
         DroppedPacket,
         NorthboundRequest,
     },
@@ -54,10 +53,6 @@ use crate::io::receiver::ReceivedMessage;
 /// See [crate::io::receiver] for implementations of message receivers.
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::Message] events.
 pub type MessageReceiver = Receiver<ReceivedMessage>;
-/// [Receiver] of [DebugEvents](DebugEvent).
-///
-/// This [Receiver] is used in the [R2KadInputChannels] to construct [DebugEvents](DebugEvent) for [Input::Debug].
-pub type DebugReceiver = Receiver<DebugEvent>;
 /// [Receiver] of [UnderlayNeighborUpdates](UnderlayNeighborUpdate).
 ///
 /// [UnderlayNeighborUpdates](UnderlayNeighborUpdate) can be obtained using the
@@ -88,7 +83,6 @@ pub type ForwardingSender = Sender<(ForwardingTablesUpdate, Span)>;
 #[derive(Debug)]
 #[allow(missing_docs)]
 pub struct R2KadInputChannels {
-    pub debug: DebugReceiver,
     pub protocol_input: MessageReceiver,
     pub underlay: UnderlayReceiver,
     /// Requests of overlay applications (optional).

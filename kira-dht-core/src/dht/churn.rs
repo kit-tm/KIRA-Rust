@@ -3,8 +3,8 @@
 //! The contact changes of the innermost 4 buckets of kirad are counted per window,
 //! relative to the contacts these buckets hold (4 × bucket size). The relative churn of
 //! each window feeds an exponentially weighted moving average that rises fast and falls
-//! slowly. The average delays proactive restores and their retries
-//! ([Churn::delay]), so that restores aren't sent to contacts that are about to change.
+//! slowly. The average delays seeding, forwarding and their retries
+//! ([Churn::delay]), so that syncs aren't sent to contacts that are about to change.
 
 use std::time::{
     Duration,
@@ -62,7 +62,7 @@ impl Churn {
         self.level
     }
 
-    /// The delay of proactive restores and their retries: the churn level times the
+    /// The delay of seeding, forwarding and their retries: the churn level times the
     /// window, at most `max_churn_delay`.
     pub fn delay(&mut self, now: Instant) -> Duration {
         let secs = self.level(now) * self.window.as_secs_f64();

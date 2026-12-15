@@ -56,10 +56,14 @@ Why the change:
  kira-dht-core/src      the sans-IO core
  ├── api.rs             Request, RequestId, Answer, Response = Result<Answer, Error>
  ├── entry.rs           data model: EntryType, Selector, Element, Entry, ...
- ├── node/              Dht: the protocol core
- │   ├── mod.rs           Input/Output, Purpose, receive/route/root/pull/restore
+ ├── dht/               Dht: the protocol core (docs/dht-proto.md)
+ │   ├── mod.rs           Input/Output, Purpose, Scheduled, receive, rpc_done, timers
  │   ├── owner.rs         application operations: per-key queue + Op state machine
- │   ├── maintenance.rs   contact_appeared, periodic_restore, collect
+ │   ├── publication.rs   routing by key, acceptance at the root, replication
+ │   ├── sync.rs          the sync exchange: merge, pull, acknowledge, acknowledged syncs
+ │   ├── maintenance.rs   seeding, forwarding, re-replication, collect
+ │   ├── holding.rs       holding state: Draining (Transfer | Dislodge), Dislodged
+ │   ├── churn.rs         churn delay
  │   └── tests.rs         deterministic Sim (virtual clock, in-memory network)
  ├── transport.rs       pending RPCs by nonce, retries, outbox
  ├── store.rs           BTreeMap<KeyId, StoredEntry>
@@ -73,7 +77,7 @@ IO, and doesn't depend on `kira-northbound`: it has its own `Node`, `Contact` an
 `ContactEvent`, which `kira-dht` converts from kirad's. Its only path to tokio is
 `kira-r2kad` (for `NodeId`), which needs tokio's `sync` feature.
 
-## 3. The core's contract (`node/mod.rs`)
+## 3. The core's contract (`dht/mod.rs`)
 
 ```rust
 Dht::new(config, secret, seed: u64, now: Instant)
@@ -89,7 +93,7 @@ poll_timeout(&self) -> Option<Instant>
 | `handle_input` first runs `handle_timeout(now)`, so a late input never overtakes a due timeout, as in R2Kad. | `Dht::handle_input` |
 | Time never goes back: `self.now = self.now.max(now)`. Everything inside reads `self.now`. | `Dht::handle_timeout` |
 | `poll_output` returns all queued datagrams before any responses. | `Dht::poll_output` |
-| `poll_timeout` is the minimum of collect, restore, keep-alive and the transport deadlines. | `Dht::poll_timeout` |
+| `poll_timeout` is the minimum of collect, re-replication, keep-alive, scheduled tasks and the transport deadlines. | `Dht::poll_timeout` |
 | Every `Input::Request(id, _)` gets exactly one `Output::Response{id, _}`, possibly within the same `handle_input` call (root or no kirad). | `owner.rs` (`respond`) |
 | The core is deterministic: the same seed, inputs and times give the same outputs. | `StdRng` and `BTreeMap`s; tested by `simulations_repeat_exactly` |
 
@@ -119,8 +123,11 @@ failure belongs to. In the node, `P = Purpose`.
 
 - `receive()` passes requests through (`Received::Request`). It drops malformed datagrams,
   unknown nonces, late responses and duplicates.
-- `notify()` is fire-and-forget: one-way Restores and the `StoreDirect` relay.
-- `send()` is for responses, which reuse the request's nonce.
+- `notify()` is fire-and-forget: one-way Syncs and the `Replicate` of the root.
+- `respond()` sends a response with the request's nonce; `forward()` passes a request on
+  towards its key with its nonce, so the response goes straight to the origin.
+- Requests and responses are separate types (`rpc::Request`, `rpc::Response`), so
+  `receive()` hands requests to the core and matches only responses to pending RPCs.
 - A new nonce per attempt means a late response to attempt *n* can't complete attempt
   *n+1*. It gets dropped.
 
@@ -136,19 +143,24 @@ its response or timeout arrives:
                                     Dht::rpc_done(purpose, result)
               ┌──────────────────────────────────┼───────────────────────────────────┐
               ▼                                  ▼                                   ▼
- Purpose::Operation(key)          Purpose::Pull{from, key, needed}     Purpose::Restore{to, key, remaining}
-  → resume_operation(key, r)       → pull_done: merge values, pull     → restore_acknowledged_done:
-    (owner.rs, §6)                   again while some arrive              send next chunk on `Restored`
+ Purpose::Operation(key)          Purpose::Pull{from, key, needed}     Purpose::Sync(AckedSync)
+  → resume_operation(key, r)       → pull_done: merge values, pull     → sync_attempt_done:
+    (owner.rs, §6)                   again while some arrive              next Sync on `SyncAck`, retry
+                                                                           on timeout, confirm at the end
 ```
 
 | Purpose | Attempts | Before |
 |---|---|---|
-| `Operation` (routed Store/Fetch of an app op) | 1 | 1 (`transport.request` without retry) |
-| `Pull` | `REQUEST_ATTEMPTS = 3`, new nonce, jittered pause | `request_retrying` |
-| `Restore` (acknowledged, DHT-13) | 5, each waiting `jitter(3 s × 2^i)` plus the churn delay; values, chunks one after another | async loop over chunks |
-| `Restore` (acknowledged digest of a draining entry, DHT-24) | 3, like DHT-13; again with the next periodic restore | — |
+| `Operation` (routed Publish/Fetch of an app op) | 1 | 1 (`transport.request` without retry) |
+| `Pull` | `PULL_ATTEMPTS = 3`, new nonce, jittered pause | `request_retrying` |
+| `Sync`, `SyncReason::Seeding` or `Transfer` (values) | 5, each waiting `jitter(3 s × 2^i)` plus the churn delay; one Sync after another | async loop over chunks |
+| `Sync`, `SyncReason::Fallback` (digest of a draining entry) | 3, like seeding; again with the next re-replication round | — |
 
-## 6. Application operations (`node/owner.rs`)
+The `SyncReason` decides what an acknowledgement means: a seeding is done, a transfer or
+fallback confirms the draining of the entry (`holding.rs`), which is the only way an entry
+becomes dislodged.
+
+## 6. Application operations (`dht/owner.rs`)
 
 ### 6.1 Per-key queue
 
@@ -227,28 +239,30 @@ application operations on that key and sets `refreshing` so it isn't queued twic
 key gets deleted or overwritten while its refresh is queued, `begin` finds no entry and
 skips the refresh.
 
-## 7. Replication flows (`node/mod.rs`, `node/maintenance.rs`)
+## 7. Replication flows (`dht/publication.rs`, `dht/sync.rs`, `dht/maintenance.rs`)
 
 The protocol is the same as in the task-based design. Only how the waiting is done
 changed:
 
 ```
- Root (store_at_root)                       Replica
- ────────────────────                       ───────
- Write/Delete ─ notify(StoreDirect) ──────▶ stored_direct   (one-way)
- Refresh      ─ notify(Restore digest) ───▶ restored ─▶ store.restore → needed?
-                                                         │
+ Root (publish_at_root)                     Replica
+ ──────────────────────                     ───────
+ Write/Delete ─ notify(Replicate) ────────▶ replicated   (one-way)
+ Refresh      ─ notify(Sync digest) ──────▶ synced ─▶ store.merge → needed?
+                                                        │
                                   ◀── request(Pull, 3, Purpose::Pull{needed}) ──┘
- pulled(): ≤ RESTORE_BUDGET ───────────────▶ pull_done: merge; pull again while values arrive
+ pulled(): ≤ SYNC_BUDGET ──────────────────▶ pull_done: merge; pull again while values arrive
 
- contact_appeared (DHT-13)
-   restore_acknowledged ─ request_within(Restore{ack, values}, backoff, Purpose::Restore{attempt, remaining}) ─▶
-                         ◀── Restored ── next chunk … until remaining is empty
+ seed (contact appeared, DHT-13)
+   sync_acknowledged(Seeding | Transfer) ─ request_within(Sync{ack, values}, backoff, Purpose::Sync) ─▶
+                         ◀── SyncAck ── next Sync … until none remains; a Transfer is confirmed
 ```
 
-`collect`, `periodic_restore` and `keep_alive` are timers in `handle_timeout`. Their next
-due times (`next_collect`, `next_restore` and the minimum `KeepAlive.due`) feed
-`poll_timeout`.
+`collect`, `re_replicate` and `keep_alive` are timers in `handle_timeout`. Their next
+due times (`next_collect`, `next_re_replication` and the minimum `KeepAlive.due`) feed
+`poll_timeout`. Seeding, forwarding and the first sync of a dislodged entry wait in
+`scheduled` for their delay plus the churn delay. After every input, `reconcile_holding`
+lets every entry of no replica drain (invariant H1 of the spec).
 
 ## 8. Driver (`driver.rs`)
 
@@ -272,7 +286,7 @@ loop {
 - `main.rs` seeds the core with `rand::random()`. Determinism therefore only applies when
   a seed is chosen, as in the tests.
 
-## 9. Tests (`node/tests.rs`)
+## 9. Tests (`dht/tests.rs`)
 
 ```
  Sim { now (virtual), nodes: BTreeMap<addr, Dht>, in_flight: VecDeque, down, sent, responses, client inbox }
