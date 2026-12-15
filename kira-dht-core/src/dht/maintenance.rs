@@ -191,7 +191,7 @@ impl Dht {
 
     /// Drains the entry `key` this node is no replica of: it keeps it until the closest
     /// node it knows to the key confirmed that it holds it (DHT-17, DHT-24).
-    fn drain_dislodged(&mut self, key: KeyId) {
+    pub(super) fn drain_dislodged(&mut self, key: KeyId) {
         let Some(closest) = self.overlay.as_ref().and_then(|overlay| {
             overlay
                 .closest(&key, 1)

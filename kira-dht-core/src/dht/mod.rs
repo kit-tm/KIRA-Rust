@@ -892,17 +892,31 @@ impl Dht {
     /// *k* closest contacts, except the senders `from`, without acknowledgement, if this
     /// node knows a closer node to the key (DHT-22).
     ///
-    /// Nodes holding the revision pull nothing and stop the forwarding.
+    /// Nodes holding the revision pull nothing and stop the forwarding. A node that is no
+    /// replica of the key drains the entry instead (DHT-24).
     fn forward(&mut self, key: KeyId, units: &Units, from: &BTreeSet<NodeId>) {
+        let k = self.config.redundancy;
         let targets: Vec<Ipv6Addr> = match &self.overlay {
-            Some(overlay) if overlay.next_hop(&key).is_some() => overlay
-                .forward_targets(&key, self.config.redundancy)
+            Some(overlay) if overlay.next_hop(&key).is_none() => {
+                tracing::debug!(%key, "Not forwarding received elements: no closer node known");
+                return;
+            }
+            Some(overlay) if !overlay.is_replica(&key, k) => {
+                if !self.draining.contains_key(&key) {
+                    tracing::debug!(%key, "Draining received elements: no replica");
+                    self.drain_dislodged(key);
+                }
+                return;
+            }
+            Some(overlay) => overlay
+                .forward_targets(&key, k)
                 .into_iter()
                 .filter(|contact| !from.contains(&contact.id))
                 .map(|contact| contact.address)
                 .collect(),
-            _ => return,
+            None => return,
         };
+        tracing::debug!(%key, ?targets, "Forwarding received elements");
         for target in targets {
             self.restore(target, key, units);
         }

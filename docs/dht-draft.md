@@ -457,6 +457,7 @@ except the senders of the elements, if it knows a valid contact closer to the ke
 It sends it after a delay of 3 s, jittered by ±50 %, plus the churn delay ([DHT-23](#dht-23-churn-signal));
 elements of the entry received meanwhile are sent with it.
 A node that already holds the elements in that revision pulls nothing and forwards nothing.
+A node that is no replica of the key drains the entry instead ([DHT-24](#dht-24-draining)).
 
 The sender of an entry need not know the root: e.g. a node that stored an entry while isolated
 restores it at a new contact C ([DHT-13](#dht-13-proactive-restore)), but C learned the root
@@ -484,7 +485,8 @@ it MUST NOT delete it as dislodged ([DHT-17](#dht-17-dislodgement)) before, as i
 It drains an entry
 
 * as root that hands it off to a closer contact C ([DHT-13](#dht-13-proactive-restore)), with the values; and
-* as dislodged node, found by the periodic expiry ([DHT-16](#dht-16-expiry)): it sends an acknowledged digest
+* as dislodged node, found by the periodic expiry ([DHT-16](#dht-16-expiry)) or when it received the entry
+  ([DHT-22](#dht-22-forwarding-restore)): it sends an acknowledged digest
   only to the closest contact it knows to the key, with every periodic restore ([DHT-14](#dht-14-periodic-restore)),
   which acknowledges it once it holds the entry ([DHT-15](#dht-15-digest-restore)).
 

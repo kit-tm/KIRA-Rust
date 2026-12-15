@@ -850,7 +850,7 @@ fn received_entries_of_no_replica_drain_to_the_root() {
         sim.spawn(id, &config);
     }
     sim.knows(16, &[1, 17, 18, 19]);
-    // 1 can't be reached while 16 receives the entry: its forward to 1 gets lost
+    // 1 can't be reached while 16 receives the entry
     sim.set_down(1, true);
     sim.event(32, KiraEvent::Disconnected);
     sim.put(32, KEY, EntryType::Single, None, b"v").unwrap();
@@ -864,13 +864,15 @@ fn received_entries_of_no_replica_drain_to_the_root() {
     // 32 hands the entry off to 16, which it takes for the new root
     sim.knows(32, &[16]);
     assert!(sim.holds(16, KEY));
-    sim.advance(Duration::from_secs(30));
     sim.set_down(1, false);
     assert!(!sim.holds(1, KEY));
 
-    // 16's collects drain the entry to 1 instead of deleting it
-    sim.advance(Duration::from_secs(300));
+    // instead of forwarding it, 16 drains the entry to 1 a few seconds later, before
+    // any collect, and deletes it with a collect after 1 confirmed to hold it
+    sim.advance(Duration::from_secs(10));
     assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(16)[0].role, api::Role::Dislodged);
+    sim.advance(Duration::from_secs(300));
     assert!(!sim.holds(16, KEY));
 }
 
