@@ -645,6 +645,28 @@ impl Dht {
         }
     }
 
+    /// Restores the `units` of `key` this node just pulled from `from` at the contacts
+    /// closer to the key and the *k* closest contacts, without acknowledgement (DHT-22).
+    ///
+    /// The node that sent the entry may not know the root: otherwise the entry would wait
+    /// for the periodic restore of a node that knows it, which the restores of the sender
+    /// keep suppressing (DHT-14). Nodes holding the revision pull nothing and stop the
+    /// forwarding.
+    fn forward_received(&mut self, from: Origin, key: KeyId, units: &Units) {
+        let targets: Vec<Ipv6Addr> = match &self.overlay {
+            Some(overlay) => overlay
+                .forward_targets(&key, self.config.redundancy)
+                .into_iter()
+                .filter(|contact| contact.id != from.id)
+                .map(|contact| contact.address)
+                .collect(),
+            None => return,
+        };
+        for target in targets {
+            self.restore(target, key, units);
+        }
+    }
+
     /// Sends a one-way digest of the `units` of `key` to the replica `to` (DHT-15).
     ///
     /// The replica pulls the values it needs ([Dht::pull]).
@@ -779,6 +801,12 @@ impl Dht {
         };
         let authoritative = self.is_authoritative(&key, &from.id);
         self.store.restore(key, entry, authoritative, self.now);
+        let units = if received.is_empty() {
+            Units::All
+        } else {
+            Units::Pairs(received.clone())
+        };
+        self.forward_received(from, key, &units);
         match needed {
             Units::Pairs(ids) if !received.is_empty() => {
                 let remaining: BTreeSet<String> = ids.difference(&received).cloned().collect();

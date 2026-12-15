@@ -411,6 +411,20 @@ The receiver pulls the values of the elements it lacks or holds in an older revi
 from the sender of the `Restore` ([RPC-7](#rpc-7-restore-pull)).
 A lost one-way `Restore` is repaired by the next periodic restore ([DHT-14](#dht-14-periodic-restore)).
 
+### DHT-22 (Forwarding Restore)
+
+A replica that received elements of an entry by a `Pull` ([DHT-15](#dht-15-digest-restore))
+MUST send a `Restore` of these elements, without acknowledgement, to the valid contacts
+it knows that are closer to the key than itself or among the *k* closest to the key,
+except the sender of the elements.
+A node that already holds the elements in that revision pulls nothing and forwards nothing.
+
+The sender of an entry need not know the root: e.g. a node that stored an entry while isolated
+restores it at a new contact C ([DHT-13](#dht-13-proactive-restore)), but C learned the root
+before it held the entry, so no contact event makes C restore it there.
+Neither does the periodic restore, as the restores of the sender keep suppressing that of C
+([DHT-14](#dht-14-periodic-restore)).
+
 ## Cleanup
 
 ### DHT-16 (Expiry)
@@ -536,11 +550,11 @@ Common request fields are:
 ### RPC-7 (Restore, Pull)
 
 * Direction: replica -> replica (dr).
-* Triggered by: [DHT-11](#dht-11-root-driven-state-replication) (refresh), [DHT-13](#dht-13-proactive-restore), [DHT-14](#dht-14-periodic-restore).
+* Triggered by: [DHT-11](#dht-11-root-driven-state-replication) (refresh), [DHT-13](#dht-13-proactive-restore), [DHT-14](#dht-14-periodic-restore), [DHT-22](#dht-22-forwarding-restore).
 * `Restore`: `acknowledge` flag and list of elements `{ selector, revision, existence, remaining_lifetime, token }`.
   With `acknowledge`, the receiver answers `Restored` once it merged the `Restore`;
   the sender may retry until then ([DHT-13](#dht-13-proactive-restore)).
-  Otherwise, it is fire-and-forget ([DHT-11](#dht-11-root-driven-state-replication), [DHT-14](#dht-14-periodic-restore)).
+  Otherwise, it is fire-and-forget ([DHT-11](#dht-11-root-driven-state-replication), [DHT-14](#dht-14-periodic-restore), [DHT-22](#dht-22-forwarding-restore)).
 * The receiver merges the `Restore` ([DHT-12](#dht-12-merge)).
   For the elements it lacks or holds in an older revision, it sends a `Pull` with their selectors
   to the sender of the `Restore`.

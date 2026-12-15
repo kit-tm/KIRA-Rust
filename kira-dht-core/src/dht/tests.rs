@@ -1046,8 +1046,9 @@ fn large_entries_are_pulled_in_rounds() {
         sim.knows(id, &[1]);
     }
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
-    // the acknowledgement of the proactive restore and one Pull per round
-    assert_eq!(sim.sent_by(1), 1 + 4);
+    // the acknowledgement of the proactive restore, one Pull per round and the
+    // forwarding of each round's pairs to the other two of the k closest (DHT-22)
+    assert_eq!(sim.sent_by(1), 1 + 4 + 4 * 2);
 }
 
 /// The proactive restore (DHT-13) is acknowledged and repeated until the new contact's
@@ -1102,4 +1103,29 @@ fn simulations_repeat_exactly() {
         (sent, sim.dump(3))
     }
     assert_eq!(run(), run());
+}
+
+/// An entry a replica received reaches the root the sender doesn't know, although the
+/// restores of the sender suppress the periodic restore of the replica (DHT-22).
+#[test]
+fn received_entries_reach_the_root_behind_the_sender() {
+    let mut sim = Sim::new();
+    let config = Config::default();
+    // 1 is the root of KEY; 2 knows it, 8 only knows 2
+    for id in [1, 2, 8] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(1, &[2]);
+    sim.knows(2, &[1]);
+    // isolated, 8 is the root of every key
+    sim.put(8, KEY, EntryType::Dictionary, identifier("8"), b"8")
+        .unwrap();
+
+    // 8 restores at 2, which knew 1 before it held the entry
+    sim.knows(8, &[2]);
+    sim.knows(2, &[8]);
+    sim.settle();
+
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"8".to_vec()]));
 }
