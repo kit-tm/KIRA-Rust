@@ -27,8 +27,8 @@ use crate::{
         Bytes,
         Millis,
         WireEntryType,
+        WirePublishMode,
         WireSelector,
-        WireStoreMode,
     },
     token::Token,
 };
@@ -73,7 +73,7 @@ struct Sim {
     responses: BTreeMap<RequestId, Response>,
     next_request: u64,
     /// Responses to the client by nonce.
-    client: BTreeMap<u64, Body>,
+    client: BTreeMap<u64, rpc::Response>,
     next_nonce: u64,
 }
 
@@ -150,8 +150,11 @@ impl Sim {
             delivered += 1;
             assert!(delivered < MAX_DELIVERIES, "the network doesn't settle");
             if to == address(Self::CLIENT) {
-                let message = Message::decode(&datagram).unwrap();
-                self.client.insert(message.nonce, message.body);
+                let message = rpc::Message::decode(&datagram).unwrap();
+                let rpc::Body::Response(response) = message.body else {
+                    panic!("only responses go to the client");
+                };
+                self.client.insert(message.nonce, response);
             } else {
                 self.input(to, Input::Datagram(datagram));
             }
@@ -248,10 +251,10 @@ impl Sim {
 
     /// Sends a raw request from the client to `via` and returns its response; `None` if
     /// there's none once the network settled.
-    fn rpc(&mut self, via: u128, body: Body) -> Option<Body> {
+    fn rpc(&mut self, via: u128, request: rpc::Request) -> Option<rpc::Response> {
         let nonce = self.next_nonce;
         self.next_nonce += 1;
-        let datagram = Message::new(nonce, body).encode().unwrap();
+        let datagram = rpc::Message::new(nonce, request).encode().unwrap();
         if !self.down.contains(&address(via)) {
             self.input(address(via), Input::Datagram(datagram));
         }
@@ -266,9 +269,15 @@ impl Sim {
         }
     }
 
-    /// A Store of the client via `via`.
-    fn store(&mut self, via: u128, key: u128, revision: u64, mode: WireStoreMode) -> Body {
-        let request = Body::Store(StoreReq {
+    /// A Publish of the client via `via`.
+    fn store(
+        &mut self,
+        via: u128,
+        key: u128,
+        revision: u64,
+        mode: WirePublishMode,
+    ) -> rpc::Response {
+        let request = rpc::Request::Publish(PublishReq {
             origin: Self::client_origin(),
             hops: 0,
             key: NodeId::from(key),
@@ -283,8 +292,8 @@ impl Sim {
     }
 
     /// A Fetch of the client via `via`.
-    fn fetch(&mut self, via: u128, key: u128) -> Option<Body> {
-        let request = Body::Fetch(FetchReq {
+    fn fetch(&mut self, via: u128, key: u128) -> Option<rpc::Response> {
+        let request = rpc::Request::Fetch(FetchReq {
             origin: Self::client_origin(),
             hops: 0,
             key: NodeId::from(key),
@@ -434,9 +443,9 @@ fn identifier(id: &str) -> Option<api::Selector> {
     Some(api::Selector::Identifier(id.to_string()))
 }
 
-fn value(body: Option<Body>) -> Vec<u8> {
-    match body {
-        Some(Body::Values(values)) => values.elements.0[0].value.0.clone(),
+fn value(response: Option<rpc::Response>) -> Vec<u8> {
+    match response {
+        Some(rpc::Response::Values(values)) => values.elements.0[0].value.0.clone(),
         other => panic!("expected values, got {other:?}"),
     }
 }
@@ -463,10 +472,10 @@ fn store_is_routed_to_root_and_replicated() {
     chain(&mut sim, Config::default());
 
     let sent_by_root = sim.sent_by(1);
-    let response = sim.store(8, KEY, 1, WireStoreMode::Write(Bytes(b"v".to_vec())));
+    let response = sim.store(8, KEY, 1, WirePublishMode::Write(Bytes(b"v".to_vec())));
     assert_eq!(
         response,
-        Body::Stored(StoreRsp {
+        rpc::Response::Published(PublishRsp {
             created: true,
             lifetime: Millis(60_000),
         })
@@ -485,22 +494,28 @@ fn root_answers_not_found_and_errors() {
     let mut sim = Sim::new();
     chain(&mut sim, Config::default());
 
-    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::NotFound)));
-    sim.store(8, KEY, 5, WireStoreMode::Write(Bytes(b"v".to_vec())));
     assert_eq!(
-        sim.store(8, KEY, 4, WireStoreMode::Refresh),
-        Body::Error(RpcError::Outdated { revision: 5 })
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(RpcError::NotFound))
+    );
+    sim.store(8, KEY, 5, WirePublishMode::Write(Bytes(b"v".to_vec())));
+    assert_eq!(
+        sim.store(8, KEY, 4, WirePublishMode::Refresh),
+        rpc::Response::Error(RpcError::Outdated { revision: 5 })
     );
     assert_eq!(
-        sim.store(8, KEY, 6, WireStoreMode::Delete),
-        Body::Stored(StoreRsp {
+        sim.store(8, KEY, 6, WirePublishMode::Delete),
+        rpc::Response::Published(PublishRsp {
             created: false,
             lifetime: Millis(60_000),
         })
     );
     // the tombstone reached the replica, which answers NotFound on the path
     sim.set_down(1, true);
-    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::NotFound)));
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(RpcError::NotFound))
+    );
 }
 
 /// A replica on the path answers from its live entry, the whole Single, Array or
@@ -536,9 +551,15 @@ fn hop_limit_stops_routing() {
     );
 
     // 8 forwards (hop 1), 2 must not forward again
-    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::HopLimit)));
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(RpcError::HopLimit))
+    );
     // 2 is one hop closer
-    assert_eq!(sim.fetch(2, KEY), Some(Body::Error(RpcError::NotFound)));
+    assert_eq!(
+        sim.fetch(2, KEY),
+        Some(rpc::Response::Error(RpcError::NotFound))
+    );
 }
 
 #[test]
@@ -546,28 +567,36 @@ fn disconnected_node_answers_routed_requests() {
     let mut sim = Sim::new();
     chain(&mut sim, Config::default());
     sim.event(8, KiraEvent::Disconnected);
-    assert_eq!(sim.fetch(8, KEY), Some(Body::Error(RpcError::NotFound)));
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(RpcError::NotFound))
+    );
 }
 
 #[test]
-fn restores_are_chunked() {
+fn syncs_are_chunked() {
     let unit = |size| WireUnit {
-        key: WireOption(None),
-        revision: 1,
-        exists: true,
-        remaining: Millis(1000),
-        token: Token([0; 32]),
-        value: WireOption(Some(WireUnitValue::Bytes(Bytes(vec![0; size])))),
+        digest: WireDigest {
+            key: WireOption(None),
+            revision: 1,
+            exists: true,
+            remaining: Millis(1000),
+            token: Token([0; 32]),
+        },
+        value: WireUnitValue::Bytes(Bytes(vec![0; size])),
     };
-    assert_eq!(chunks(Vec::new()).len(), 0);
-    assert_eq!(chunks(vec![unit(10); 3]).len(), 1);
-    let sizes: Vec<usize> = chunks(vec![unit(20_000); 5]).iter().map(Vec::len).collect();
+    assert_eq!(chunks(Vec::new(), unit_size).len(), 0);
+    assert_eq!(chunks(vec![unit(10); 3], unit_size).len(), 1);
+    let sizes: Vec<usize> = chunks(vec![unit(20_000); 5], unit_size)
+        .iter()
+        .map(Vec::len)
+        .collect();
     assert_eq!(sizes, vec![2, 2, 1]);
     // every chunk fits into a datagram
-    for chunk in chunks(vec![unit(16 * 1024); 7]) {
-        let message = Message::new(
+    for chunk in chunks(vec![unit(16 * 1024); 7], unit_size) {
+        let message = rpc::Message::new(
             1,
-            Body::Restore(RestoreReq {
+            rpc::Request::Sync(SyncReq {
                 origin: Origin {
                     id: NodeId::from(1),
                     address: address(1),
@@ -575,7 +604,7 @@ fn restores_are_chunked() {
                 key: NodeId::from(1),
                 entry_type: WireEntryType::Single,
                 acknowledge: true,
-                units: List(chunk),
+                content: SyncContent::Values(List(chunk)),
             }),
         );
         assert!(message.encode().unwrap().len() <= crate::rpc::MAX_DATAGRAM);

@@ -40,25 +40,27 @@ use crate::{
         Overlay,
     },
     rpc::{
-        Body,
+        self,
         FetchMode,
         FetchReq,
         List,
-        Message,
         Origin,
+        PublishReq,
+        PublishRsp,
         PullReq,
         PulledRsp,
-        RestoreReq,
         RpcError,
         StatRsp,
-        StoreReq,
-        StoreRsp,
+        SyncContent,
+        SyncReq,
         ValuesRsp,
+        WireDigest,
         WireElement,
         WireOption,
         WireUnit,
         WireUnitValue,
-        restore_entry,
+        received_entry,
+        wire_digests,
         wire_units,
     },
     store::{
@@ -153,11 +155,11 @@ enum Purpose {
     Restore {
         to: Ipv6Addr,
         key: KeyId,
-        chunk: Body,
+        chunk: rpc::Request,
         attempt: u32,
         attempts: u32,
         handoff: bool,
-        remaining: VecDeque<Body>,
+        remaining: VecDeque<rpc::Request>,
     },
 }
 
@@ -306,12 +308,62 @@ pub struct Dht {
     dislodged: BTreeSet<KeyId>,
 }
 
+/// A request routed by key, hop by hop: answered by the root or, for a Fetch, by the
+/// first holder on the way.
+#[derive(Debug, Clone)]
+enum KeyRouted {
+    Publish(PublishReq),
+    Fetch(FetchReq),
+}
+
+impl KeyRouted {
+    fn key(&self) -> KeyId {
+        match self {
+            Self::Publish(request) => request.key,
+            Self::Fetch(request) => request.key,
+        }
+    }
+
+    fn origin(&self) -> Origin {
+        match self {
+            Self::Publish(request) => request.origin,
+            Self::Fetch(request) => request.origin,
+        }
+    }
+
+    fn hops(&self) -> u8 {
+        match self {
+            Self::Publish(request) => request.hops,
+            Self::Fetch(request) => request.hops,
+        }
+    }
+
+    /// The request after one more overlay hop.
+    fn with_hop(mut self) -> Self {
+        let hops = match &mut self {
+            Self::Publish(request) => &mut request.hops,
+            Self::Fetch(request) => &mut request.hops,
+        };
+        *hops = hops.saturating_add(1);
+        self
+    }
+}
+
+impl From<KeyRouted> for rpc::Request {
+    fn from(request: KeyRouted) -> Self {
+        match request {
+            KeyRouted::Publish(request) => Self::Publish(request),
+            KeyRouted::Fetch(request) => Self::Fetch(request),
+        }
+    }
+}
+
 /// How a key-based routed request continues at this node.
 enum Routed {
     /// Answered here.
-    Answer(Body),
+    Answer(rpc::Response),
     /// Forwarded to the next hop.
-    Forward(Ipv6Addr, Body),
+    Forward(Ipv6Addr, KeyRouted),
 }
 
 impl Dht {
@@ -421,13 +473,6 @@ impl Dht {
         self.responses.push_back((id, response));
     }
 
-    /// Sends `message` to `to`; best effort.
-    fn send(&mut self, to: Ipv6Addr, message: &Message) {
-        if let Err(e) = self.transport.send(to, message) {
-            tracing::debug!(%to, error = %e, "Sending failed");
-        }
-    }
-
     /// This node as origin of requests.
     ///
     /// [`None`] while not connected to kirad.
@@ -521,46 +566,58 @@ impl Dht {
 
     /// Handles a datagram from another DHT module.
     fn receive(&mut self, datagram: &[u8]) {
-        let Message { nonce, body, .. } = match self.transport.receive(datagram) {
+        let (nonce, request) = match self.transport.receive(datagram) {
             None => return,
-            Some(Received::Response(purpose, body)) => return self.rpc_done(purpose, Ok(body)),
-            Some(Received::Request(message)) => message,
+            Some(Received::Response(purpose, response)) => {
+                return self.rpc_done(purpose, Ok(response));
+            }
+            Some(Received::Request(nonce, request)) => (nonce, request),
         };
 
-        match body {
-            body @ (Body::Store(_) | Body::Fetch(_)) => {
-                let origin = match &body {
-                    Body::Store(request) => request.origin,
-                    Body::Fetch(request) => request.origin,
-                    _ => unreachable!(),
-                };
-                match self.route(body) {
-                    Routed::Answer(body) => self.send(origin.address, &Message::new(nonce, body)),
-                    // the response goes straight to the origin
-                    Routed::Forward(next_hop, body) => {
-                        self.send(next_hop, &Message::new(nonce, body))
-                    }
-                }
+        match request {
+            rpc::Request::Publish(request) => {
+                self.receive_routed(nonce, KeyRouted::Publish(request))
             }
-            Body::StoreDirect(request) => self.stored_direct(request),
-            Body::Restore(request) => {
+            rpc::Request::Fetch(request) => self.receive_routed(nonce, KeyRouted::Fetch(request)),
+            rpc::Request::Replicate(request) => self.replicated(request),
+            rpc::Request::Sync(request) => {
                 let acknowledge = request.acknowledge.then_some(Acknowledge {
                     to: request.origin.address,
                     nonce,
                 });
                 self.restored(request, acknowledge);
             }
-            Body::Pull(request) => {
+            rpc::Request::Pull(request) => {
                 let to = request.origin.address;
-                let body = self.pulled(request);
-                self.send(to, &Message::new(nonce, body));
+                let response = self.pulled(request);
+                self.respond_to(to, nonce, response);
             }
-            _ => unreachable!("responses are taken by the transport"),
+        }
+    }
+
+    /// Answers a key-based routed request here or forwards it to the next hop; the
+    /// response goes straight to its origin.
+    fn receive_routed(&mut self, nonce: u64, request: KeyRouted) {
+        let origin = request.origin();
+        match self.route(request) {
+            Routed::Answer(response) => self.respond_to(origin.address, nonce, response),
+            Routed::Forward(next_hop, request) => {
+                if let Err(e) = self.transport.forward(next_hop, nonce, request.into()) {
+                    tracing::debug!(to = %next_hop, error = %e, "Forwarding failed");
+                }
+            }
+        }
+    }
+
+    /// Sends the `response` to the request `nonce` to `to`; best effort.
+    fn respond_to(&mut self, to: Ipv6Addr, nonce: u64, response: rpc::Response) {
+        if let Err(e) = self.transport.respond(to, nonce, response) {
+            tracing::debug!(%to, error = %e, "Responding failed");
         }
     }
 
     /// Continues what a pending RPC was sent for with its response or failure.
-    fn rpc_done(&mut self, purpose: Purpose, result: Result<Body, RpcFailure>) {
+    fn rpc_done(&mut self, purpose: Purpose, result: Result<rpc::Response, RpcFailure>) {
         match purpose {
             Purpose::Operation(key) => self.resume_operation(key, result.map_err(Into::into)),
             Purpose::Pull {
@@ -590,29 +647,25 @@ impl Dht {
         }
     }
 
-    /// Answers a Store or Fetch here or forwards it to the next hop.
-    fn route(&mut self, body: Body) -> Routed {
-        let (key, hops) = match &body {
-            Body::Store(request) => (request.key, request.hops),
-            Body::Fetch(request) => (request.key, request.hops),
-            _ => return Routed::Answer(Body::Error(RpcError::Invalid)),
-        };
+    /// Answers a Publish or Fetch here or forwards it to the next hop.
+    fn route(&mut self, request: KeyRouted) -> Routed {
+        let key = request.key();
 
-        // TODO: Figure out if we should answer Store/Fetch RPCs while not connected to kirad
+        // TODO: Figure out if we should answer Publish/Fetch RPCs while not connected to kirad
         if self.overlay.as_ref().is_none() {
-            tracing::warn!(?body, "Answering RPC while not connected to kirad");
+            tracing::warn!(?request, "Answering RPC while not connected to kirad");
         }
 
         // every node on the path answers a Fetch or Stat if it holds a live entry as replica (DHT-6)
         // a dislodged entry may be outdated, so it isn't used (DHT-17)
-        if let Body::Fetch(request) = &body
+        if let KeyRouted::Fetch(fetch) = &request
             && self
                 .overlay
                 .as_ref()
                 .is_none_or(|overlay| overlay.is_replica(&key, self.config.redundancy))
             && self.store.get(&key, self.now).is_some()
         {
-            return Routed::Answer(self.fetched(request));
+            return Routed::Answer(self.fetched(fetch));
         }
 
         let next_hop = self
@@ -620,36 +673,35 @@ impl Dht {
             .as_ref()
             .and_then(|overlay| overlay.next_hop(&key).map(|contact| contact.address));
         match next_hop {
-            Some(_) if hops >= self.config.max_hops => {
-                Routed::Answer(Body::Error(RpcError::HopLimit))
+            Some(_) if request.hops() >= self.config.max_hops => {
+                Routed::Answer(rpc::Response::Error(RpcError::HopLimit))
             }
-            Some(next_hop) => Routed::Forward(next_hop, body.with_hop()),
+            Some(next_hop) => Routed::Forward(next_hop, request.with_hop()),
             // this node is the root
-            None => Routed::Answer(self.answer_at_root(body)),
+            None => Routed::Answer(self.answer_at_root(request)),
         }
     }
 
-    /// Answers a Store or Fetch as root of its key.
-    fn answer_at_root(&mut self, body: Body) -> Body {
-        match body {
-            Body::Store(request) => self.store_at_root(request),
-            Body::Fetch(request) => self.fetched(&request),
-            _ => Body::Error(RpcError::Invalid),
+    /// Answers a Publish or Fetch as root of its key.
+    fn answer_at_root(&mut self, request: KeyRouted) -> rpc::Response {
+        match request {
+            KeyRouted::Publish(request) => self.publish_at_root(request),
+            KeyRouted::Fetch(request) => self.fetched(&request),
         }
     }
 
-    /// Validates and applies a Store at the root and replicates the
+    /// Validates and applies a Publish at the root and replicates the
     /// result to the other replicas.
-    fn store_at_root(&mut self, request: StoreReq) -> Body {
+    fn publish_at_root(&mut self, request: PublishReq) -> rpc::Response {
         let target = match Target::new(request.entry_type.into(), request.selector.clone().into()) {
             Ok(target) => target,
-            Err(e) => return Body::Error(e.into()),
+            Err(e) => return rpc::Response::Error(e.into()),
         };
         let units = match &target {
             Target::Pair(id) => Units::Pairs([id.clone()].into()),
             _ => Units::All,
         };
-        let refresh = matches!(request.mode, crate::rpc::WireStoreMode::Refresh);
+        let refresh = matches!(request.mode, crate::rpc::WirePublishMode::Refresh);
         let result = self.store.store(
             StoreRequest {
                 key: request.key,
@@ -667,22 +719,22 @@ impl Dht {
                 if refresh {
                     self.replicate_refresh(request.key, units);
                 } else {
-                    self.relay(StoreReq {
+                    self.replicate(PublishReq {
                         lifetime: stored.lifetime().into(),
                         ..request
                     });
                 }
-                Body::Stored(StoreRsp {
+                rpc::Response::Published(PublishRsp {
                     created: matches!(stored, crate::store::Stored::Created(_)),
                     lifetime: stored.lifetime().into(),
                 })
             }
-            Err(e) => Body::Error(e.into()),
+            Err(e) => rpc::Response::Error(e.into()),
         }
     }
 
     /// Answers a Fetch or Stat from the local store.
-    fn fetched(&self, request: &FetchReq) -> Body {
+    fn fetched(&self, request: &FetchReq) -> rpc::Response {
         let entry_type = request.entry_type.0.map(EntryType::from);
         let selector: Option<Selector> = request.selector.clone().into();
         let result = match &request.mode {
@@ -690,7 +742,7 @@ impl Dht {
                 .store
                 .fetch(&request.key, entry_type, selector.as_ref(), self.now)
                 .map(|entry| {
-                    Body::Values(ValuesRsp {
+                    rpc::Response::Values(ValuesRsp {
                         entry_type: entry.entry_type.into(),
                         elements: List(
                             entry
@@ -709,7 +761,7 @@ impl Dht {
                 .store
                 .stat(&request.key, entry_type, selector.as_ref(), owner, self.now)
                 .map(|stat| {
-                    Body::Stat(StatRsp {
+                    rpc::Response::Stat(StatRsp {
                         entry_type: stat.entry_type.into(),
                         exists: stat.exists,
                         revision: stat.revision,
@@ -719,7 +771,7 @@ impl Dht {
                     })
                 }),
         };
-        result.unwrap_or_else(|e| Body::Error(e.into()))
+        result.unwrap_or_else(|e| rpc::Response::Error(e.into()))
     }
 
     /// Whether `sender` is authoritative for `key` from this node's view (DHT-2).
@@ -734,28 +786,25 @@ impl Dht {
     ///
     /// A Restore asking for an acknowledgement is acknowledged once this node holds its
     /// units: right away, or after pulling the values it lacks (DHT-15).
-    fn restored(&mut self, request: RestoreReq, acknowledge: Option<Acknowledge>) {
+    fn restored(&mut self, request: SyncReq, acknowledge: Option<Acknowledge>) {
         let authoritative = self.is_authoritative(&request.key, &request.origin.id);
         // a proactive restore carries the values instead of a digest (DHT-13)
-        let received = request
-            .units
-            .0
-            .iter()
-            .any(|unit| unit.value.0.is_some())
-            .then(|| {
-                let pairs: BTreeSet<String> = request
-                    .units
+        let received = match &request.content {
+            SyncContent::Digest(_) => None,
+            SyncContent::Values(units) => {
+                let pairs: BTreeSet<String> = units
                     .0
                     .iter()
-                    .filter_map(|unit| unit.key.0.as_ref().map(|id| id.0.clone()))
+                    .filter_map(|unit| unit.digest.key.0.as_ref().map(|id| id.0.clone()))
                     .collect();
-                if pairs.is_empty() {
+                Some(if pairs.is_empty() {
                     Units::All
                 } else {
                     Units::Pairs(pairs)
-                }
-            });
-        let needed = restore_entry(request.entry_type, request.units.0).and_then(|entry| {
+                })
+            }
+        };
+        let needed = received_entry(request.entry_type, request.content).and_then(|entry| {
             self.store
                 .restore(request.key, entry, authoritative, self.now)
         });
@@ -772,18 +821,23 @@ impl Dht {
 
     /// Answers a Pull with the needed units of the entry, as many as fit into one
     /// datagram.
-    fn pulled(&self, request: PullReq) -> Body {
+    fn pulled(&self, request: PullReq) -> rpc::Response {
         let key = request.key;
         let Some(needed) = request.needed() else {
-            return Body::Error(RpcError::Invalid);
+            return rpc::Response::Error(RpcError::Invalid);
         };
         let Some(entry) = self.store.restore_entry(&key, &needed, false, self.now) else {
-            return Body::Error(RpcError::NotFound);
+            return rpc::Response::Error(RpcError::NotFound);
         };
         let (entry_type, units) = wire_units(entry);
-        Body::Pulled(PulledRsp {
+        rpc::Response::Pulled(PulledRsp {
             entry_type,
-            units: List(chunks(units).into_iter().next().unwrap_or_default()),
+            units: List(
+                chunks(units, unit_size)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default(),
+            ),
         })
     }
 
@@ -799,11 +853,11 @@ impl Dht {
         }
     }
 
-    /// Relays a Write or Delete the root accepted directly to the *k* closest contacts to
-    /// the key, which store it without a digest round trip (DHT-11).
+    /// Replicates a Write or Delete the root accepted directly to the *k* closest contacts
+    /// to the key, which store it without a digest round trip (DHT-11).
     ///
     /// `request` carries the granted lifetime.
-    fn relay(&mut self, request: StoreReq) {
+    fn replicate(&mut self, request: PublishReq) {
         let replicas = self.other_replicas(&request.key);
         let Some(origin) = self.origin() else {
             return;
@@ -812,10 +866,10 @@ impl Dht {
             return;
         }
         self.store.mark_restored(&request.key, self.now);
-        let body = Body::StoreDirect(StoreReq { origin, ..request });
+        let request = rpc::Request::Replicate(PublishReq { origin, ..request });
         for replica in replicas {
-            if let Err(e) = self.transport.notify(replica, body.clone()) {
-                tracing::warn!(to = %replica, error = %e, "Relaying a store failed");
+            if let Err(e) = self.transport.notify(replica, request.clone()) {
+                tracing::warn!(to = %replica, error = %e, "Replicating failed");
             }
         }
     }
@@ -833,17 +887,17 @@ impl Dht {
         }
     }
 
-    /// Applies a Write or Delete relayed by the root (DHT-11).
+    /// Applies a Write or Delete replicated by the root (DHT-11).
     ///
     /// Authoritative if no valid contact is closer to the key than the sender (DHT-2);
     /// otherwise, e.g. while the overlay views differ, the rules of the root apply.
-    fn stored_direct(&mut self, request: StoreReq) {
+    fn replicated(&mut self, request: PublishReq) {
         let authoritative = self.is_authoritative(&request.key, &request.origin.id);
         let key = request.key;
         let target = match Target::new(request.entry_type.into(), request.selector.into()) {
             Ok(target) => target,
             Err(e) => {
-                tracing::debug!(%key, error = ?e, "Relayed store not applied");
+                tracing::debug!(%key, error = ?e, "Replicated store not applied");
                 return;
             }
         };
@@ -867,7 +921,9 @@ impl Dht {
             Ok(()) => {
                 self.dislodged.remove(&key);
             }
-            Err(e) => tracing::debug!(%key, authoritative, error = ?e, "Relayed store not applied"),
+            Err(e) => {
+                tracing::debug!(%key, authoritative, error = ?e, "Replicated store not applied")
+            }
         }
     }
 
@@ -959,11 +1015,11 @@ impl Dht {
         &mut self,
         to: Ipv6Addr,
         key: KeyId,
-        chunks: Vec<Body>,
+        chunks: Vec<rpc::Request>,
         attempts: u32,
         handoff: bool,
     ) {
-        let mut chunks: VecDeque<Body> = chunks.into();
+        let mut chunks: VecDeque<rpc::Request> = chunks.into();
         let attempt = Attempt {
             to,
             key,
@@ -982,7 +1038,12 @@ impl Dht {
     ///
     /// The attempt waits `jitter(RESTORE_RETRY × 2^attempt)` plus the churn delay
     /// (DHT-23) for the acknowledgement.
-    fn request_restore(&mut self, attempt: Attempt, chunk: Body, remaining: VecDeque<Body>) {
+    fn request_restore(
+        &mut self,
+        attempt: Attempt,
+        chunk: rpc::Request,
+        remaining: VecDeque<rpc::Request>,
+    ) {
         let backoff = RESTORE_RETRY * 2u32.saturating_pow(attempt.number);
         let wait = jitter(&mut self.rng, backoff) + self.churn.delay(self.now);
         let purpose = Purpose::Restore {
@@ -1007,13 +1068,13 @@ impl Dht {
     fn restore_acknowledged_done(
         &mut self,
         attempt: Attempt,
-        chunk: Body,
-        mut remaining: VecDeque<Body>,
-        result: Result<Body, RpcFailure>,
+        chunk: rpc::Request,
+        mut remaining: VecDeque<rpc::Request>,
+        result: Result<rpc::Response, RpcFailure>,
     ) {
         let Attempt { to, key, .. } = attempt;
         match result {
-            Ok(Body::Restored) => match remaining.pop_front() {
+            Ok(rpc::Response::SyncAck) => match remaining.pop_front() {
                 Some(next) => self.request_restore(
                     Attempt {
                         number: 0,
@@ -1096,33 +1157,47 @@ impl Dht {
 
     /// Sends the acknowledgement a Restore asked for.
     fn acknowledge(&mut self, acknowledge: Acknowledge) {
-        self.send(
-            acknowledge.to,
-            &Message::new(acknowledge.nonce, Body::Restored),
-        );
+        self.respond_to(acknowledge.to, acknowledge.nonce, rpc::Response::SyncAck);
     }
 
-    /// The Restores carrying the `units` of `key`, one per datagram: a digest, or the
-    /// values unless `digest`.
+    /// The Syncs carrying the `units` of `key`, one per datagram: a digest, or the values
+    /// unless `digest`.
     ///
     /// Empty without kirad or without a live entry.
-    fn restores(&self, key: KeyId, units: &Units, acknowledge: bool, digest: bool) -> Vec<Body> {
+    fn restores(
+        &self,
+        key: KeyId,
+        units: &Units,
+        acknowledge: bool,
+        digest: bool,
+    ) -> Vec<rpc::Request> {
         let Some(origin) = self.origin() else {
             return Vec::new();
         };
-        let Some(entry) = self.store.restore_entry(&key, units, digest, self.now) else {
+        let Some(entry) = self.store.restore_entry(&key, units, false, self.now) else {
             return Vec::new();
         };
         let (entry_type, units) = wire_units(entry);
-        chunks(units)
+        let contents: Vec<SyncContent> = if digest {
+            chunks(wire_digests(units), digest_size)
+                .into_iter()
+                .map(|chunk| SyncContent::Digest(List(chunk)))
+                .collect()
+        } else {
+            chunks(units, unit_size)
+                .into_iter()
+                .map(|chunk| SyncContent::Values(List(chunk)))
+                .collect()
+        };
+        contents
             .into_iter()
-            .map(|chunk| {
-                Body::Restore(RestoreReq {
+            .map(|content| {
+                rpc::Request::Sync(SyncReq {
                     origin,
                     key,
                     entry_type,
                     acknowledge,
-                    units: List(chunk),
+                    content,
                 })
             })
             .collect()
@@ -1137,7 +1212,7 @@ impl Dht {
         let Some(origin) = self.origin() else {
             return;
         };
-        let request = Body::Pull(PullReq {
+        let request = rpc::Request::Pull(PullReq {
             origin,
             key,
             needed: PullReq::wire_needed(needed.clone()),
@@ -1165,10 +1240,10 @@ impl Dht {
         key: KeyId,
         needed: Units,
         acknowledge: Option<Acknowledge>,
-        result: Result<Body, RpcFailure>,
+        result: Result<rpc::Response, RpcFailure>,
     ) {
         let response = match result {
-            Ok(Body::Pulled(response)) => response,
+            Ok(rpc::Response::Pulled(response)) => response,
             Ok(other) => {
                 tracing::debug!(%key, ?other, "Pull not answered with values");
                 return;
@@ -1178,7 +1253,8 @@ impl Dht {
                 return;
             }
         };
-        let Some(entry) = restore_entry(response.entry_type, response.units.0) else {
+        let Some(entry) = received_entry(response.entry_type, SyncContent::Values(response.units))
+        else {
             return;
         };
         let received: BTreeSet<String> = match &entry {
@@ -1214,50 +1290,40 @@ impl Dht {
     }
 }
 
-impl Body {
-    /// The request after one more overlay hop.
-    fn with_hop(self) -> Self {
-        match self {
-            Self::Store(mut request) => {
-                request.hops = request.hops.saturating_add(1);
-                Self::Store(request)
-            }
-            Self::Fetch(mut request) => {
-                request.hops = request.hops.saturating_add(1);
-                Self::Fetch(request)
-            }
-            other => other,
-        }
-    }
-}
-
-/// Splits units into chunks that fit into one restore datagram.
-fn chunks(units: Vec<WireUnit>) -> Vec<Vec<WireUnit>> {
+/// Splits `items` into chunks that fit into one sync datagram, by their `size`.
+fn chunks<T>(items: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
     let mut chunks = vec![Vec::new()];
-    let mut size = 0;
-    for unit in units {
-        // metadata, key and value with their length fields, generously
-        let unit_size = 96
-            + unit.key.0.as_ref().map_or(0, |key| key.0.len())
-            + match &unit.value.0 {
-                None => 0,
-                Some(WireUnitValue::Bytes(value)) => value.0.len(),
-                Some(WireUnitValue::Array(elements)) => elements
-                    .0
-                    .iter()
-                    .map(|element| 6 + element.value.0.len())
-                    .sum(),
-            };
+    let mut total = 0;
+    for item in items {
+        let item_size = size(&item);
         let chunk = chunks.last_mut().expect("never empty");
-        if !chunk.is_empty() && size + unit_size > RESTORE_BUDGET {
+        if !chunk.is_empty() && total + item_size > RESTORE_BUDGET {
             chunks.push(Vec::new());
-            size = 0;
+            total = 0;
         }
-        size += unit_size;
-        chunks.last_mut().expect("never empty").push(unit);
+        total += item_size;
+        chunks.last_mut().expect("never empty").push(item);
     }
     chunks.retain(|chunk| !chunk.is_empty());
     chunks
+}
+
+/// Size of the metadata and key of a unit on the wire with its length fields, generously.
+fn digest_size(digest: &WireDigest) -> usize {
+    96 + digest.key.0.as_ref().map_or(0, |key| key.0.len())
+}
+
+/// Size of a unit with its value on the wire, generously.
+fn unit_size(unit: &WireUnit) -> usize {
+    digest_size(&unit.digest)
+        + match &unit.value {
+            WireUnitValue::Bytes(value) => value.0.len(),
+            WireUnitValue::Array(elements) => elements
+                .0
+                .iter()
+                .map(|element| 6 + element.value.0.len())
+                .sum(),
+        }
 }
 
 impl From<StoreError> for RpcError {

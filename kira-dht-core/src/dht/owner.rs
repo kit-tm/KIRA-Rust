@@ -22,6 +22,7 @@ use kira_r2kad::domain::NodeId;
 
 use super::{
     Dht,
+    KeyRouted,
     Purpose,
     Routed,
 };
@@ -47,13 +48,13 @@ use crate::{
     },
     key::KeyId,
     rpc::{
-        Body,
         FetchMode,
         FetchReq,
         Origin,
+        PublishReq,
+        PublishRsp,
+        Response,
         RpcError,
-        StoreReq,
-        StoreRsp,
         WireOption,
     },
     store::StoreMode,
@@ -143,7 +144,7 @@ enum Op {
 #[derive(Debug)]
 enum Flow {
     /// Send this request towards the key and resume with its response.
-    Send(Body),
+    Send(KeyRouted),
     /// The operation is done.
     Done,
 }
@@ -179,9 +180,9 @@ enum StorePhase {
 #[derive(Debug)]
 enum StoreStep {
     /// Send this request towards the key.
-    Send(Body),
+    Send(KeyRouted),
     /// The root's answer.
-    Done(Result<StoreRsp, Error>),
+    Done(Result<PublishRsp, Error>),
 }
 
 impl Dht {
@@ -211,7 +212,7 @@ impl Dht {
     }
 
     /// Continues the running operation on `key` with the response to its request.
-    pub(super) fn resume_operation(&mut self, key: KeyId, result: Result<Body, Error>) {
+    pub(super) fn resume_operation(&mut self, key: KeyId, result: Result<Response, Error>) {
         let Some(mut op) = self
             .operations
             .0
@@ -263,7 +264,7 @@ impl Dht {
                 Routed::Forward(next_hop, request) => {
                     match self.transport.request(
                         next_hop,
-                        request,
+                        request.into(),
                         1,
                         Purpose::Operation(key),
                         self.now,
@@ -287,7 +288,7 @@ impl Dht {
     /// Without kirad or valid contacts, this node is the root of every key: it stores and
     /// answers its operations itself. Once contacts appear, the proactive restore (DHT-13)
     /// moves the entries to their roots (DHT-21).
-    fn routed(&mut self, request: Body) -> Routed {
+    fn routed(&mut self, request: KeyRouted) -> Routed {
         // `route` would drop the request without kirad
         if self.overlay.is_none() {
             Routed::Answer(self.answer_at_root(request))
@@ -406,12 +407,12 @@ impl Dht {
     }
 
     /// Continues `op` with the response to its request.
-    fn resume(&mut self, key: KeyId, op: &mut Op, result: Result<Body, Error>) -> Flow {
+    fn resume(&mut self, key: KeyId, op: &mut Op, result: Result<Response, Error>) -> Flow {
         let step = match op {
             // APP-OP-2: the values of the first holder on the path or the root.
             Op::Get(id) => {
                 let response = result.and_then(|body| match body {
-                    Body::Values(values) => Ok(Answer::Get(Entry {
+                    Response::Values(values) => Ok(Answer::Get(Entry {
                         entry_type: values.entry_type.into(),
                         elements: values
                             .elements
@@ -424,7 +425,7 @@ impl Dht {
                             })
                             .collect(),
                     })),
-                    Body::Error(e) => Err(e.into()),
+                    Response::Error(e) => Err(e.into()),
                     other => Err(unexpected(other)),
                 });
                 self.respond(*id, response);
@@ -433,7 +434,7 @@ impl Dht {
             // APP-OP-3: the metadata of the first holder on the path or the root.
             Op::Stat(id) => {
                 let response = result.and_then(|body| match body {
-                    Body::Stat(stat) => Ok(Answer::Stat(Metadata {
+                    Response::Stat(stat) => Ok(Answer::Stat(Metadata {
                         entry_type: stat.entry_type.into(),
                         exists: stat.exists,
                         owned: stat.owned,
@@ -443,7 +444,7 @@ impl Dht {
                             .0
                             .map(|element| crate::store::UnitStat::from(element).into()),
                     })),
-                    Body::Error(e) => Err(e.into()),
+                    Response::Error(e) => Err(e.into()),
                     other => Err(unexpected(other)),
                 });
                 self.respond(*id, response);
@@ -491,7 +492,7 @@ impl Dht {
     }
 
     /// Finishes a storing `op` with the root's answer.
-    fn stored(&mut self, key: KeyId, op: &Op, result: Result<StoreRsp, Error>) {
+    fn stored(&mut self, key: KeyId, op: &Op, result: Result<PublishRsp, Error>) {
         match op {
             Op::Put {
                 id, put, lifetime, ..
@@ -602,15 +603,15 @@ impl Dht {
         &mut self,
         key: KeyId,
         store: &mut StoreOwned,
-        result: Result<Body, Error>,
+        result: Result<Response, Error>,
     ) -> StoreStep {
         match store.phase {
             // the last revision of this node's entry `key`; 0 if there's no entry
             StorePhase::LearningRevision => {
                 let revision = match result {
-                    Ok(Body::Stat(stat)) => stat.revision,
-                    Ok(Body::Error(RpcError::NotFound)) => 0,
-                    Ok(Body::Error(e)) => return StoreStep::Done(Err(e.into())),
+                    Ok(Response::Stat(stat)) => stat.revision,
+                    Ok(Response::Error(RpcError::NotFound)) => 0,
+                    Ok(Response::Error(e)) => return StoreStep::Done(Err(e.into())),
                     Ok(other) => return StoreStep::Done(Err(unexpected(other))),
                     Err(e) => return StoreStep::Done(Err(e)),
                 };
@@ -620,11 +621,11 @@ impl Dht {
                 self.store_revision(key, store, known)
             }
             StorePhase::Storing { revision, resynced } => match result {
-                Ok(Body::Stored(response)) => {
+                Ok(Response::Published(response)) => {
                     self.owned.revisions.insert(key, revision);
                     StoreStep::Done(Ok(response))
                 }
-                Ok(Body::Error(RpcError::Outdated { revision: stored }))
+                Ok(Response::Error(RpcError::Outdated { revision: stored }))
                     if !resynced && store.mode != StoreMode::Refresh =>
                 {
                     tracing::debug!(%key, revision, stored, "Resyncing the revision");
@@ -637,7 +638,7 @@ impl Dht {
                     };
                     StoreStep::Send(self.store_request(key, store, revision))
                 }
-                Ok(Body::Error(e)) => StoreStep::Done(Err(e.into())),
+                Ok(Response::Error(e)) => StoreStep::Done(Err(e.into())),
                 Ok(other) => StoreStep::Done(Err(unexpected(other))),
                 Err(e) => StoreStep::Done(Err(e)),
             },
@@ -645,8 +646,8 @@ impl Dht {
     }
 
     /// A Store of this node's entry `key` with `revision`.
-    fn store_request(&self, key: KeyId, store: &StoreOwned, revision: u64) -> Body {
-        Body::Store(StoreReq {
+    fn store_request(&self, key: KeyId, store: &StoreOwned, revision: u64) -> KeyRouted {
+        KeyRouted::Publish(PublishReq {
             origin: self.own_origin(),
             hops: 0,
             key,
@@ -666,8 +667,8 @@ impl Dht {
         entry_type: Option<EntryType>,
         selector: Option<Selector>,
         mode: FetchMode,
-    ) -> Body {
-        Body::Fetch(FetchReq {
+    ) -> KeyRouted {
+        KeyRouted::Fetch(FetchReq {
             origin: self.own_origin(),
             hops: 0,
             key,
@@ -749,8 +750,8 @@ impl Dht {
     }
 }
 
-fn unexpected(body: Body) -> Error {
-    tracing::warn!(?body, "Unexpected response");
+fn unexpected(response: Response) -> Error {
+    tracing::warn!(?response, "Unexpected response");
     Error::Timeout
 }
 
