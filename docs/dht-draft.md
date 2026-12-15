@@ -278,6 +278,23 @@ Default: 1 min, jitter 0.5–1.5×. Current: `collect_interval`.
 
 Default: 5 s. Current: `DEFAULT_TIMEOUT`.
 
+### PARAM-8 (Bucket Size)
+
+`bucket_size`. The bucket size of kirad. Default: 20.
+
+### PARAM-9 (Churn Window)
+
+`churn_window`. Default: 10 s, the probing interval of kirad's close contacts
+([DHT-23](#dht-23-churn-signal)).
+
+### PARAM-10 (Churn Weights)
+
+`churn_alpha_up`, `churn_alpha_down`. Default: 0.35 and 0.09 ([DHT-23](#dht-23-churn-signal)).
+
+### PARAM-11 (Maximum Churn Delay)
+
+`max_churn_delay`. Default: 60 s ([DHT-23](#dht-23-churn-signal)).
+
 ## RPC Handling
 
 Supported RPCs:
@@ -390,6 +407,7 @@ On a contact event that makes a valid contact C appear, the root of an entry sen
 an acknowledged `Restore` ([RPC-7](#rpc-7-restore-pull)) to C with the current revision number
 if C is among the *k* closest valid contacts to the key.
 It repeats the `Restore` until C acknowledges it, as the DHT module of C may not be up yet.
+The `Restore` is delayed by the churn delay ([DHT-23](#dht-23-churn-signal)).
 If C is closer than the node, C becomes root and the node becomes
 a replica if it remains within the *k* closest.
 Nodes that are not root MUST NOT push entries to closer nodes on contact events.
@@ -424,6 +442,19 @@ restores it at a new contact C ([DHT-13](#dht-13-proactive-restore)), but C lear
 before it held the entry, so no contact event makes C restore it there.
 Neither does the periodic restore, as the restores of the sender keep suppressing that of C
 ([DHT-14](#dht-14-periodic-restore)).
+
+### DHT-23 (Churn Signal)
+
+A node measures how much its closest contacts change: per `churn_window`
+([PARAM-9](#param-9-churn-window)), it counts the contact events that change the valid
+contacts among the innermost 4 buckets, approximated by `closest(local, 4 × bucket_size)`
+([PARAM-8](#param-8-bucket-size)), relative to `4 × bucket_size`.
+The relative churn of each window updates a moving average
+`churn += α × (relative − churn)`, with `α = churn_alpha_up` if the window's churn is higher
+than the average and `churn_alpha_down` otherwise ([PARAM-10](#param-10-churn-weights)).
+
+Proactive restores ([DHT-13](#dht-13-proactive-restore)) and their retries are delayed by
+`min(churn × churn_window, max_churn_delay)` ([PARAM-11](#param-11-maximum-churn-delay)).
 
 ## Cleanup
 

@@ -7,7 +7,12 @@
 //!   key anymore (DHT-17). The check runs with the periodic expiry, not on
 //!   every contact event, to avoid flapping.
 
-use super::Dht;
+use std::time::Duration;
+
+use super::{
+    Dht,
+    Scheduled,
+};
 use crate::{
     key::KeyId,
     overlay::{
@@ -49,7 +54,11 @@ impl Dht {
             tracing::debug!(contact = %contact.id, entries = keys.len(), "Restoring at new contact");
         }
         for key in keys {
-            self.restore_acknowledged(contact.address, key);
+            let task = Scheduled::Restore {
+                to: contact.address,
+                key,
+            };
+            self.schedule(Duration::ZERO, task);
         }
     }
 

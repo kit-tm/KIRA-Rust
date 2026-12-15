@@ -8,7 +8,10 @@ use std::{
         VecDeque,
     },
     net::Ipv6Addr,
-    time::Instant,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 pub use config::Config;
@@ -75,6 +78,7 @@ use crate::{
     util::jitter,
 };
 
+mod churn;
 mod config;
 mod maintenance;
 mod owner;
@@ -148,6 +152,13 @@ enum Purpose {
     },
 }
 
+/// A proactive restore waiting for its time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scheduled {
+    /// An acknowledged Restore of `key` at the new contact `to` (DHT-13).
+    Restore { to: Ipv6Addr, key: KeyId },
+}
+
 /// Attempts of a Pull or an acknowledged Restore without a response.
 const REQUEST_ATTEMPTS: usize = 3;
 
@@ -205,6 +216,10 @@ pub struct Dht {
     responses: VecDeque<(RequestId, Response)>,
     next_collect: Instant,
     next_restore: Instant,
+    /// How much the closest contacts change (DHT-23).
+    churn: churn::Churn,
+    /// Proactive restores and when they are due.
+    scheduled: Vec<(Instant, Scheduled)>,
 }
 
 /// How a key-based routed request continues at this node.
@@ -235,6 +250,8 @@ impl Dht {
             responses: VecDeque::new(),
             next_collect,
             next_restore,
+            churn: churn::Churn::new(&config, now),
+            scheduled: Vec::new(),
             config,
             secret,
             rng,
@@ -275,6 +292,13 @@ impl Dht {
         if self.next_keep_alive().is_some_and(|due| due <= now) {
             self.keep_alive();
         }
+        let (due, waiting) = std::mem::take(&mut self.scheduled)
+            .into_iter()
+            .partition(|(due, _)| *due <= now);
+        self.scheduled = waiting;
+        for (_, task) in due {
+            self.run_scheduled(task);
+        }
     }
 
     /// The next output, if any.
@@ -294,6 +318,7 @@ impl Dht {
             Some(self.next_restore),
             self.next_keep_alive(),
             self.transport.poll_timeout(),
+            self.scheduled.iter().map(|(due, _)| *due).min(),
         ]
         .into_iter()
         .flatten()
@@ -335,13 +360,64 @@ impl Dht {
                 self.overlay = None;
                 None
             }
-            KiraEvent::Contact(event) => self
-                .overlay
-                .as_mut()
-                .and_then(|overlay| overlay.apply(event).cloned()),
+            KiraEvent::Contact(event) => {
+                if self.is_inner_change(&event) {
+                    self.churn.record(self.now);
+                }
+                self.overlay
+                    .as_mut()
+                    .and_then(|overlay| overlay.apply(event).cloned())
+            }
         };
         if let Some(contact) = appeared {
             self.contact_appeared(&contact);
+        }
+    }
+
+    /// The churn signal, for tests.
+    #[cfg(test)]
+    fn clone_churn(&self) -> churn::Churn {
+        self.churn.clone()
+    }
+
+    /// Runs `task` after `base` plus the churn delay (DHT-23); right away if both are zero.
+    fn schedule(&mut self, base: Duration, task: Scheduled) {
+        let delay = base + self.churn.delay(self.now);
+        if delay.is_zero() {
+            self.run_scheduled(task);
+        } else {
+            self.scheduled.push((self.now + delay, task));
+        }
+    }
+
+    /// Runs a scheduled proactive restore.
+    fn run_scheduled(&mut self, task: Scheduled) {
+        match task {
+            Scheduled::Restore { to, key } => self.restore_acknowledged(to, key),
+        }
+    }
+
+    /// Whether `event` changes the valid contacts among the innermost 4 buckets (DHT-23).
+    ///
+    /// Notifications of contacts that stay valid or invalid change nothing.
+    fn is_inner_change(&self, event: &ContactEvent) -> bool {
+        let Some(overlay) = &self.overlay else {
+            return false;
+        };
+        let local = overlay.local().id;
+        let inner = |id: &NodeId| {
+            id != &local
+                && overlay.closer_than(&local, id) < churn::Churn::observed(self.config.bucket_size)
+        };
+        match event {
+            ContactEvent::Valid(contact) => !overlay.contains(&contact.id) && inner(&contact.id),
+            ContactEvent::Invalid(contact) | ContactEvent::Removed(contact) => {
+                overlay.contains(&contact.id) && inner(&contact.id)
+            }
+            ContactEvent::Replaced { old, new } => {
+                (overlay.contains(&old.id) && inner(&old.id))
+                    || (new.valid && !overlay.contains(&new.id) && inner(&new.id))
+            }
         }
     }
 

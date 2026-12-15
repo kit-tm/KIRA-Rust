@@ -99,6 +99,11 @@ impl Overlay {
         new.then(|| &self.contacts[&id])
     }
 
+    /// Whether `id` is a valid contact.
+    pub fn contains(&self, id: &NodeId) -> bool {
+        self.contacts.contains_key(id)
+    }
+
     /// Up to `n` valid contacts strictly ordered by XOR distance to `key`.
     pub fn closest(&self, key: &NodeId, n: usize) -> Vec<&Contact> {
         let mut contacts: Vec<&Contact> = self.contacts.values().collect();

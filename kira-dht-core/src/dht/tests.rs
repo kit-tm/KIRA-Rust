@@ -1129,3 +1129,37 @@ fn received_entries_reach_the_root_behind_the_sender() {
     assert!(sim.holds(1, KEY));
     assert_eq!(sim.values(1, KEY), Ok(vec![b"8".to_vec()]));
 }
+
+/// Under churn of its closest contacts, a root delays the proactive restore at a new
+/// contact (DHT-23) instead of dropping it (DHT-13).
+#[test]
+fn churn_delays_proactive_restores() {
+    let mut sim = Sim::new();
+    // 4 observed contacts; no periodic restore within the test
+    let config = Config {
+        redundancy: 3,
+        bucket_size: 1,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // the contact 3 of the root 2 flaps 4 times per window, 3 windows long
+    for _ in 0..3 {
+        for _ in 0..4 {
+            sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
+            sim.knows(2, &[3]);
+        }
+        sim.advance(config.churn_window);
+    }
+    let delay = sim.nodes[&address(2)].clone_churn().delay(sim.now);
+    assert!(delay > Duration::from_secs(10), "{delay:?}");
+
+    sim.spawn(1, &config);
+    sim.knows(1, &[2, 3, 4, 5]);
+    sim.knows(2, &[1]);
+    assert!(!sim.holds(1, KEY));
+    sim.advance(delay + Duration::from_secs(1));
+    assert!(sim.holds(1, KEY));
+}
