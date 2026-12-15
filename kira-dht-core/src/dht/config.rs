@@ -4,12 +4,16 @@
 
 use std::time::Duration;
 
+use kira_r2kad::domain::bucket::DEFAULT_BUCKET_SIZE;
+
 /// Configuration of the DHT module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Bucket size of kirad.
+    pub bucket_size: usize,
     /// Redundancy factor *k*: the number of replicas, excluding the root.
     ///
-    /// Defaults to the bucket size of kirad (20).
+    /// Defaults to [Config::redundancy_for] the bucket size.
     pub redundancy: usize,
     /// Lifetime of entries whose put doesn't request one.
     pub default_lifetime: Duration,
@@ -43,12 +47,18 @@ impl Config {
     ///
     /// kirad uses 19219 for the KIRA protocol.
     pub const DEFAULT_PORT: u16 = 19220;
+
+    /// The default redundancy factor for kirad's bucket size: half a bucket, at least 3.
+    pub fn redundancy_for(bucket_size: usize) -> usize {
+        (bucket_size / 2).max(3)
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            redundancy: 20,
+            bucket_size: DEFAULT_BUCKET_SIZE,
+            redundancy: Self::redundancy_for(DEFAULT_BUCKET_SIZE),
             default_lifetime: Duration::from_secs(4 * 60 * 60),
             // no limit configured by the operator
             max_lifetime: Duration::from_secs(7 * 24 * 60 * 60),
@@ -60,5 +70,18 @@ impl Default for Config {
             max_value_size: 16 * 1024,
             max_hops: 64,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redundancy_is_half_a_bucket_but_at_least_three() {
+        assert_eq!(Config::redundancy_for(20), 10);
+        assert_eq!(Config::redundancy_for(40), 20);
+        assert_eq!(Config::redundancy_for(3), 3);
+        assert_eq!(Config::default().redundancy, 10);
     }
 }

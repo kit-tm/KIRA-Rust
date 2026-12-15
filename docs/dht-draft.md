@@ -252,7 +252,7 @@ They MAY differ between DHT module instances.
 
 ### PARAM-1 (Redundancy Factor)
 
-*k*. Default: bucket size. Current: `RedundancyFactor::BucketSize`.
+*k*. Default: `max(3, bucket_size / 2)`, i.e. 10 with kirad's default bucket size of 20.
 
 ### PARAM-2 (Default Lifetime)
 
