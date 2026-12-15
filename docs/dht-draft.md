@@ -406,8 +406,12 @@ Dictionaries are merged per pair, each pair by revision.
 On a contact event that makes a valid contact C appear, the root of an entry sends
 an acknowledged `Restore` ([RPC-7](#rpc-7-restore-pull)) to C with the current revision number
 if C is among the *k* closest valid contacts to the key.
-It repeats the `Restore` until C acknowledges it, as the DHT module of C may not be up yet.
-The `Restore` is delayed by the churn delay ([DHT-23](#dht-23-churn-signal)).
+The `Restore` carries the values, like the relayed `Store` of [DHT-11](#dht-11-root-driven-state-replication),
+as C is expected not to hold them; split into datagrams, each acknowledged before the next.
+The DHT module of C may not be up yet, so the root makes up to 5 attempts with
+binary exponential backoff: attempt *i* (from 0) waits `3 s × 2^i`, jittered by ±50 %,
+for the acknowledgement before the next attempt.
+The `Restore` and each attempt are delayed by the churn delay ([DHT-23](#dht-23-churn-signal)).
 If C is closer than the node, C becomes root and the node becomes
 a replica if it remains within the *k* closest.
 Nodes that are not root MUST NOT push entries to closer nodes on contact events.
@@ -423,15 +427,17 @@ The timer MUST include random jitter (±50 %) to avoid synchronization and traff
 
 ### DHT-15 (Digest Restore)
 
-A `Restore` carries a digest only (per element: selector, revision, existence, remaining lifetime, token).
-It is only answered if it asks for an acknowledgement ([DHT-13](#dht-13-proactive-restore)).
+A one-way `Restore` carries a digest only (per element: selector, revision, existence, remaining lifetime, token).
+An acknowledged `Restore` carries the values as well ([DHT-13](#dht-13-proactive-restore)).
+It is only answered if it asks for an acknowledgement.
 The receiver pulls the values of the elements it lacks or holds in an older revision
 from the sender of the `Restore` ([RPC-7](#rpc-7-restore-pull)).
 A lost one-way `Restore` is repaired by the next periodic restore ([DHT-14](#dht-14-periodic-restore)).
 
 ### DHT-22 (Forwarding Restore)
 
-A replica that received elements of an entry by a `Pull` ([DHT-15](#dht-15-digest-restore))
+A replica that received the values of elements of an entry, by a `Pull` ([DHT-15](#dht-15-digest-restore))
+or an acknowledged `Restore` ([DHT-13](#dht-13-proactive-restore)),
 MUST send a `Restore` of these elements, without acknowledgement, to the valid contacts
 it knows that are closer to the key than itself or among the *k* closest to the key,
 except the sender of the elements.
@@ -582,9 +588,10 @@ Common request fields are:
 
 * Direction: replica -> replica (dr).
 * Triggered by: [DHT-11](#dht-11-root-driven-state-replication) (refresh), [DHT-13](#dht-13-proactive-restore), [DHT-14](#dht-14-periodic-restore), [DHT-22](#dht-22-forwarding-restore).
-* `Restore`: `acknowledge` flag and list of elements `{ selector, revision, existence, remaining_lifetime, token }`.
+* `Restore`: `acknowledge` flag and list of elements `{ selector, revision, existence, remaining_lifetime, token }`,
+  with acknowledgement also their values ([DHT-15](#dht-15-digest-restore)).
   With `acknowledge`, the receiver answers `Restored` once it merged the `Restore`;
-  the sender may retry until then ([DHT-13](#dht-13-proactive-restore)).
+  the sender retries until then ([DHT-13](#dht-13-proactive-restore)).
   Otherwise, it is fire-and-forget ([DHT-11](#dht-11-root-driven-state-replication), [DHT-14](#dht-14-periodic-restore), [DHT-22](#dht-22-forwarding-restore)).
 * The receiver merges the `Restore` ([DHT-12](#dht-12-merge)).
   For the elements it lacks or holds in an older revision, it sends a `Pull` with their selectors

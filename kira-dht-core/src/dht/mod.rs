@@ -144,10 +144,13 @@ enum Purpose {
         key: KeyId,
         needed: Units,
     },
-    /// An acknowledged Restore of `key` at `to`, followed by the `remaining` chunks.
+    /// Attempt `attempt` of the acknowledged Restore `chunk` of `key` at `to`, followed by
+    /// the `remaining` chunks.
     Restore {
         to: Ipv6Addr,
         key: KeyId,
+        chunk: Body,
+        attempt: u32,
         remaining: VecDeque<Body>,
     },
 }
@@ -159,8 +162,15 @@ enum Scheduled {
     Restore { to: Ipv6Addr, key: KeyId },
 }
 
-/// Attempts of a Pull or an acknowledged Restore without a response.
+/// Attempts of a Pull without a response.
 const REQUEST_ATTEMPTS: usize = 3;
+
+/// Attempts of a proactive Restore without an acknowledgement (DHT-13).
+const RESTORE_ATTEMPTS: u32 = 5;
+
+/// How long the first attempt of a proactive Restore waits for its acknowledgement;
+/// doubled for each further attempt (DHT-13).
+const RESTORE_RETRY: Duration = Duration::from_secs(3);
 
 /// Budget for the units of one Restore or Pulled datagram, below
 /// [MAX_DATAGRAM](crate::rpc::MAX_DATAGRAM).
@@ -466,9 +476,13 @@ impl Dht {
         match purpose {
             Purpose::Operation(key) => self.resume_operation(key, result.map_err(Into::into)),
             Purpose::Pull { from, key, needed } => self.pull_done(from, key, needed, result),
-            Purpose::Restore { to, key, remaining } => {
-                self.restore_acknowledged_done(to, key, remaining, result)
-            }
+            Purpose::Restore {
+                to,
+                key,
+                chunk,
+                attempt,
+                remaining,
+            } => self.restore_acknowledged_done(to, key, chunk, attempt, remaining, result),
         }
     }
 
@@ -615,12 +629,34 @@ impl Dht {
     /// sender (DHT-15).
     fn restored(&mut self, request: RestoreReq) {
         let authoritative = self.is_authoritative(&request.key, &request.origin.id);
+        // a proactive restore carries the values instead of a digest (DHT-13)
+        let received = request
+            .units
+            .0
+            .iter()
+            .any(|unit| unit.value.0.is_some())
+            .then(|| {
+                let pairs: BTreeSet<String> = request
+                    .units
+                    .0
+                    .iter()
+                    .filter_map(|unit| unit.key.0.as_ref().map(|id| id.0.clone()))
+                    .collect();
+                if pairs.is_empty() {
+                    Units::All
+                } else {
+                    Units::Pairs(pairs)
+                }
+            });
         let needed = restore_entry(request.entry_type, request.units.0).and_then(|entry| {
             self.store
                 .restore(request.key, entry, authoritative, self.now)
         });
         if let Some(needed) = needed {
             self.pull(request.origin, request.key, needed);
+        }
+        if let Some(units) = received {
+            self.forward_received(request.origin, request.key, &units);
         }
     }
 
@@ -747,36 +783,47 @@ impl Dht {
     ///
     /// The replica pulls the values it needs ([Dht::pull]).
     fn restore(&mut self, to: Ipv6Addr, key: KeyId, units: &Units) {
-        for request in self.restores(key, units, false) {
+        for request in self.restores(key, units, false, true) {
             if let Err(e) = self.transport.notify(to, request) {
                 tracing::warn!(%to, %key, error = %e, "Restore failed");
             }
         }
     }
 
-    /// Sends a digest of `key` to `to` and waits for its acknowledgement, repeating it
-    /// after timeouts (DHT-13).
-    ///
-    /// The replica pulls the values it needs ([Dht::pull]).
+    /// Sends the values of `key` to `to` and waits for its acknowledgement, repeating it
+    /// with backoff (DHT-13).
     fn restore_acknowledged(&mut self, to: Ipv6Addr, key: KeyId) {
-        let mut chunks: VecDeque<Body> = self.restores(key, &Units::All, true).into();
+        let mut chunks: VecDeque<Body> = self.restores(key, &Units::All, true, false).into();
         if let Some(first) = chunks.pop_front() {
-            self.request_restore(to, key, first, chunks);
+            self.request_restore(to, key, first, 0, chunks);
         }
     }
 
-    /// Sends one chunk of an acknowledged Restore; the `remaining` follow one by one.
+    /// Sends attempt `attempt` of one chunk of an acknowledged Restore; the `remaining`
+    /// follow one by one.
+    ///
+    /// The attempt waits `jitter(RESTORE_RETRY × 2^attempt)` plus the churn delay
+    /// (DHT-23) for the acknowledgement.
     fn request_restore(
         &mut self,
         to: Ipv6Addr,
         key: KeyId,
-        request: Body,
+        chunk: Body,
+        attempt: u32,
         remaining: VecDeque<Body>,
     ) {
-        let purpose = Purpose::Restore { to, key, remaining };
+        let backoff = RESTORE_RETRY * 2u32.saturating_pow(attempt);
+        let wait = jitter(&mut self.rng, backoff) + self.churn.delay(self.now);
+        let purpose = Purpose::Restore {
+            to,
+            key,
+            chunk: chunk.clone(),
+            attempt,
+            remaining,
+        };
         if let Err(e) = self
             .transport
-            .request(to, request, REQUEST_ATTEMPTS, purpose, self.now)
+            .request_within(to, chunk, wait, purpose, self.now)
         {
             tracing::debug!(%to, %key, error = %e, "Restore failed");
         }
@@ -787,28 +834,36 @@ impl Dht {
         &mut self,
         to: Ipv6Addr,
         key: KeyId,
+        chunk: Body,
+        attempt: u32,
         mut remaining: VecDeque<Body>,
         result: Result<Body, RpcFailure>,
     ) {
         match result {
             Ok(Body::Restored) => {
                 if let Some(next) = remaining.pop_front() {
-                    self.request_restore(to, key, next, remaining);
+                    self.request_restore(to, key, next, 0, remaining);
                 }
             }
             Ok(other) => tracing::debug!(%to, %key, ?other, "Unexpected response to a restore"),
-            Err(e) => tracing::debug!(%to, %key, error = %e, "Restore failed"),
+            Err(RpcFailure::Timeout) if attempt + 1 < RESTORE_ATTEMPTS => {
+                self.request_restore(to, key, chunk, attempt + 1, remaining);
+            }
+            Err(e) => {
+                tracing::debug!(%to, %key, attempts = attempt + 1, error = %e, "Restore failed")
+            }
         }
     }
 
-    /// The Restores carrying a digest of the `units` of `key`, one per datagram.
+    /// The Restores carrying the `units` of `key`, one per datagram: a digest, or the
+    /// values unless `digest`.
     ///
     /// Empty without kirad or without a live entry.
-    fn restores(&self, key: KeyId, units: &Units, acknowledge: bool) -> Vec<Body> {
+    fn restores(&self, key: KeyId, units: &Units, acknowledge: bool, digest: bool) -> Vec<Body> {
         let Some(origin) = self.origin() else {
             return Vec::new();
         };
-        let Some(entry) = self.store.restore_entry(&key, units, true, self.now) else {
+        let Some(entry) = self.store.restore_entry(&key, units, digest, self.now) else {
             return Vec::new();
         };
         let (entry_type, units) = wire_units(entry);

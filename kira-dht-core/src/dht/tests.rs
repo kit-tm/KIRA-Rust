@@ -1020,14 +1020,14 @@ fn keep_alive_stops_when_another_node_owns_the_key() {
     assert_eq!(sim.values(4, KEY), Ok(vec![b"second".to_vec()]));
 }
 
-/// The values of a large Dictionary don't fit into one Pulled response: the receiver of
-/// the Restore pulls the remaining pairs again (DHT-15).
+/// The values of a large Dictionary don't fit into one proactive Restore: they are sent
+/// in chunks, each acknowledged before the next (DHT-13).
 #[test]
-fn large_entries_are_pulled_in_rounds() {
+fn large_proactive_restores_are_sent_in_chunks() {
     let mut sim = Sim::new();
     let config = config3();
     sim.mesh(&[2, 3, 4, 5], &config);
-    // two pairs of the largest value fit into one response
+    // two pairs of the largest value fit into one datagram
     let value = vec![7; config.max_value_size];
     for id in 0..8 {
         sim.put(
@@ -1046,9 +1046,50 @@ fn large_entries_are_pulled_in_rounds() {
         sim.knows(id, &[1]);
     }
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
-    // the acknowledgement of the proactive restore, one Pull per round and the
-    // forwarding of each round's pairs to the other two of the k closest (DHT-22)
-    assert_eq!(sim.sent_by(1), 1 + 4 + 4 * 2);
+    // one acknowledgement per chunk and no Pull; the received pairs are forwarded to
+    // the other two of the k closest (DHT-22)
+    assert_eq!(sim.sent_by(1), 4 + 4 * 2);
+}
+
+/// The values of a large Dictionary don't fit into one Pulled response: the receiver of
+/// a digest pulls the remaining pairs again (DHT-15).
+#[test]
+fn large_digests_are_pulled_in_rounds() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    sim.spawn(2, &config);
+    let value = vec![7; config.max_value_size];
+    for id in 0..8 {
+        sim.put(
+            2,
+            KEY,
+            EntryType::Dictionary,
+            identifier(&id.to_string()),
+            &value,
+        )
+        .unwrap();
+    }
+
+    // the DHT module of 1 is down during all attempts of the proactive restore
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2]);
+    sim.knows(2, &[1]);
+    sim.advance(Duration::from_secs(300));
+    sim.set_down(1, false);
+    assert!(!sim.holds(1, KEY));
+
+    // the next periodic restore of 2, a digest; the ones sent while 1 was down count as
+    // recent restores (DHT-14)
+    let sent = sim.sent_by(1);
+    sim.advance(config.restore_interval * 2);
+    assert_eq!(sim.dump(1)[0].elements.len(), 8);
+    // one Pull per round
+    assert_eq!(sim.sent_by(1) - sent, 4);
 }
 
 /// The proactive restore (DHT-13) is acknowledged and repeated until the new contact's
@@ -1161,5 +1202,72 @@ fn churn_delays_proactive_restores() {
     sim.knows(2, &[1]);
     assert!(!sim.holds(1, KEY));
     sim.advance(delay + Duration::from_secs(1));
+    assert!(sim.holds(1, KEY));
+}
+
+/// A proactive restore is attempted 5 times, each attempt waiting twice as long as the
+/// one before, from about 3 s (DHT-13).
+#[test]
+fn proactive_restores_back_off() {
+    let mut sim = Sim::new();
+    // no periodic restore within the test
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2, 3, 4, 5]);
+    let start = sim.now;
+    let sent = sim.sent_by(2);
+    // only the root 2 restores at the new contact
+    sim.knows(2, &[1]);
+    let mut attempts = vec![(sim.sent_by(2) - sent, Duration::ZERO)];
+    for _ in 0..300 {
+        sim.advance(Duration::from_millis(500));
+        if sim.sent_by(2) - sent > attempts.len() {
+            attempts.push((sim.sent_by(2) - sent, sim.now - start));
+        }
+    }
+    let times: Vec<Duration> = attempts.iter().map(|(_, at)| *at).collect();
+    assert_eq!(attempts.len(), 5, "{times:?}");
+    for (i, pair) in times.windows(2).enumerate() {
+        let backoff = Duration::from_secs(3) * 2u32.pow(i as u32);
+        let gap = pair[1] - pair[0];
+        // ±50 % jitter, the steps of the clock and a small churn delay
+        assert!(
+            gap >= backoff / 2 && gap <= backoff * 3 / 2 + Duration::from_secs(1),
+            "{times:?}"
+        );
+    }
+}
+
+/// A new contact whose DHT module comes up half a minute late still gets the proactive
+/// restore (DHT-13).
+#[test]
+fn proactive_restores_reach_a_contact_up_after_half_a_minute() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2, 3, 4, 5]);
+    for id in 2..=5 {
+        sim.knows(id, &[1]);
+    }
+    sim.advance(Duration::from_secs(30));
+    sim.set_down(1, false);
+    assert!(!sim.holds(1, KEY));
+    sim.advance(Duration::from_secs(70));
     assert!(sim.holds(1, KEY));
 }
