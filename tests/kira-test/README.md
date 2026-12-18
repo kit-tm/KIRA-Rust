@@ -148,6 +148,10 @@ sudo sysctl -w net.ipv6.neigh.default.gc_thresh1=8192 \
 The setting lasts until the next reboot. To keep it, add the same values to a file in
 `/etc/sysctl.d/`, e.g. `/etc/sysctl.d/90-kira-emu.conf`.
 
+For topologies of more than 50 nodes, _kiratest_ warns when it sets up the links if
+`gc_thresh3` is below two entries per interface end. In a network namespace of its own,
+e.g. rootless under `unshare --net`, it can't read the limit and warns to check it.
+
 ## Topologies spanning several hosts
 
 _kiratest_ can emulate one topology on several hosts together, e.g. to go beyond
