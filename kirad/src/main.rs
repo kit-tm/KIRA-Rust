@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fmt::Debug,
     num::NonZeroU32,
 };
 
@@ -29,6 +30,7 @@ use kira_forwarding::{
 use kira_lib::{
     Kira,
     io::udp::async_channel,
+    kira::ChannelConfig,
     underlay::{
         fan_out,
         observe_underlay,
@@ -458,9 +460,15 @@ async fn main() {
                 })
                 .unwrap();
 
-            let kira =
-                Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender)
-                    .with_dropped_packets(dropped_rx);
+            let kira = Kira::with_components(
+                r2kad,
+                fwd_tables,
+                underlay_updates2,
+                pm_receiver,
+                pm_sender,
+                ChannelConfig::default(),
+            )
+            .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
@@ -520,9 +528,15 @@ async fn main() {
                 })
                 .unwrap();
 
-            let kira =
-                Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender)
-                    .with_dropped_packets(dropped_rx);
+            let kira = Kira::with_components(
+                r2kad,
+                fwd_tables,
+                underlay_updates2,
+                pm_receiver,
+                pm_sender,
+                ChannelConfig::default(),
+            )
+            .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
