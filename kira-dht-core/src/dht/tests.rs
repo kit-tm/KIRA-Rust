@@ -1119,8 +1119,6 @@ fn kept_alive_deletes_keep_the_key_reserved() {
     assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
 
     sim.put(6, KEY, EntryType::Single, None, b"mine").unwrap();
-    // the restarts are churn: the root holds the replication back by the churn delay
-    sim.advance(config.max_churn_delay + Duration::from_secs(1));
     assert_eq!(sim.values(4, KEY), Ok(vec![b"mine".to_vec()]));
 }
 
@@ -1335,10 +1333,11 @@ fn seeding_reaches_a_contact_whose_dht_starts_late() {
     assert!(sim.holds(1, KEY));
 }
 
-/// Under churn of its closest contacts, the root answers a put at once but holds the
-/// replication back by the churn delay: only reactive direct messages wait.
+/// Under churn of its closest contacts, the root answers a put and replicates it at once:
+/// the churn delay holds back only messages triggered by contact changes, and a delayed
+/// Replicate would let replicas answer reads with the old value.
 #[test]
-fn churn_delays_replication_not_the_response() {
+fn churn_doesnt_delay_replication() {
     let mut sim = Sim::new();
     // 4 observed contacts; no re-replication within the test
     let config = Config {
@@ -1355,15 +1354,12 @@ fn churn_delays_replication_not_the_response() {
         sim.knows(2, &[3]);
     }
     let delay = sim.nodes[&address(2)].churn_delay();
-    assert!(delay > Duration::from_secs(6), "{delay:?}");
+    assert!(delay > Duration::from_secs(3), "{delay:?}");
 
     let start = sim.now;
     sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
     assert!(sim.now - start < Duration::from_secs(1));
-    assert!(sim.holds(2, KEY));
-    assert!(!sim.holds(3, KEY) && !sim.holds(4, KEY));
-    sim.advance(delay + Duration::from_secs(1));
-    assert!(sim.holds(3, KEY) && sim.holds(4, KEY));
+    assert!(sim.holds(2, KEY) && sim.holds(3, KEY) && sim.holds(4, KEY));
 }
 
 /// Under churn of its closest contacts, a root delays the seeding at a new
@@ -1387,7 +1383,7 @@ fn churn_delays_seeding() {
         sim.knows(2, &[3]);
     }
     let delay = sim.nodes[&address(2)].churn_delay();
-    assert!(delay > Duration::from_secs(6), "{delay:?}");
+    assert!(delay > Duration::from_secs(3), "{delay:?}");
 
     sim.spawn(1, &config);
     sim.knows(1, &[2, 3, 4, 5]);

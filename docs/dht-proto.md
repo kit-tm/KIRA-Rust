@@ -466,8 +466,8 @@ travel differently:
 * **Key-routed** (`key_routed_retry`): `Publish` and `Fetch` of the origin, refreshes included. They
   don't cascade, so they go out at once and are never held back by the churn delay.
 * **Direct** (`direct_retry`): acknowledged `Sync`s and `Pull`s between holders. Reactive messages
-  that start a chain of syncs, `Replicate` and the `Sync`s of seeding, forwarding and the first
-  handover, are held back by the churn delay before their first send
+  that contact changes trigger and that start a chain of syncs, the `Sync`s of seeding, forwarding
+  and the first handover, are held back by the churn delay before their first send
   ([Section 12.6](#126-churn-delay)); their retries are not.
 
 Responses are never delayed and never retried: nothing acknowledges them. One-way `Sync`s and
@@ -540,8 +540,8 @@ overlay view ([ADR-0002](adr/0002-root-driven-replication.md)):
   is not answered.
 * A refresh is sent as a one-way digest `Sync`: replicas holding the revision take the new lifetime.
 
-The root answers the origin at once, but holds the replication back by the churn delay
-([Section 12.6](#126-churn-delay)); a `Replicate` carries the lifetime that remains of the granted one.
+The root answers the origin and replicates at once, also while its contacts churn: holding
+`Replicate` back would let replicas answer `Fetch`es with the old value meanwhile.
 
 A receiver applies a `Replicate` from an authoritative sender as is, including token and lifetime;
 otherwise, e.g. while the overlay views differ, it merges it like a `Sync` with values
@@ -662,10 +662,11 @@ node. At least 10 changes saturate it, so that a single change, e.g. a join, cos
 the churn delay with a small redundancy.
 
 The **churn delay** is the signal times `max_churn_delay`. It holds back the first send of the
-reactive direct messages that can cascade through the network while it converges: the
-`Replicate`s of the root, and the `Sync`s of seeding, forwarding and the first handover of a draining
-entry. It doesn't lengthen their retries. Periodic tasks, re-replication and fallback, are not
-delayed, nor are `Pull`s, responses and key-routed requests ([Section 9](#9-routing-of-requests)).
+reactive direct messages that contact changes trigger and that can cascade through the network
+while it converges: the `Sync`s of seeding, forwarding and the first handover of a draining entry.
+It doesn't lengthen their retries. Periodic tasks, re-replication and fallback, are not delayed, nor
+are the root's replication ([Section 11](#11-replication-by-the-root)), `Pull`s, responses and
+key-routed requests ([Section 9](#9-routing-of-requests)).
 
 # 13. Draining and Handover
 
@@ -765,7 +766,7 @@ Delayed reactive tasks wait for a timer, but are triggered by an event.
 | Task | Kind | Trigger | Runs at | Section |
 |---|---|---|---|---|
 | Answer or forward `Publish` / `Fetch` | reactive | message | every hop | [9](#9-routing-of-requests), [10.1](#101-acceptance-at-the-root) |
-| Replication | reactive, delayed by churn | accepted publication | root | [11](#11-replication-by-the-root) |
+| Replication | reactive | accepted publication | root | [11](#11-replication-by-the-root) |
 | Merge, pull, acknowledge | reactive | `Replicate`, `Sync`, `Pulled` | any holder | [12.1](#121-the-sync-exchange), [14](#14-merging) |
 | Seeding | reactive, delayed by churn | contact appears | root | [12.2](#122-seeding) |
 | Forwarding | reactive, delayed 3 s + churn | values obtained by an acknowledged `Sync` | replica that knows a closer node, root | [12.3](#123-forwarding) |
@@ -863,7 +864,7 @@ Parameters MAY differ between nodes.
 | `max_hops` | — | DHT hops of a key-based request before `HopLimit`. |
 | `max_value_size` | below 64 KiB | Largest value; every message fits into one datagram. |
 | `neighborhood_churn_time_constant` | 2 s | Time constant τ of the decay of the neighborhood churn. |
-| `max_churn_delay` | 8 s | Churn delay at full neighborhood churn. |
+| `max_churn_delay` | 4 s | Churn delay at full neighborhood churn. |
 
 Fixed by this protocol: the forward delay of 3 s.
 

@@ -26,7 +26,7 @@
 //! | Task | Kind | Entry point |
 //! |---|---|---|
 //! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root` |
-//! | Replication | delayed | `Scheduled::Replicate`, `replicate`; received by `replicated` |
+//! | Replication | reactive | `replicate`; received by `replicated` |
 //! | Merge, pull, acknowledge | reactive | `synced`, `pulled`, `pull_done` |
 //! | Seeding | delayed | `seed`, `Scheduled::Seed` |
 //! | Forwarding | delayed | `forward_received`, `Scheduled::Forward` |
@@ -196,13 +196,6 @@ enum Purpose {
 /// churn delay, so that it doesn't cascade while the network converges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scheduled {
-    /// The replication of a write or delete the root accepted at `accepted`.
-    Replicate {
-        request: PublishReq,
-        accepted: Instant,
-    },
-    /// The replication of a refresh of the `units` of `key` the root accepted.
-    ReplicateRefresh { key: KeyId, units: Units },
     /// Seeding `key` at the new contact `to`.
     Seed { to: Ipv6Addr, key: KeyId },
     /// The first handover of the draining entry `key`, unless it restarted after
@@ -520,16 +513,6 @@ impl Dht {
     /// Runs a scheduled task.
     fn run_scheduled(&mut self, task: Scheduled) {
         match task {
-            Scheduled::Replicate { request, accepted } => {
-                // the granted lifetime runs from the acceptance
-                let waited = self.now.saturating_duration_since(accepted);
-                let lifetime = Duration::from(request.lifetime).saturating_sub(waited);
-                self.replicate(PublishReq {
-                    lifetime: lifetime.into(),
-                    ..request
-                });
-            }
-            Scheduled::ReplicateRefresh { key, units } => self.replicate_refresh(key, units),
             Scheduled::Seed { to, key } => self.run_seed(to, key),
             Scheduled::Forward { key, units, from } => self.forward(key, &units, &from),
             Scheduled::Handover { key, generation } => self.run_handover(key, generation),

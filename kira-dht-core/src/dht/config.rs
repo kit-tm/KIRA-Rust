@@ -76,7 +76,7 @@ impl Default for Config {
             max_value_size: 16 * 1024,
             max_hops: 64,
             neighborhood_churn_time_constant: Duration::from_secs(2),
-            max_churn_delay: Duration::from_secs(8),
+            max_churn_delay: Duration::from_secs(4),
         }
     }
 }

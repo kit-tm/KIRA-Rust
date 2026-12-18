@@ -2,16 +2,12 @@
 //! and Fetch by key, accepting publications at the root, answering fetches, and
 //! replicating accepted publications to the replicas.
 
-use std::{
-    net::Ipv6Addr,
-    time::Duration,
-};
+use std::net::Ipv6Addr;
 
 use super::{
     Dht,
     KeyRouted,
     Routed,
-    Scheduled,
 };
 use crate::{
     entry::{
@@ -120,21 +116,14 @@ impl Dht {
         );
         match result {
             Ok(stored) => {
-                let task = if refresh {
-                    Scheduled::ReplicateRefresh {
-                        key: request.key,
-                        units,
-                    }
+                if refresh {
+                    self.replicate_refresh(request.key, units);
                 } else {
-                    Scheduled::Replicate {
-                        request: PublishReq {
-                            lifetime: stored.lifetime().into(),
-                            ..request
-                        },
-                        accepted: self.now,
-                    }
-                };
-                self.schedule(Duration::ZERO, task);
+                    self.replicate(PublishReq {
+                        lifetime: stored.lifetime().into(),
+                        ..request
+                    });
+                }
                 rpc::Response::Published(PublishRsp {
                     created: matches!(stored, crate::store::Accepted::Created(_)),
                     lifetime: stored.lifetime().into(),
@@ -198,7 +187,7 @@ impl Dht {
     /// to the key, which store it without a digest round trip.
     ///
     /// `request` carries the granted lifetime.
-    pub(super) fn replicate(&mut self, request: PublishReq) {
+    fn replicate(&mut self, request: PublishReq) {
         let replicas = self.other_replicas(&request.key);
         let Some(origin) = self.origin() else {
             return;
@@ -217,7 +206,7 @@ impl Dht {
 
     /// Syncs the refreshed `units` of `key` at the *k* closest contacts to it with a
     /// digest: replicas with the current revision only take the new lifetime.
-    pub(super) fn replicate_refresh(&mut self, key: KeyId, units: Units) {
+    fn replicate_refresh(&mut self, key: KeyId, units: Units) {
         let replicas = self.other_replicas(&key);
         if replicas.is_empty() {
             return;
