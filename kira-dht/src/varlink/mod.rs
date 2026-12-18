@@ -41,7 +41,14 @@ use serde::{
     Serialize,
 };
 use tokio::sync::oneshot;
-use zlink::introspect;
+use zlink::{
+    Connection,
+    introspect,
+    tokio::unix::{
+        Listener,
+        Stream,
+    },
+};
 
 use crate::{
     driver::{
@@ -375,14 +382,17 @@ pub fn bind(address: &str) -> io::Result<zlink::tokio::unix::Listener> {
 
 /// Serves the interface on `listener`, forwarding calls to the DHT core via `requests`.
 ///
+/// Each connection gets a service of its own: a call waiting for the DHT core, e.g. a
+/// `Put` repeated at the origin, holds up only the later calls of its connection, whose
+/// replies varlink orders by call.
+///
 /// Runs until the listener fails. The returned future isn't `Send`.
-pub async fn serve(
-    listener: zlink::tokio::unix::Listener,
-    requests: CallSender,
-) -> zlink::Result<()> {
-    zlink::Server::new(listener, service::DhtVarlinkService::new(requests))
-        .run()
-        .await
+pub async fn serve(listener: Listener, requests: CallSender) -> zlink::Result<()> {
+    zlink::MultiServer::new(listener, |_: &mut Connection<Stream>| {
+        service::DhtVarlinkService::new(requests.clone())
+    })
+    .run()
+    .await
 }
 
 fn secs(duration: Duration) -> u64 {
@@ -837,6 +847,47 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(delete, Ok(DeleteReply { lifetime_secs: 60 }));
+            })
+            .await;
+    }
+
+    /// A call waiting for the DHT core doesn't hold up the calls of other connections.
+    #[tokio::test]
+    async fn connections_are_served_independently() {
+        let local = LocalSet::new();
+        let (sender, mut receiver) = crate::driver::channel();
+        let (release, released) = oneshot::channel::<()>();
+        // fake core: answers the first call only once released
+        local.spawn_local(async move {
+            let Call { responder, .. } = receiver.recv().await.unwrap();
+            released.await.unwrap();
+            responder
+                .send(Ok(Answer::Put(Duration::from_secs(60))))
+                .unwrap();
+        });
+        let address = serve_test(&local, "independent", sender);
+
+        local
+            .run_until(async {
+                let mut waiting = connect(&address);
+                let put = tokio::task::spawn_local(async move {
+                    waiting
+                        .put(&Key::name("slow"), EntryType::Single, None, "", None, None)
+                        .await
+                        .unwrap()
+                });
+                tokio::task::yield_now().await;
+
+                let mut other = connect(&address);
+                let info = tokio::time::timeout(Duration::from_secs(1), other.get_info()).await;
+                assert!(
+                    matches!(info, Ok(Ok(Ok(_)))),
+                    "GetInfo waited for the pending put: {info:?}"
+                );
+                assert!(!put.is_finished());
+
+                release.send(()).unwrap();
+                assert_eq!(put.await.unwrap(), Ok(PutReply { lifetime_secs: 60 }));
             })
             .await;
     }

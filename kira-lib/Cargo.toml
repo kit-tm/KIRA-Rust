@@ -68,7 +68,7 @@ trait-variant = { workspace = true }
 binrw = { workspace = true, optional = true }
 # Varlink service of the northbound interface
 kira-northbound = { path = "../kira-northbound", optional = true }
-zlink = { version = "0.9.0", default-features = false, features = [
+zlink = { workspace = true, features = [
   "tokio",
   "service",
   "tracing",
@@ -80,7 +80,7 @@ anyhow = "1.0.104"
 # JSON layout of the views of the varlink service
 serde_json = { workspace = true }
 # varlink client and IDL parser for testing the varlink service
-zlink = { version = "0.9.0", default-features = false, features = [
+zlink = { workspace = true, features = [
   "tokio",
   "proxy",
   "idl-parse",
