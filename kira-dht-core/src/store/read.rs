@@ -45,9 +45,9 @@ fn check_read(
     entry: &StoredEntry,
     entry_type: Option<EntryType>,
     selector: Option<&Selector>,
-) -> Result<Target, Rejected> {
+) -> Result<Target, RpcError> {
     if entry_type.is_some_and(|entry_type| entry_type != entry.entry_type()) {
-        return Err(Rejected::Unsupported);
+        return Err(RpcError::Unsupported);
     }
     Target::new(entry.entry_type(), selector.cloned())
 }
@@ -63,8 +63,8 @@ impl Store {
         entry_type: Option<EntryType>,
         selector: Option<&Selector>,
         now: Instant,
-    ) -> Result<Entry, Rejected> {
-        let entry = self.get(key, now).ok_or(Rejected::NotFound)?;
+    ) -> Result<Entry, RpcError> {
+        let entry = self.get(key, now).ok_or(RpcError::NotFound)?;
         let target = check_read(entry, entry_type, selector)?;
 
         let element = |selector, value: &Vec<u8>, meta: &Metadata| Element {
@@ -106,7 +106,7 @@ impl Store {
         // a selected element must exist; a whole Array or Dictionary may be empty
         let all_tombstones = !entry.live(now).any(|unit| unit.exists);
         if (selector.is_some() && elements.is_empty()) || all_tombstones {
-            return Err(Rejected::NotFound);
+            return Err(RpcError::NotFound);
         }
         Ok(Entry {
             entry_type: entry.entry_type(),
@@ -125,8 +125,8 @@ impl Store {
         selector: Option<&Selector>,
         owner: &Fingerprint,
         now: Instant,
-    ) -> Result<EntryStat, Rejected> {
-        let entry = self.get(key, now).ok_or(Rejected::NotFound)?;
+    ) -> Result<EntryStat, RpcError> {
+        let entry = self.get(key, now).ok_or(RpcError::NotFound)?;
         let target = check_read(entry, entry_type, selector)?;
 
         let owns = |meta: &Metadata| meta.token.fingerprint() == *owner;
@@ -150,7 +150,7 @@ impl Store {
                 .as_ref()
                 .is_some_and(|elements| elements.contains_key(index));
             if !holds {
-                return Err(Rejected::NotFound);
+                return Err(RpcError::NotFound);
             }
             stat.element = Some(UnitStat {
                 exists: true,
@@ -162,7 +162,7 @@ impl Store {
             let unit = pairs
                 .get(id)
                 .filter(|unit| unit.meta.is_live(now))
-                .ok_or(Rejected::NotFound)?;
+                .ok_or(RpcError::NotFound)?;
             stat.owned = owns(&unit.meta);
             stat.element = Some(UnitStat {
                 exists: unit.exists(),

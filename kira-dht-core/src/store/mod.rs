@@ -9,9 +9,9 @@
 //! [StoredEntry] has a variant per entry type, so a value always fits its entry.
 //! Requests name their [Target], which is checked against the entry type once when it is built.
 //!
-//! The rules follow the spec section by section: `unit` (Section 4.2), `accept` (Sections
-//! 10.1 and 11), `read` (Section 9) and `merge` (Section 14); this module holds the entries
-//! and what syncs and the collect need of them (Sections 12.4 and 15).
+//! The rules follow the spec section by section: `unit` (Section 4.2), `accept` (Section
+//! 10.1), `read` (Section 9) and `merge` (Sections 11 and 14); this module holds the
+//! entries and what syncs and the collect need of them (Sections 12.4 and 15).
 
 use std::{
     collections::{
@@ -34,6 +34,7 @@ use crate::{
         Selector,
     },
     key::KeyId,
+    rpc::RpcError,
     token::{
         Fingerprint,
         Token,

@@ -31,7 +31,6 @@ use crate::{
     store::{
         Publication,
         PublishMode,
-        Sender,
         Target,
     },
     units::Units,
@@ -96,7 +95,7 @@ impl Dht {
     fn publish_at_root(&mut self, request: PublishReq) -> rpc::Response {
         let target = match Target::new(request.entry_type.into(), request.selector.clone().into()) {
             Ok(target) => target,
-            Err(e) => return rpc::Response::Error(e.into()),
+            Err(e) => return rpc::Response::Error(e),
         };
         let units = match &target {
             Target::Pair(id) => Units::Pairs([id.clone()].into()),
@@ -130,7 +129,7 @@ impl Dht {
                     lifetime: stored.lifetime().into(),
                 })
             }
-            Err(e) => rpc::Response::Error(e.into()),
+            Err(e) => rpc::Response::Error(e),
         }
     }
 
@@ -172,7 +171,7 @@ impl Dht {
                     })
                 }),
         };
-        result.unwrap_or_else(|e| rpc::Response::Error(e.into()))
+        result.unwrap_or_else(rpc::Response::Error)
     }
 
     /// The *k* closest contacts to `key`, if this node is a replica of `key`.
@@ -241,20 +240,10 @@ impl Dht {
             token: request.token,
             mode: PublishMode::from(request.mode),
         };
-        let taken = match sender {
-            Sender::Authoritative => match self.store.apply_replicate(request, self.now) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::debug!(%key, error = ?e, "Replicate not applied");
-                    false
-                }
-            },
-            Sender::Peer => self
-                .store
-                .replicated_entry(&request, self.now)
-                .and_then(|entry| self.store.merge(key, entry, sender, self.now).taken)
-                .is_some(),
-        };
+        let taken = self.store.replicate(&request, sender, self.now).is_some();
+        if !taken {
+            tracing::debug!(%key, "Replicate not taken");
+        }
         // a newer revision may reach a draining or dislodged entry
         if taken {
             self.obtained_values(key);

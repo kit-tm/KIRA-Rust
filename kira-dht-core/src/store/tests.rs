@@ -69,11 +69,11 @@ fn single_write_update_and_read() {
     assert_eq!(values(entry), vec![(None, b"b".to_vec())]);
     assert_eq!(
         store.fetch(&KEY, Some(EntryType::Array), None, now),
-        Err(Rejected::Unsupported)
+        Err(RpcError::Unsupported)
     );
     assert_eq!(
         store.fetch(&KeyId::from(1), None, None, now),
-        Err(Rejected::NotFound)
+        Err(RpcError::NotFound)
     );
 }
 
@@ -90,22 +90,22 @@ fn validation_order_of_store() {
     // 1. type differs (checked before the token)
     assert_eq!(
         store.accept(other.write(Target::Index(0), 9, b"x"), MAX, now),
-        Err(Rejected::Unsupported)
+        Err(RpcError::Unsupported)
     );
     // 2. token differs
     assert_eq!(
         store.accept(other.write(Target::Single, 9, b"x"), MAX, now),
-        Err(Rejected::Token)
+        Err(RpcError::Token)
     );
     // 3. lower revision
     assert_eq!(
         store.accept(owner.write(Target::Single, 4, b"x"), MAX, now),
-        Err(Rejected::Outdated { revision: 5 })
+        Err(RpcError::Outdated { revision: 5 })
     );
     // 4. same revision, other value
     assert_eq!(
         store.accept(owner.write(Target::Single, 5, b"x"), MAX, now),
-        Err(Rejected::Outdated { revision: 5 })
+        Err(RpcError::Outdated { revision: 5 })
     );
     // same revision and value: a retransmission
     assert_eq!(
@@ -138,7 +138,7 @@ fn lifetime_policy_and_expiry() {
     let expired = now + Duration::from_secs(10);
     assert_eq!(
         store.fetch(&KEY, None, None, expired),
-        Err(Rejected::NotFound)
+        Err(RpcError::NotFound)
     );
     assert_eq!(store.len(), 1);
     assert_eq!(store.collect(expired), 1);
@@ -174,13 +174,13 @@ fn refresh_only_extends_the_lifetime() {
     let outdated = owner.request(Target::Single, 2, PublishMode::Refresh);
     assert_eq!(
         store.accept(outdated, MAX, later),
-        Err(Rejected::Outdated { revision: 3 })
+        Err(RpcError::Outdated { revision: 3 })
     );
     let missing = Publication {
         key: KeyId::from(7),
         ..refresh
     };
-    assert_eq!(store.accept(missing, MAX, later), Err(Rejected::NotFound));
+    assert_eq!(store.accept(missing, MAX, later), Err(RpcError::NotFound));
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn delete_leaves_a_tombstone() {
     let delete = |revision| owner.request(Target::Single, revision, PublishMode::Delete);
     assert_eq!(
         store.accept(delete(1), MAX, now),
-        Err(Rejected::Outdated { revision: 1 })
+        Err(RpcError::Outdated { revision: 1 })
     );
     let later = now + Duration::from_secs(30);
     assert_eq!(
@@ -206,7 +206,7 @@ fn delete_leaves_a_tombstone() {
     );
     assert_eq!(
         store.fetch(&KEY, None, None, later),
-        Err(Rejected::NotFound)
+        Err(RpcError::NotFound)
     );
 
     // the tombstone keeps the key for its owner
@@ -218,7 +218,7 @@ fn delete_leaves_a_tombstone() {
     assert_eq!(stat.lifetime, Duration::from_secs(70));
     assert_eq!(
         store.accept(other.write(Target::Single, 9, b"x"), MAX, later),
-        Err(Rejected::Token)
+        Err(RpcError::Token)
     );
     assert_eq!(
         store.accept(owner.write(Target::Single, 3, b"b"), MAX, later),
@@ -247,7 +247,7 @@ fn array_elements_share_metadata() {
     // a write needs an index
     assert_eq!(
         store.accept(owner.write(Target::WholeArray, 4, b"x"), MAX, now),
-        Err(Rejected::Invalid)
+        Err(RpcError::Invalid)
     );
 
     let entry = store.fetch(&KEY, None, None, now).unwrap();
@@ -259,11 +259,11 @@ fn array_elements_share_metadata() {
     assert_eq!(values(entry), vec![(index(3), b"c".to_vec())]);
     assert_eq!(
         store.fetch(&KEY, None, index(2).as_ref(), now),
-        Err(Rejected::NotFound)
+        Err(RpcError::NotFound)
     );
     assert_eq!(
         store.fetch(&KEY, None, id("a").as_ref(), now),
-        Err(Rejected::Unsupported)
+        Err(RpcError::Unsupported)
     );
 
     // deleting an index keeps the array
@@ -272,22 +272,22 @@ fn array_elements_share_metadata() {
     let entry = store.fetch(&KEY, None, None, now).unwrap();
     assert_eq!(values(entry), vec![(index(3), b"c".to_vec())]);
     let delete = owner.request(Target::Index(1), 5, PublishMode::Delete);
-    assert_eq!(store.accept(delete, MAX, now), Err(Rejected::NotFound));
+    assert_eq!(store.accept(delete, MAX, now), Err(RpcError::NotFound));
 
     // the size limit holds for the whole array
     assert_eq!(
         store.accept(owner.write(Target::Index(2), 6, &[0; 100]), MAX, now),
-        Err(Rejected::TooLarge)
+        Err(RpcError::TooLarge)
     );
     assert_eq!(
         store.accept(owner.write(Target::Index(2), 6, &[0; 101]), MAX, now),
-        Err(Rejected::TooLarge)
+        Err(RpcError::TooLarge)
     );
 
     // deleting the whole array
     let delete = owner.request(Target::WholeArray, 7, PublishMode::Delete);
     store.accept(delete, MAX, now).unwrap();
-    assert_eq!(store.fetch(&KEY, None, None, now), Err(Rejected::NotFound));
+    assert_eq!(store.fetch(&KEY, None, None, now), Err(RpcError::NotFound));
     let local = store.local_elements(&KEY, now);
     assert_eq!(local.len(), 1);
     assert!(!local[0].exists);
@@ -311,7 +311,7 @@ fn a_delete_of_a_missing_unit_creates_a_tombstone() {
         };
         assert_eq!(
             store.fetch(&KEY, None, selector.as_ref(), now),
-            Err(Rejected::NotFound)
+            Err(RpcError::NotFound)
         );
         // the element is reserved for its owner
         assert_eq!(
@@ -319,8 +319,8 @@ fn a_delete_of_a_missing_unit_creates_a_tombstone() {
                 .accept(squatter.write(target.clone(), 2, b"x"), MAX, now)
                 .map(|_| ()),
             match target {
-                Target::WholeArray => Err(Rejected::Invalid),
-                _ => Err(Rejected::Token),
+                Target::WholeArray => Err(RpcError::Invalid),
+                _ => Err(RpcError::Token),
             }
         );
         // a refresh extends the tombstone, a delete and a write with a higher revision
@@ -338,10 +338,10 @@ fn a_delete_of_a_missing_unit_creates_a_tombstone() {
     let mut store = Store::new(100);
     for target in [Target::Index(0), Target::AllPairs] {
         let delete = owner.request(target, 1, PublishMode::Delete);
-        assert_eq!(store.accept(delete, MAX, now), Err(Rejected::NotFound));
+        assert_eq!(store.accept(delete, MAX, now), Err(RpcError::NotFound));
     }
     let refresh = owner.request(Target::Single, 1, PublishMode::Refresh);
-    assert_eq!(store.accept(refresh, MAX, now), Err(Rejected::NotFound));
+    assert_eq!(store.accept(refresh, MAX, now), Err(RpcError::NotFound));
     assert!(store.is_empty());
 }
 
@@ -355,7 +355,7 @@ fn deleting_the_last_array_element_leaves_a_tombstone() {
         .unwrap();
     let delete = owner.request(Target::Index(1), 2, PublishMode::Delete);
     store.accept(delete, MAX, now).unwrap();
-    assert_eq!(store.fetch(&KEY, None, None, now), Err(Rejected::NotFound));
+    assert_eq!(store.fetch(&KEY, None, None, now), Err(RpcError::NotFound));
     let local = store.local_elements(&KEY, now);
     assert_eq!(local.len(), 1);
     assert!(!local[0].exists);
@@ -377,7 +377,7 @@ fn stat_of_an_array_index_describes_that_element() {
     assert_eq!(stat.element.map(|element| element.exists), Some(true));
     assert_eq!(
         store.stat(&KEY, None, index(2).as_ref(), &fingerprint, now),
-        Err(Rejected::NotFound)
+        Err(RpcError::NotFound)
     );
 }
 
@@ -399,12 +399,12 @@ fn dictionary_pairs_have_their_own_owner() {
         .unwrap();
     assert_eq!(
         store.accept(bob.write(pair("a"), 9, b"x"), MAX, now),
-        Err(Rejected::Token)
+        Err(RpcError::Token)
     );
     // pairs need an identifier
     assert_eq!(
         store.accept(alice.write(Target::AllPairs, 3, b"x"), MAX, now),
-        Err(Rejected::Invalid)
+        Err(RpcError::Invalid)
     );
 
     let entry = store
@@ -433,7 +433,7 @@ fn dictionary_pairs_have_their_own_owner() {
     let delete = alice.request(Target::AllPairs, 2, PublishMode::Delete);
     assert_eq!(
         store.accept(delete, MAX, now),
-        Err(Rejected::Outdated { revision: 2 })
+        Err(RpcError::Outdated { revision: 2 })
     );
     let delete = alice.request(Target::AllPairs, 3, PublishMode::Delete);
     store.accept(delete, MAX, now).unwrap();
@@ -442,22 +442,22 @@ fn dictionary_pairs_have_their_own_owner() {
 
     let carol = Owner::new();
     let delete = carol.request(Target::AllPairs, 1, PublishMode::Delete);
-    assert_eq!(store.accept(delete, MAX, now), Err(Rejected::Token));
+    assert_eq!(store.accept(delete, MAX, now), Err(RpcError::Token));
 }
 
 #[test]
 fn selectors_must_fit_the_type() {
     assert_eq!(
         Target::new(EntryType::Single, id("a")),
-        Err(Rejected::Invalid)
+        Err(RpcError::Invalid)
     );
     assert_eq!(
         Target::new(EntryType::Array, id("a")),
-        Err(Rejected::Unsupported)
+        Err(RpcError::Unsupported)
     );
     assert_eq!(
         Target::new(EntryType::Dictionary, index(0)),
-        Err(Rejected::Unsupported)
+        Err(RpcError::Unsupported)
     );
     assert_eq!(Target::new(EntryType::Dictionary, id("a")), Ok(pair("a")));
     assert_eq!(Target::new(EntryType::Array, None), Ok(Target::WholeArray));
@@ -470,12 +470,12 @@ fn selectors_must_fit_the_type() {
         .unwrap();
     assert_eq!(
         store.fetch(&KEY, None, index(0).as_ref(), now),
-        Err(Rejected::Invalid)
+        Err(RpcError::Invalid)
     );
 }
 
 #[test]
-fn authoritative_store_ignores_token_and_revision() {
+fn authoritative_replicate_ignores_token_and_revision() {
     let owner = Owner::new();
     let squatter = Owner::new();
     let now = Instant::now();
@@ -487,7 +487,10 @@ fn authoritative_store_ignores_token_and_revision() {
     // a lower revision with another token, and a lifetime above the policy
     let mut write = owner.write(Target::Single, 1, b"new");
     write.lifetime = HOUR;
-    replica.apply_replicate(write, now).unwrap();
+    assert_eq!(
+        replica.replicate(&write, Sender::Authoritative, now),
+        Some(Units::All)
+    );
     let entry = replica.fetch(&KEY, None, None, now).unwrap();
     assert_eq!(entry.elements[0].value, b"new");
     assert_eq!(entry.elements[0].lifetime, HOUR);
@@ -499,10 +502,11 @@ fn authoritative_store_ignores_token_and_revision() {
     // the replica is in sync: no re-replication needed right away
     assert!(replica.synced_within(&KEY, Duration::from_secs(1), now));
 
-    // deleting keeps the deadline of the entry
+    // a tombstone takes the root's remaining lifetime
     let later = now + Duration::from_secs(10);
-    let delete = owner.request(Target::Single, 2, PublishMode::Delete);
-    replica.apply_replicate(delete, later).unwrap();
+    let mut delete = owner.request(Target::Single, 2, PublishMode::Delete);
+    delete.lifetime = HOUR - Duration::from_secs(10);
+    replica.replicate(&delete, Sender::Authoritative, later);
     let stat = replica
         .stat(&KEY, None, None, &owner.token.fingerprint(), later)
         .unwrap();
@@ -512,22 +516,53 @@ fn authoritative_store_ignores_token_and_revision() {
     // refreshes are replicated as digests
     let refresh = owner.request(Target::Single, 2, PublishMode::Refresh);
     assert_eq!(
-        replica.apply_replicate(refresh, later),
-        Err(Rejected::Invalid)
+        replica.replicate(&refresh, Sender::Authoritative, later),
+        None
     );
 }
 
 #[test]
-fn authoritative_store_of_elements() {
+fn authoritative_replicate_of_elements() {
+    let alice = Owner::new();
+    let bob = Owner::new();
+    let now = Instant::now();
+    let mut replica = Store::new(100);
+    let mut replicate =
+        |request: Publication| replica.replicate(&request, Sender::Authoritative, now);
+
+    // a missing tombstone is created with the root's remaining lifetime
+    let mut delete = alice.request(pair("a"), 3, PublishMode::Delete);
+    delete.lifetime = Duration::from_secs(50);
+    assert!(replicate(delete).is_some());
+    assert!(replicate(alice.write(pair("b"), 4, b"1")).is_some());
+    assert!(replicate(bob.write(pair("c"), 1, b"2")).is_some());
+    assert!(replicate(alice.request(Target::AllPairs, 5, PublishMode::Delete)).is_some());
+
+    // another type replaces the entry; arrays need the rest from syncs
+    assert!(replicate(alice.write(Target::Index(2), 6, b"x")).is_some());
+    assert!(replicate(alice.request(Target::Index(7), 7, PublishMode::Delete)).is_some());
+    assert!(replicate(alice.write(Target::Index(3), 8, &[0; 100])).is_none());
+
+    let stat = replica
+        .stat(&KEY, None, None, &alice.token.fingerprint(), now)
+        .unwrap();
+    assert_eq!(stat.entry_type, EntryType::Array);
+    assert_eq!(
+        values(replica.fetch(&KEY, None, None, now).unwrap()),
+        vec![(index(2), b"x".to_vec())]
+    );
+}
+
+#[test]
+fn authoritative_replicate_of_pairs() {
     let alice = Owner::new();
     let bob = Owner::new();
     let now = Instant::now();
     let mut replica = Store::new(100);
 
-    // a missing tombstone is created with the root's remaining lifetime
     let mut delete = alice.request(pair("a"), 3, PublishMode::Delete);
     delete.lifetime = Duration::from_secs(50);
-    replica.apply_replicate(delete, now).unwrap();
+    replica.replicate(&delete, Sender::Authoritative, now);
     let stat = replica
         .stat(
             &KEY,
@@ -546,36 +581,15 @@ fn authoritative_store_of_elements() {
         })
     );
 
-    replica
-        .apply_replicate(alice.write(pair("b"), 4, b"1"), now)
-        .unwrap();
-    replica
-        .apply_replicate(bob.write(pair("c"), 1, b"2"), now)
-        .unwrap();
+    for (owner, id, revision, value) in [(&alice, "b", 4, b"1"), (&bob, "c", 1, b"2")] {
+        let write = owner.write(pair(id), revision, value);
+        replica.replicate(&write, Sender::Authoritative, now);
+    }
     let delete = alice.request(Target::AllPairs, 5, PublishMode::Delete);
-    replica.apply_replicate(delete, now).unwrap();
+    replica.replicate(&delete, Sender::Authoritative, now);
     assert_eq!(
         values(replica.fetch(&KEY, None, None, now).unwrap()),
         vec![(id("c"), b"2".to_vec())]
-    );
-
-    // another type replaces the entry; arrays need the rest from syncs
-    replica
-        .apply_replicate(alice.write(Target::Index(2), 6, b"x"), now)
-        .unwrap();
-    assert_eq!(
-        values(replica.fetch(&KEY, None, None, now).unwrap()),
-        vec![(index(2), b"x".to_vec())]
-    );
-    let delete = alice.request(Target::Index(7), 7, PublishMode::Delete);
-    replica.apply_replicate(delete, now).unwrap();
-    assert_eq!(
-        replica.apply_replicate(alice.write(Target::Index(3), 8, &[0; 100]), now),
-        Err(Rejected::TooLarge)
-    );
-    assert_eq!(
-        values(replica.fetch(&KEY, None, None, now).unwrap()),
-        vec![(index(2), b"x".to_vec())]
     );
 }
 
@@ -760,9 +774,8 @@ fn replicates_of_peers_are_merged() {
     let now = Instant::now();
     let mut replica = Store::new(100);
     let write = owner.write(Target::Single, 1, b"a");
-    let entry = replica.replicated_entry(&write, now).unwrap();
     assert_eq!(
-        replica.merge(KEY, entry, Sender::Peer, now).taken,
+        replica.replicate(&write, Sender::Peer, now),
         Some(Units::All)
     );
 
@@ -771,17 +784,13 @@ fn replicates_of_peers_are_merged() {
         lifetime: HOUR,
         ..owner.write(Target::Single, 1, b"a")
     };
-    let entry = replica.replicated_entry(&repeated, now).unwrap();
-    assert_eq!(
-        replica.merge(KEY, entry, Sender::Peer, now),
-        MergeOutcome::default()
-    );
+    assert_eq!(replica.replicate(&repeated, Sender::Peer, now), None);
     let lifetime = replica.fetch(&KEY, None, None, now).unwrap().elements[0].lifetime;
     assert_eq!(lifetime, Duration::from_secs(100));
 
     // an element of an Array is only part of its unit
     let element = owner.write(Target::Index(0), 2, b"x");
-    assert_eq!(replica.replicated_entry(&element, now), None);
+    assert_eq!(replica.replicate(&element, Sender::Peer, now), None);
 }
 
 #[test]

@@ -557,12 +557,12 @@ fn root_answers_not_found_and_errors() {
 
     assert_eq!(
         sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
     );
     sim.accept(8, KEY, 5, WirePublishMode::Write(Bytes(b"v".to_vec())));
     assert_eq!(
         sim.accept(8, KEY, 4, WirePublishMode::Refresh),
-        rpc::Response::Error(RpcError::Outdated { revision: 5 })
+        rpc::Response::Error(rpc::RpcError::Outdated { revision: 5 })
     );
     assert_eq!(
         sim.accept(8, KEY, 6, WirePublishMode::Delete),
@@ -575,7 +575,7 @@ fn root_answers_not_found_and_errors() {
     sim.set_down(1, true);
     assert_eq!(
         sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
     );
 }
 
@@ -671,12 +671,12 @@ fn hop_limit_stops_routing() {
     // 8 forwards (hop 1), 2 must not forward again
     assert_eq!(
         sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::HopLimit))
+        Some(rpc::Response::Error(rpc::RpcError::HopLimit))
     );
     // 2 is one hop closer
     assert_eq!(
         sim.fetch(2, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
     );
 }
 
@@ -687,7 +687,7 @@ fn disconnected_node_answers_routed_requests() {
     sim.event(8, KiraEvent::Disconnected);
     assert_eq!(
         sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
     );
 }
 

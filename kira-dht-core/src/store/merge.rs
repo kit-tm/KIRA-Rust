@@ -1,4 +1,5 @@
-//! Merging units received from other holders (docs/dht-proto.md, Section 14).
+//! Merging units received from other holders by Replicate, Sync or Pulled
+//! (docs/dht-proto.md, Sections 11 and 14).
 
 use super::*;
 
@@ -190,12 +191,89 @@ impl Store {
         outcome
     }
 
-    /// The units a Replicate of `request` carries, as a sync with values, for merging it
-    /// from a sender that isn't authoritative.
+    /// Merges a Replicate of `request` from `sender` (Section 11): returns the units this
+    /// node took with their values.
+    ///
+    /// A Refresh is replicated as a digest sync instead, so it is never taken. An Array
+    /// element is only part of its unit: it is taken from an authoritative sender only,
+    /// and syncs bring the rest of the Array.
+    pub fn replicate(
+        &mut self,
+        request: &Publication,
+        sender: Sender,
+        now: Instant,
+    ) -> Option<Units> {
+        if let (Target::Index(index), Sender::Authoritative) = (&request.target, sender) {
+            return self
+                .replicate_element(request, *index, now)
+                .then_some(Units::All);
+        }
+        let entry = self.replicated_entry(request, now)?;
+        self.merge(request.key, entry, sender, now).taken
+    }
+
+    /// Takes the Array element `index` of an authoritative Replicate as is; whether it
+    /// was taken.
+    fn replicate_element(&mut self, request: &Publication, index: u32, now: Instant) -> bool {
+        let value = match &request.mode {
+            PublishMode::Write(value) if value.len() > self.max_value_size => return false,
+            PublishMode::Write(value) => Some(value.clone()),
+            PublishMode::Delete => None,
+            PublishMode::Refresh => return false,
+        };
+        let meta = Metadata {
+            revision: request.revision,
+            token: request.token,
+            deadline: now + request.lifetime,
+            last_sync: Some(now),
+        };
+        let unit = match self.take_live(&request.key, now) {
+            Some(StoredEntry::Array(unit)) => Some(unit),
+            // another type is replaced
+            _ => None,
+        };
+        let Some(mut unit) = unit else {
+            let Some(value) = value else {
+                // the root holds the rest of the Array; syncs bring it
+                return false;
+            };
+            let elements = Elements::from([(index, value)]);
+            let unit = Unit {
+                meta,
+                value: Some(elements),
+            };
+            self.entries.insert(request.key, StoredEntry::Array(unit));
+            return true;
+        };
+        let mut elements = unit.value.take().unwrap_or_default();
+        let taken = match value {
+            // the whole Array must fit
+            Some(value) if size_without(&elements, index) + value.len() > self.max_value_size => {
+                false
+            }
+            Some(value) => {
+                elements.insert(index, value);
+                true
+            }
+            None => {
+                elements.remove(&index);
+                true
+            }
+        };
+        unit.value = Some(elements);
+        if taken {
+            unit.meta = meta;
+            remove_if_empty(&mut unit);
+        }
+        self.entries.insert(request.key, StoredEntry::Array(unit));
+        taken
+    }
+
+    /// The units a Replicate of `request` carries, as a sync with values.
     ///
     /// [`None`] for a Refresh, which is replicated as a digest, and for an element of an
-    /// Array, which is only part of its unit: syncs bring the whole Array.
-    pub fn replicated_entry(&self, request: &Publication, now: Instant) -> Option<SyncEntry> {
+    /// Array, which is only part of its unit.
+    fn replicated_entry(&self, request: &Publication, now: Instant) -> Option<SyncEntry> {
         let value = match &request.mode {
             PublishMode::Write(value) => Some(value.clone()),
             PublishMode::Delete => None,

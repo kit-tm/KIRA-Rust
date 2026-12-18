@@ -1,5 +1,4 @@
-//! Acceptance of a Publish at the root and of a Replicate from an authoritative sender
-//! (docs/dht-proto.md, Sections 10.1 and 11).
+//! Acceptance of a Publish at the root (docs/dht-proto.md, Section 10.1).
 
 use super::*;
 
@@ -21,32 +20,23 @@ pub enum Target {
 impl Target {
     /// The target of `selector` in an entry of `entry_type`.
     ///
-    /// A Single entry takes no selector ([Rejected::Invalid]).
-    /// An index on a Dictionary or an identifier on an Array is [Rejected::Unsupported].
-    pub fn new(entry_type: EntryType, selector: Option<Selector>) -> Result<Self, Rejected> {
+    /// A Single entry takes no selector ([RpcError::Invalid]).
+    /// An index on a Dictionary or an identifier on an Array is [RpcError::Unsupported].
+    pub fn new(entry_type: EntryType, selector: Option<Selector>) -> Result<Self, RpcError> {
         match (entry_type, selector) {
             (EntryType::Single, None) => Ok(Self::Single),
             (EntryType::Array, None) => Ok(Self::WholeArray),
             (EntryType::Array, Some(Selector::Index(index))) => Ok(Self::Index(index)),
             (EntryType::Dictionary, None) => Ok(Self::AllPairs),
             (EntryType::Dictionary, Some(Selector::Identifier(id))) => Ok(Self::Pair(id)),
-            (EntryType::Single, Some(_)) => Err(Rejected::Invalid),
+            (EntryType::Single, Some(_)) => Err(RpcError::Invalid),
             (EntryType::Array, Some(Selector::Identifier(_)))
-            | (EntryType::Dictionary, Some(Selector::Index(_))) => Err(Rejected::Unsupported),
-        }
-    }
-
-    /// Type of the targeted entry.
-    pub fn entry_type(&self) -> EntryType {
-        match self {
-            Self::Single => EntryType::Single,
-            Self::Index(_) | Self::WholeArray => EntryType::Array,
-            Self::Pair(_) | Self::AllPairs => EntryType::Dictionary,
+            | (EntryType::Dictionary, Some(Selector::Index(_))) => Err(RpcError::Unsupported),
         }
     }
 }
 
-/// Mode of a Store RPC.
+/// Mode of a Publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishMode {
     /// Writes the value.
@@ -92,26 +82,6 @@ impl Accepted {
     }
 }
 
-/// Rejection of a Store or of a read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rejected {
-    /// The entry has another type, or the selector doesn't fit the type.
-    Unsupported,
-    /// The token differs from the stored one.
-    Token,
-    /// The revision is outdated.
-    Outdated {
-        /// The stored revision.
-        revision: u64,
-    },
-    /// No live entry, pair or index to delete, refresh or read.
-    NotFound,
-    /// The value exceeds the size limit of this node.
-    TooLarge,
-    /// The request is malformed, e.g. a write without a selector on an Array.
-    Invalid,
-}
-
 /// A Store, Delete or Refresh at the root, applied to live units.
 struct Change<'a> {
     request: &'a Publication,
@@ -141,11 +111,11 @@ impl Change<'_> {
 
     /// The value of a new unit: a write creates a value and a delete a tombstone, which
     /// keeps the element deleted and reserved for its owner; a refresh fails.
-    fn new_value(&self) -> Result<Option<Vec<u8>>, Rejected> {
+    fn new_value(&self) -> Result<Option<Vec<u8>>, RpcError> {
         match &self.request.mode {
             PublishMode::Write(value) => Ok(Some(value.clone())),
             PublishMode::Delete => Ok(None),
-            PublishMode::Refresh => Err(Rejected::NotFound),
+            PublishMode::Refresh => Err(RpcError::NotFound),
         }
     }
 
@@ -162,7 +132,7 @@ impl Change<'_> {
     ///
     /// A delete of an Array element or of the pairs of a Dictionary has nothing to keep
     /// deleted.
-    fn create(&self) -> Result<(StoredEntry, Accepted), Rejected> {
+    fn create(&self) -> Result<(StoredEntry, Accepted), RpcError> {
         let value = self.new_value()?;
         let accepted = self.created(&value);
         let entry = match (&self.request.target, value) {
@@ -174,8 +144,8 @@ impl Change<'_> {
             (Target::Pair(id), value) => {
                 StoredEntry::Dictionary(BTreeMap::from([(id.clone(), self.unit(value))]))
             }
-            (Target::Index(_) | Target::AllPairs, None) => return Err(Rejected::NotFound),
-            (Target::WholeArray | Target::AllPairs, Some(_)) => return Err(Rejected::Invalid),
+            (Target::Index(_) | Target::AllPairs, None) => return Err(RpcError::NotFound),
+            (Target::WholeArray | Target::AllPairs, Some(_)) => return Err(RpcError::Invalid),
         };
         Ok((entry, accepted))
     }
@@ -185,7 +155,7 @@ impl Change<'_> {
         &self,
         pairs: &mut BTreeMap<String, Unit<Vec<u8>>>,
         id: &str,
-    ) -> Result<Accepted, Rejected> {
+    ) -> Result<Accepted, RpcError> {
         let value = self.new_value()?;
         let accepted = self.created(&value);
         pairs.insert(id.to_string(), self.unit(value));
@@ -195,11 +165,11 @@ impl Change<'_> {
     /// Checks the token and the revision against `unit`.
     ///
     /// `current` is the value a write would replace.
-    fn check<V>(&self, unit: &Unit<V>, current: Option<&Vec<u8>>) -> Result<(), Rejected> {
+    fn check<V>(&self, unit: &Unit<V>, current: Option<&Vec<u8>>) -> Result<(), RpcError> {
         let request = self.request;
         // 2. the token differs
         if unit.meta.token != request.token {
-            return Err(Rejected::Token);
+            return Err(RpcError::Token);
         }
         let revision = unit.meta.revision;
         let outdated = match &request.mode {
@@ -214,14 +184,14 @@ impl Change<'_> {
             PublishMode::Refresh => request.revision < revision,
         };
         if outdated {
-            Err(Rejected::Outdated { revision })
+            Err(RpcError::Outdated { revision })
         } else {
             Ok(())
         }
     }
 
     /// Applies the request to a Single entry or a pair.
-    fn bytes(&self, unit: &mut Unit<Vec<u8>>) -> Result<Accepted, Rejected> {
+    fn bytes(&self, unit: &mut Unit<Vec<u8>>) -> Result<Accepted, RpcError> {
         self.check(unit, unit.value.as_ref())?;
         match &self.request.mode {
             PublishMode::Write(value) => {
@@ -235,7 +205,7 @@ impl Change<'_> {
     }
 
     /// Applies the request to the element `index` of an Array, or to the whole Array.
-    fn array(&self, unit: &mut Unit<Elements>, index: Option<u32>) -> Result<Accepted, Rejected> {
+    fn array(&self, unit: &mut Unit<Elements>, index: Option<u32>) -> Result<Accepted, RpcError> {
         let current = unit
             .value
             .as_ref()
@@ -251,19 +221,19 @@ impl Change<'_> {
                     .as_ref()
                     .map_or(0, |elements| size_without(elements, index));
                 if others + value.len() > self.max_value_size {
-                    return Err(Rejected::TooLarge);
+                    return Err(RpcError::TooLarge);
                 }
                 unit.value
                     .get_or_insert_default()
                     .insert(index, value.clone());
                 Ok(self.written(&mut unit.meta, created))
             }
-            (PublishMode::Write(_), None) => Err(Rejected::Invalid),
+            (PublishMode::Write(_), None) => Err(RpcError::Invalid),
             (PublishMode::Delete, Some(index)) => {
                 // deleting an index keeps the array
                 let elements = unit.value.as_mut();
                 if !elements.is_some_and(|elements| elements.remove(&index).is_some()) {
-                    return Err(Rejected::NotFound);
+                    return Err(RpcError::NotFound);
                 }
                 remove_if_empty(unit);
                 unit.meta.revision = self.request.revision;
@@ -279,14 +249,14 @@ impl Change<'_> {
     /// Dictionary owned by the requester.
     ///
     /// Pairs of other owners are left alone.
-    fn all_pairs(&self, pairs: &mut BTreeMap<String, Unit<Vec<u8>>>) -> Result<Accepted, Rejected> {
+    fn all_pairs(&self, pairs: &mut BTreeMap<String, Unit<Vec<u8>>>) -> Result<Accepted, RpcError> {
         let owned: Vec<&mut Unit<Vec<u8>>> = pairs
             .values_mut()
             .filter(|unit| unit.meta.token == self.request.token)
             .collect();
         // the entry is live, so other owners hold its pairs
         if owned.is_empty() {
-            return Err(Rejected::Token);
+            return Err(RpcError::Token);
         }
         // check all pairs before changing any
         for unit in &owned {
@@ -332,109 +302,6 @@ impl Change<'_> {
     }
 }
 
-/// Applies an authoritative Write (`value`) or Delete (`None`) to `entry`, which is live
-/// and of the type of `target` if present; leaves `None` if no unit is left.
-fn apply_replicate(
-    entry: &mut Option<StoredEntry>,
-    target: Target,
-    value: Option<Vec<u8>>,
-    meta: Metadata,
-    max_value_size: usize,
-) -> Result<(), Rejected> {
-    match (target, value) {
-        (Target::Single, value) => {
-            let current = match entry.take() {
-                Some(StoredEntry::Single(unit)) => Some(unit),
-                _ => None,
-            };
-            *entry = Some(StoredEntry::Single(replaced(current, meta, value)));
-        }
-        (Target::WholeArray, None) => {
-            let current = match entry.take() {
-                Some(StoredEntry::Array(unit)) => Some(unit),
-                _ => None,
-            };
-            *entry = Some(StoredEntry::Array(replaced(current, meta, None)));
-        }
-        (Target::Index(index), value) => {
-            let Some(StoredEntry::Array(unit)) = entry else {
-                let Some(value) = value else {
-                    // the root holds the rest of the array; syncs bring it
-                    return Err(Rejected::NotFound);
-                };
-                *entry = Some(StoredEntry::Array(Unit {
-                    meta,
-                    value: Some(Elements::from([(index, value)])),
-                }));
-                return Ok(());
-            };
-            match value {
-                Some(value) => {
-                    // the whole array must fit, checked before changing anything
-                    let others = unit
-                        .value
-                        .as_ref()
-                        .map_or(0, |elements| size_without(elements, index));
-                    if others + value.len() > max_value_size {
-                        return Err(Rejected::TooLarge);
-                    }
-                    let mut elements = unit.value.take().unwrap_or_default();
-                    elements.insert(index, value);
-                    *unit = Unit {
-                        meta,
-                        value: Some(elements),
-                    };
-                }
-                None => {
-                    if let Some(elements) = &mut unit.value {
-                        elements.remove(&index);
-                    }
-                    remove_if_empty(unit);
-                    unit.meta = Metadata {
-                        deadline: unit.meta.deadline,
-                        ..meta
-                    };
-                }
-            }
-        }
-        (Target::Pair(id), value) => {
-            let mut pairs = match entry.take() {
-                Some(StoredEntry::Dictionary(pairs)) => pairs,
-                _ => BTreeMap::new(),
-            };
-            let unit = replaced(pairs.remove(&id), meta, value);
-            pairs.insert(id, unit);
-            *entry = Some(StoredEntry::Dictionary(pairs));
-        }
-        // all pairs of the owner
-        (Target::AllPairs, None) => {
-            if let Some(StoredEntry::Dictionary(pairs)) = entry {
-                for unit in pairs
-                    .values_mut()
-                    .filter(|unit| unit.meta.token == meta.token)
-                {
-                    unit.value = None;
-                    unit.meta.revision = meta.revision;
-                    unit.meta.last_sync = meta.last_sync;
-                }
-            }
-        }
-        (Target::WholeArray | Target::AllPairs, Some(_)) => return Err(Rejected::Invalid),
-    }
-    Ok(())
-}
-
-/// The unit replacing `current` in an authoritative store.
-fn replaced<V>(current: Option<Unit<V>>, mut meta: Metadata, value: Option<V>) -> Unit<V> {
-    // a tombstone expires with the unit; a missing one with the root's
-    if value.is_none()
-        && let Some(current) = current
-    {
-        meta.deadline = current.meta.deadline;
-    }
-    Unit { meta, value }
-}
-
 impl Store {
     /// Validates and applies a Store, Delete or Refresh at the root.
     ///
@@ -444,15 +311,15 @@ impl Store {
         request: Publication,
         max_lifetime: Duration,
         now: Instant,
-    ) -> Result<Accepted, Rejected> {
+    ) -> Result<Accepted, RpcError> {
         let lifetime = request.lifetime.min(max_lifetime);
         if let PublishMode::Write(value) = &request.mode {
             // whole-entry writes only exist for Single entries
             if matches!(request.target, Target::WholeArray | Target::AllPairs) {
-                return Err(Rejected::Invalid);
+                return Err(RpcError::Invalid);
             }
             if value.len() > self.max_value_size {
-                return Err(Rejected::TooLarge);
+                return Err(RpcError::TooLarge);
             }
         }
 
@@ -478,48 +345,9 @@ impl Store {
             },
             (StoredEntry::Dictionary(pairs), Target::AllPairs) => change.all_pairs(pairs),
             // 1. the entry exists and its type differs
-            _ => Err(Rejected::Unsupported),
+            _ => Err(RpcError::Unsupported),
         };
         self.entries.insert(request.key, entry);
-        result
-    }
-
-    /// Applies a Write or Delete replicated directly by the root as an authoritative
-    /// store: regardless of token and revision, with the lifetime the root granted
-    /// instead of the lifetime policy. The token of the request replaces the stored
-    /// one; another type replaces the entry.
-    ///
-    /// Refreshes are replicated as digest syncs instead.
-    pub fn apply_replicate(&mut self, request: Publication, now: Instant) -> Result<(), Rejected> {
-        let Publication {
-            key,
-            target,
-            revision,
-            lifetime,
-            token,
-            mode,
-        } = request;
-        let value = match mode {
-            PublishMode::Refresh => return Err(Rejected::Invalid),
-            PublishMode::Write(value) if value.len() > self.max_value_size => {
-                return Err(Rejected::TooLarge);
-            }
-            PublishMode::Write(value) => Some(value),
-            PublishMode::Delete => None,
-        };
-        let meta = Metadata {
-            revision,
-            token,
-            deadline: now + lifetime,
-            last_sync: Some(now),
-        };
-        let mut entry = self
-            .take_live(&key, now)
-            .filter(|entry| entry.entry_type() == target.entry_type());
-        let result = apply_replicate(&mut entry, target, value, meta, self.max_value_size);
-        if let Some(entry) = entry {
-            self.entries.insert(key, entry);
-        }
         result
     }
 }

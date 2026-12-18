@@ -681,7 +681,9 @@ pub struct PulledRsp {
     pub units: List<WireUnit>,
 }
 
-/// Errors of RPCs.
+/// Errors of RPCs (docs/dht-proto.md, Section 8), also the rejections of the store.
+///
+/// The application sees them mapped by Section 6.3.
 #[binrw]
 #[brw(big)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

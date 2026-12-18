@@ -56,10 +56,8 @@ use crate::{
         FetchReq,
         Origin,
         PublishReq,
-        RpcError,
     },
     store::{
-        Rejected,
         Sender,
         Store,
     },
@@ -563,19 +561,6 @@ impl Dht {
             Sender::Authoritative
         } else {
             Sender::Peer
-        }
-    }
-}
-
-impl From<Rejected> for RpcError {
-    fn from(e: Rejected) -> Self {
-        match e {
-            Rejected::Unsupported => Self::Unsupported,
-            Rejected::Token => Self::Token,
-            Rejected::Outdated { revision } => Self::Outdated { revision },
-            Rejected::NotFound => Self::NotFound,
-            Rejected::TooLarge => Self::TooLarge,
-            Rejected::Invalid => Self::Invalid,
         }
     }
 }
