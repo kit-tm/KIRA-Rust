@@ -9,6 +9,7 @@ use std::{
 use super::{
     Dht,
     Purpose,
+    config::PULL_ATTEMPTS,
 };
 use crate::{
     key::KeyId,
@@ -34,9 +35,6 @@ use crate::{
         Units,
     },
 };
-
-/// Attempts of a Pull without a response.
-const PULL_ATTEMPTS: usize = 3;
 
 /// Budget for the units of one Sync or Pulled datagram, below
 /// [MAX_DATAGRAM](crate::rpc::MAX_DATAGRAM).

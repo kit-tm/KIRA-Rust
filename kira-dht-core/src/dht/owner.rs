@@ -178,7 +178,7 @@ struct Publishing {
 enum PublishPhase {
     /// Waits for the Stat telling the last revision.
     LearningRevision,
-    /// Waits for the response to the Store with `revision`.
+    /// Waits for the response to the Publish with `revision`.
     Storing {
         revision: u64,
         /// The revision was taken from an `Outdated` response.

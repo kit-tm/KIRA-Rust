@@ -1,5 +1,11 @@
 //! Clusters of DHT cores in a deterministic simulation: an in-memory network delivering
 //! datagrams in order and without delay, and a virtual clock.
+//!
+//! A [Sim] hands each call to a node and settles: it delivers the datagrams in flight
+//! until none is left. Advancing the clock jumps to the next timeout of any node. Nodes
+//! that are down drop the datagrams sent to them, which is how the tests lose datagrams.
+//! A raw client at `::ff` sends handcrafted RPCs for the tests of the protocol, and the
+//! Sim counts the datagrams each node sends.
 
 use std::{
     collections::{

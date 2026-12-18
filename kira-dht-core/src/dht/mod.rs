@@ -14,6 +14,43 @@
 //!   and 13);
 //! * `collect`: expiry and dislodgement (Section 15);
 //! * `churn`: the churn delay (Section 12.6).
+//!
+//! # Tasks
+//!
+//! The tasks of Section 16 and where they run. Reactive tasks run while their input is
+//! handled; delayed ones wait in `scheduled` for a jittered delay plus the churn delay;
+//! periodic ones run on jittered timers in [Dht::handle_timeout].
+//!
+//! | Task | Kind | Entry point |
+//! |---|---|---|
+//! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root` |
+//! | Replication | reactive | `replicate`; received by `replicated` |
+//! | Merge, pull, acknowledge | reactive | `synced`, `pulled`, `pull_done` |
+//! | Seeding | delayed | `seed`, `Scheduled::Seed` |
+//! | Forwarding | delayed | `forward_received`, `Scheduled::Forward` |
+//! | Start draining, handover | reactive; sync delayed | `reestablish`, `Scheduled::Handover` |
+//! | Confirm, end draining | reactive | `confirmed`, `reestablish` |
+//! | Retry seeding / handover | reactive | `sync_attempt_done` |
+//! | Publish of the application | reactive | `application`, then the data owner's `Op` |
+//! | Refresh | periodic | `keep_alive` |
+//! | Re-replication, fallback | periodic | `re_replicate` |
+//! | Expiry, dislodgement | periodic | `collect` |
+//!
+//! After every input and timeout, the H1 step (`reestablish`) lets every entry this
+//! node is neither root nor replica of drain, so invariant H1 of Section 5.2 holds
+//! between calls.
+//!
+//! # Continuations
+//!
+//! The core has no futures. Each pending RPC carries a `Purpose` that says what its
+//! response or failure continues:
+//!
+//! * `Operation(key)`: the running operation of the data owner on the key, which is
+//!   resumed with the response;
+//! * `Pull`: merging the pulled units, pulling again while values arrive, and
+//!   acknowledging the Sync that asked for them;
+//! * `Sync`: the next Sync of a seeding or handover once acknowledged, another attempt
+//!   on a timeout, and the confirmation of a handover at the end.
 
 use std::{
     collections::{

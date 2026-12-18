@@ -1,10 +1,31 @@
-//! Parameters of the DHT module.
+//! Parameters of the DHT module (docs/dht-proto.md, Section 18).
 //!
-//! The parameters may differ between DHT module instances.
+//! The parameters of [Config] may differ between DHT module instances; the constants are
+//! fixed by the protocol.
 
 use std::time::Duration;
 
 use kira_r2kad::domain::bucket::DEFAULT_BUCKET_SIZE;
+
+// Fixed by the protocol (docs/dht-proto.md, Section 18).
+
+/// Attempts of a seeding without an acknowledgement.
+pub(super) const SEEDING_ATTEMPTS: u32 = 5;
+
+/// Attempts of a handover Sync of a draining entry without an acknowledgement; the next
+/// re-replication round tries again.
+pub(super) const HANDOVER_ATTEMPTS: u32 = 3;
+
+/// How long the first attempt of an acknowledged sync waits for its acknowledgement;
+/// doubled for each further attempt.
+pub(super) const ACK_WAIT: Duration = Duration::from_secs(3);
+
+/// Attempts of a Pull without a response.
+pub(super) const PULL_ATTEMPTS: usize = 3;
+
+/// Delay of forwarding received elements and of the first handover, jittered: the
+/// elements of a key that arrive in several datagrams are forwarded at once.
+pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 /// Configuration of the DHT module.
 #[derive(Debug, Clone, PartialEq)]

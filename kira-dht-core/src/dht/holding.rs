@@ -23,7 +23,7 @@ use super::{
     Dht,
     Scheduled,
     acked_sync::SyncReason,
-    forwarding::FORWARD_DELAY,
+    config::FORWARD_DELAY,
 };
 use crate::{
     api::Role,

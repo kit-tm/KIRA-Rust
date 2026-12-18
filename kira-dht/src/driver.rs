@@ -5,6 +5,17 @@
 //! notifications of kirad, and hands them to the core with the current time. It sends the
 //! core's datagrams, answers the calls, and calls the core again when its next timeout
 //! is due.
+//!
+//! [run] is the only loop of the daemon: it waits for whichever comes first, a call, a
+//! datagram, a notification of kirad or the core's next timeout, and drains the core's
+//! outputs after each. It numbers the calls and keeps their responders by
+//! [RequestId] until the core answers; a caller that
+//! stopped waiting only has its answer discarded. The loop ends when every
+//! [CallSender] is dropped.
+//!
+//! The current time is tokio's, so a paused tokio clock drives the core as well.
+//! [UdpLink] sends through the non-blocking std socket: tokio's `try_send_to` drops the
+//! first datagrams until its reactor has seen the socket writable.
 
 use std::{
     collections::HashMap,

@@ -4,7 +4,6 @@
 use std::{
     collections::BTreeSet,
     net::Ipv6Addr,
-    time::Duration,
 };
 
 use kira_r2kad::domain::NodeId;
@@ -12,6 +11,7 @@ use kira_r2kad::domain::NodeId;
 use super::{
     Dht,
     Scheduled,
+    config::FORWARD_DELAY,
 };
 use crate::{
     key::KeyId,
@@ -19,10 +19,6 @@ use crate::{
     units::Units,
     util::jitter,
 };
-
-/// Delay of forwarding received elements, jittered: the elements of a key that
-/// arrive in several datagrams are forwarded at once.
-pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 impl Dht {
     /// Forwards the `units` of `key` this node received from `from` after

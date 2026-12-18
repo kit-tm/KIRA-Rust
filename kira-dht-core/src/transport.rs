@@ -1,4 +1,20 @@
 //! Sending RPCs and matching their responses.
+//!
+//! [Transport] is generic over a *purpose*, which the caller stores with each request
+//! and gets back with its response or failure: this is how the core continues after an
+//! RPC without futures.
+//!
+//! * [Transport::request] sends a request under a fresh nonce and keeps it pending
+//!   until a response with that nonce arrives or `rpc_timeout` passes. A further attempt
+//!   waits a jittered `rpc_timeout` and is sent under a new nonce, so a late response to
+//!   an earlier attempt can't complete it. [Transport::request_within] waits as long as
+//!   the caller says instead, for seedings and handovers.
+//! * [Transport::notify] sends a request that isn't answered: one-way Syncs and
+//!   Replicates.
+//! * [Transport::respond] answers a request under its nonce; [Transport::forward] passes
+//!   one on towards its key under its nonce, so the response goes straight to the origin.
+//! * [Transport::receive] hands requests to the caller and matches responses to pending
+//!   RPCs; it drops malformed datagrams, unknown nonces, late responses and duplicates.
 
 use std::{
     collections::{

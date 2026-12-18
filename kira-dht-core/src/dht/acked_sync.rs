@@ -4,12 +4,16 @@
 use std::{
     collections::VecDeque,
     net::Ipv6Addr,
-    time::Duration,
 };
 
 use super::{
     Dht,
     Purpose,
+    config::{
+        ACK_WAIT,
+        HANDOVER_ATTEMPTS,
+        SEEDING_ATTEMPTS,
+    },
     sync::Form,
 };
 use crate::{
@@ -19,17 +23,6 @@ use crate::{
     units::Units,
     util::jitter,
 };
-
-/// Attempts of a seeding without an acknowledgement.
-const SEEDING_ATTEMPTS: u32 = 5;
-
-/// Attempts of a handover Sync of a draining entry without an acknowledgement; the next
-/// re-replication round tries again.
-const HANDOVER_ATTEMPTS: u32 = 3;
-
-/// How long the first attempt of an acknowledged sync waits for its acknowledgement;
-/// doubled for each further attempt.
-const ACK_WAIT: Duration = Duration::from_secs(3);
 
 /// Why this node sends an acknowledged sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
