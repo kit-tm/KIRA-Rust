@@ -94,7 +94,7 @@ pub struct Metadata {
     pub lifetime: Duration,
     /// Metadata of the selected element.
     ///
-    /// Only for dictionaries with a selector.
+    /// Only with a selector; the elements of an Array share the metadata of the entry.
     pub element: Option<ElementStat>,
 }
 

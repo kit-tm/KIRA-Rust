@@ -95,6 +95,6 @@ pub struct Stat {
     pub key: KeyId,
     /// Expected type of the entry, if known.
     pub entry_type: Option<EntryType>,
-    /// The element of a dictionary.
+    /// The element of an Array or Dictionary to describe instead of the entry.
     pub selector: Option<Selector>,
 }

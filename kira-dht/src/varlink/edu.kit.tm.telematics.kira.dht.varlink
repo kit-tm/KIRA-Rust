@@ -37,7 +37,7 @@ type Element (
   lifetime_secs: int
 )
 
-# Metadata of an element of a dictionary.
+# Metadata of an element of an array or dictionary.
 type ElementStat (
   # False if the element has been deleted.
   exists: bool,
@@ -96,7 +96,8 @@ method Get(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
 
 # Fetches the metadata of an entry.
 # `owned` is set if this node is the data owner.
-# `element` is only set for dictionaries with a selector.
+# `element` is only set with a selector: the metadata of the selected element.
+# NotFound if there is no such element.
 # If `entry_type` is given, it must match the type of the entry.
 method Stat(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
   entry_type: EntryType,

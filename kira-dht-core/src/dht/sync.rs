@@ -132,24 +132,23 @@ impl Dht {
     /// it takes: right away, or after pulling the values it lacks.
     pub(super) fn synced(&mut self, request: SyncReq, acknowledge: Option<Acknowledge>) {
         let sender = self.sender(&request.key, &request.origin.id);
-        let values = match &request.content {
-            SyncContent::Digest(_) => None,
-            SyncContent::Values(units) => Some(units_of(&units.0)),
-        };
-        let needed = received_entry(request.entry_type, request.content)
-            .and_then(|entry| self.store.merge(request.key, entry, sender, self.now));
-        match (needed, acknowledge) {
+        let outcome = received_entry(request.entry_type, request.content)
+            .map(|entry| self.store.merge(request.key, entry, sender, self.now))
+            .unwrap_or_default();
+        match (outcome.needed, acknowledge) {
             (Some(needed), _) => self.pull(request.origin, request.key, needed, acknowledge),
             (None, Some(acknowledge)) => self.acknowledge(acknowledge),
             (None, None) => {}
         }
-        if let Some(units) = values {
+        if let Some(units) = outcome.taken {
             self.obtained(request.origin, request.key, &units);
         }
     }
 
-    /// This node obtained the values of `units` of `key` from `from`: a dislodged entry
-    /// drains again, and a replica forwards them.
+    /// This node took the values of `units` of `key` from `from`: a dislodged entry drains
+    /// again, a draining one restarts its handover, and a replica forwards them.
+    ///
+    /// Values it already held end the chain of syncs here.
     fn obtained(&mut self, from: Origin, key: KeyId, units: &Units) {
         self.obtained_values(key);
         self.forward_received(from, key, units);
@@ -247,12 +246,13 @@ impl Dht {
                     current: next,
                     remaining: sync.remaining,
                 }),
-                None => match reason {
-                    SyncReason::Seeding => {}
-                    SyncReason::Handover { generation, .. } => {
+                None => {
+                    // an acknowledged sync counts as a sync once it is acknowledged
+                    self.store.mark_synced(&key, self.now);
+                    if let SyncReason::Handover { generation, .. } = reason {
                         self.confirmed(key, to, generation);
                     }
-                },
+                }
             },
             Err(RpcFailure::Timeout) if number + 1 < reason.attempts() => {
                 sync.attempt.number += 1;
@@ -368,13 +368,9 @@ impl Dht {
             SyncEntry::Single(_) | SyncEntry::Array(_) => BTreeSet::new(),
         };
         let sender = self.sender(&key, &from.id);
-        self.store.merge(key, entry, sender, self.now);
-        let units = if received.is_empty() {
-            Units::All
-        } else {
-            Units::Pairs(received.clone())
-        };
-        self.obtained(from, key, &units);
+        if let Some(units) = self.store.merge(key, entry, sender, self.now).taken {
+            self.obtained(from, key, &units);
+        }
         let complete = match needed {
             Units::Pairs(ids) if !received.is_empty() => {
                 let remaining: BTreeSet<String> = ids.difference(&received).cloned().collect();
@@ -392,19 +388,6 @@ impl Dht {
         if complete && let Some(acknowledge) = acknowledge {
             self.acknowledge(acknowledge);
         }
-    }
-}
-
-/// The units of the wire `units`: their pairs, or all units of a Single or Array entry.
-fn units_of(units: &[WireUnit]) -> Units {
-    let pairs: BTreeSet<String> = units
-        .iter()
-        .filter_map(|unit| unit.digest.key.0.as_ref().map(|id| id.0.clone()))
-        .collect();
-    if pairs.is_empty() {
-        Units::All
-    } else {
-        Units::Pairs(pairs)
     }
 }
 

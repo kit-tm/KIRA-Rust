@@ -180,7 +180,7 @@ pub struct Element {
     pub lifetime_secs: u64,
 }
 
-/// Metadata of an element of a dictionary.
+/// Metadata of an element of an array or dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct ElementStat {
     /// False if the element has been deleted.
@@ -567,7 +567,7 @@ mod service {
 
         /// Fetches the metadata of an entry.
         /// `owned` is set if this node is the data owner.
-        /// `element` is only set for dictionaries with a selector.
+        /// `element` is only set with a selector: the metadata of the selected element.
         /// If `entry_type` is given, it must match the type of the entry.
         async fn stat(
             &self,

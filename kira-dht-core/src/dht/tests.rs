@@ -535,11 +535,11 @@ fn root_answers_not_found_and_errors() {
     );
 }
 
-/// A replica on the path answers from its live entry, the whole Single, Array or
-/// Dictionary, even if the selected element is missing: it eventually holds the state of
-/// the root, so lookups of missing elements are spread across the replicas.
+/// A replica on the path answers only if it holds the selected element, a value or a
+/// tombstone: it may lack an element the root holds, so it forwards lookups of missing
+/// elements to the root.
 #[test]
-fn replicas_answer_missing_elements_of_their_entries() {
+fn replicas_forward_fetches_of_missing_elements() {
     let mut sim = Sim::new();
     chain(&mut sim, Config::default());
     // the root of both keys is 1, 2 is a replica on the path from 8
@@ -552,7 +552,8 @@ fn replicas_answer_missing_elements_of_their_entries() {
     let sent_by_root = sim.sent_by(1);
     assert_eq!(sim.get(8, KEY, identifier("z")), Err(api::Error::NotFound));
     assert_eq!(sim.get(8, ARRAY, index(5)), Err(api::Error::NotFound));
-    assert_eq!(sim.sent_by(1), sent_by_root);
+    // the root answered both
+    assert_eq!(sim.sent_by(1) - sent_by_root, 2);
 }
 
 #[test]
@@ -1521,6 +1522,41 @@ fn root_seeding_a_closer_contact_stays_replica() {
     assert_eq!(sim.dump(2)[0].role, api::Role::Replica);
 }
 
+/// An acknowledged sync counts as the last sync of the entry once it is acknowledged, not
+/// when it is sent: a failed seeding doesn't suppress re-replication.
+#[test]
+fn acknowledged_syncs_suppress_re_replication_once_acknowledged() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    for id in [1, 2, 3] {
+        sim.spawn(id, &config);
+    }
+    // 1 is the root of KEY
+    sim.put(1, KEY, EntryType::Single, None, b"v").unwrap();
+    let synced = |sim: &Sim| {
+        let dht = &sim.nodes[&address(1)];
+        dht.store
+            .synced_within(&NodeId::from(KEY), config.restore_interval, sim.now)
+    };
+    assert!(!synced(&sim));
+
+    // the seeding of 3 fails, within the lifetime of the entry
+    sim.set_down(3, true);
+    sim.knows(1, &[3]);
+    sim.advance(Duration::from_secs(300));
+    assert!(!synced(&sim));
+
+    // the seeding of 2 is acknowledged, after the churn delay
+    sim.knows(1, &[2]);
+    sim.advance(Duration::from_secs(120));
+    assert!(sim.holds(2, KEY));
+    assert!(synced(&sim));
+}
+
 /// Only the acknowledgement of the latest handover confirms a draining: a late one of an
 /// earlier handover may lack values obtained since.
 #[test]
@@ -1693,10 +1729,10 @@ fn dislodged_entries_drain_back_to_replica() {
     assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
 }
 
-/// A dislodged entry that receives values again drains again before it is dislodged,
-/// as they may be newer than what the closest node confirmed.
+/// A dislodged entry that takes newer values drains again before it is dislodged, as they
+/// are newer than what the closest node confirmed; values it holds already change nothing.
 #[test]
-fn dislodged_entries_receiving_values_drain_again() {
+fn dislodged_entries_drain_again_on_newer_values() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
@@ -1709,12 +1745,17 @@ fn dislodged_entries_receiving_values_drain_again() {
     sim.advance(Duration::from_secs(10));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
 
-    // 1 syncs the values at 128
+    // 1 syncs the confirmed revision at 128
     sim.knows(1, &[128]);
     let dht = sim.nodes.get_mut(&address(1)).expect("running");
+    dht.handle_timeout(sim.now);
     dht.sync_acknowledged(address(128), NodeId::from(KEY), SyncReason::Seeding);
     sim.take_outputs(address(1));
     sim.settle();
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+
+    // the root replicates a newer revision to 128
+    sim.put(128, KEY, EntryType::Single, None, b"b").unwrap();
     assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
     sim.advance(Duration::from_secs(10));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);

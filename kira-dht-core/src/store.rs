@@ -374,6 +374,15 @@ enum Merged {
     NeedsValue,
 }
 
+/// What merging a received entry did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// The units of a digest this node would take but lacks the values of: to be pulled.
+    pub needed: Option<Units>,
+    /// The units this node took with their values: newer than what it held.
+    pub taken: Option<Units>,
+}
+
 /// What a sync carries of a unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content<V> {
@@ -425,6 +434,24 @@ pub enum SyncEntry {
 }
 
 impl SyncEntry {
+    /// Whether it carries digests instead of values.
+    fn is_digest(&self) -> bool {
+        let digest = |content: &Content<_>| matches!(content, Content::Digest { .. });
+        match self {
+            Self::Single(unit) => digest(&unit.content),
+            Self::Array(unit) => matches!(unit.content, Content::Digest { .. }),
+            Self::Dictionary(pairs) => pairs.values().any(|unit| digest(&unit.content)),
+        }
+    }
+
+    /// All units it carries.
+    fn units(&self) -> Units {
+        match self {
+            Self::Single(_) | Self::Array(_) => Units::All,
+            Self::Dictionary(pairs) => Units::Pairs(pairs.keys().cloned().collect()),
+        }
+    }
+
     /// Type of the entry.
     pub fn entry_type(&self) -> EntryType {
         match self {
@@ -664,6 +691,20 @@ impl Store {
             stat.lifetime = stat.lifetime.max(unit.meta.remaining(now));
             stat.owned |= owns(unit.meta);
         }
+        if let (StoredEntry::Array(unit), Target::Index(index)) = (entry, &target) {
+            let holds = unit
+                .value
+                .as_ref()
+                .is_some_and(|elements| elements.contains_key(index));
+            if !holds {
+                return Err(Rejected::NotFound);
+            }
+            stat.element = Some(UnitStat {
+                exists: true,
+                revision: unit.meta.revision,
+                lifetime: unit.meta.remaining(now),
+            });
+        }
         if let (StoredEntry::Dictionary(pairs), Target::Pair(id)) = (entry, &target) {
             let unit = pairs
                 .get(id)
@@ -725,11 +766,13 @@ impl Store {
         })
     }
 
-    /// Merges an entry received from `sender` and returns the units whose values are
-    /// needed: digests of units this node would take but lacks the value of.
+    /// Merges an entry received from `sender`: returns the units whose values are needed,
+    /// digests of units this node would take but lacks the value of, and the units it took
+    /// with their values.
     ///
     /// From an [authoritative](Sender::Authoritative) sender, the units are taken
-    /// regardless of token and revision, including their lifetime. From a
+    /// regardless of token and revision, including their lifetime; an entry of another
+    /// type is replaced once the values arrive, not by a digest. From a
     /// [peer](Sender::Peer), a unit is only taken from the same owner with a higher
     /// revision, and an existing deadline is never extended.
     pub fn merge(
@@ -738,25 +781,33 @@ impl Store {
         received: SyncEntry,
         sender: Sender,
         now: Instant,
-    ) -> Option<Units> {
+    ) -> MergeOutcome {
         let max_value_size = self.max_value_size;
         let mut entry = self.take_live(&key, now);
         if let Some(current) = entry.take_if(|entry| entry.entry_type() != received.entry_type())
-            && sender == Sender::Peer
+            && (sender == Sender::Peer || received.is_digest())
         {
             self.entries.insert(key, current);
-            return None;
+            return MergeOutcome {
+                needed: (sender == Sender::Authoritative).then(|| received.units()),
+                taken: None,
+            };
         }
 
-        let (entry, needed) = match received {
+        let whole = |merged: Merged, wanted: Merged| (merged == wanted).then_some(Units::All);
+        let (entry, outcome) = match received {
             SyncEntry::Single(received) => {
                 let mut unit = match entry {
                     Some(StoredEntry::Single(unit)) => Some(unit),
                     _ => None,
                 };
                 let fits = |value: &Vec<u8>| value.len() <= max_value_size;
-                let needed = merge(&mut unit, received, sender, now, &fits) == Merged::NeedsValue;
-                (unit.map(StoredEntry::Single), needed.then_some(Units::All))
+                let merged = merge(&mut unit, received, sender, now, &fits);
+                let outcome = MergeOutcome {
+                    needed: whole(merged, Merged::NeedsValue),
+                    taken: whole(merged, Merged::Taken),
+                };
+                (unit.map(StoredEntry::Single), outcome)
             }
             SyncEntry::Array(received) => {
                 let mut unit = match entry {
@@ -764,8 +815,12 @@ impl Store {
                     _ => None,
                 };
                 let fits = |value: &Elements| elements_size(value) <= max_value_size;
-                let needed = merge(&mut unit, received, sender, now, &fits) == Merged::NeedsValue;
-                (unit.map(StoredEntry::Array), needed.then_some(Units::All))
+                let merged = merge(&mut unit, received, sender, now, &fits);
+                let outcome = MergeOutcome {
+                    needed: whole(merged, Merged::NeedsValue),
+                    taken: whole(merged, Merged::Taken),
+                };
+                (unit.map(StoredEntry::Array), outcome)
             }
             SyncEntry::Dictionary(received) => {
                 let mut pairs = match entry {
@@ -773,26 +828,91 @@ impl Store {
                     _ => BTreeMap::new(),
                 };
                 let fits = |value: &Vec<u8>| value.len() <= max_value_size;
-                let mut needed = BTreeSet::new();
+                let (mut needed, mut taken) = (BTreeSet::new(), BTreeSet::new());
                 for (id, received) in received {
                     let mut unit = pairs.remove(&id);
-                    if merge(&mut unit, received, sender, now, &fits) == Merged::NeedsValue {
-                        needed.insert(id.clone());
+                    match merge(&mut unit, received, sender, now, &fits) {
+                        Merged::NeedsValue => {
+                            needed.insert(id.clone());
+                        }
+                        Merged::Taken => {
+                            taken.insert(id.clone());
+                        }
+                        Merged::Current | Merged::Rejected => {}
                     }
                     if let Some(unit) = unit {
                         pairs.insert(id, unit);
                     }
                 }
+                let some = |ids: BTreeSet<String>| (!ids.is_empty()).then_some(Units::Pairs(ids));
+                let outcome = MergeOutcome {
+                    needed: some(needed),
+                    taken: some(taken),
+                };
                 (
                     (!pairs.is_empty()).then_some(StoredEntry::Dictionary(pairs)),
-                    (!needed.is_empty()).then_some(Units::Pairs(needed)),
+                    outcome,
                 )
             }
         };
         if let Some(entry) = entry {
             self.entries.insert(key, entry);
         }
-        needed
+        outcome
+    }
+
+    /// Whether the live entry `key` has a unit for `selector`, a value or a tombstone: a
+    /// replica that holds it answers a Fetch, one that doesn't forwards it.
+    ///
+    /// A selector that doesn't fit the type counts as held: it is answered with the error.
+    pub fn holds(&self, key: &KeyId, selector: Option<&Selector>, now: Instant) -> bool {
+        match (self.get(key, now), selector) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(StoredEntry::Array(unit)), Some(Selector::Index(index))) => unit
+                .value
+                .as_ref()
+                .is_none_or(|elements| elements.contains_key(index)),
+            (Some(StoredEntry::Dictionary(pairs)), Some(Selector::Identifier(id))) => {
+                pairs.get(id).is_some_and(|unit| unit.meta.is_live(now))
+            }
+            (Some(_), Some(_)) => true,
+        }
+    }
+
+    /// The units a Replicate of `request` carries, as a sync with values, for merging it
+    /// from a sender that isn't authoritative.
+    ///
+    /// [`None`] for a Refresh, which is replicated as a digest, and for an element of an
+    /// Array, which is only part of its unit: syncs bring the whole Array.
+    pub fn replicated_entry(&self, request: &Publication, now: Instant) -> Option<SyncEntry> {
+        let value = match &request.mode {
+            PublishMode::Write(value) => Some(value.clone()),
+            PublishMode::Delete => None,
+            PublishMode::Refresh => return None,
+        };
+        match &request.target {
+            Target::Single => Some(SyncEntry::Single(replicated_unit(request, value))),
+            Target::Pair(id) => Some(SyncEntry::Dictionary(BTreeMap::from([(
+                id.clone(),
+                replicated_unit(request, value),
+            )]))),
+            Target::WholeArray if value.is_none() => {
+                Some(SyncEntry::Array(replicated_unit(request, None)))
+            }
+            Target::AllPairs if value.is_none() => {
+                let Some(StoredEntry::Dictionary(pairs)) = self.get(&request.key, now) else {
+                    return None;
+                };
+                let owned = pairs
+                    .iter()
+                    .filter(|(_, unit)| unit.meta.token == request.token)
+                    .map(|(id, _)| (id.clone(), replicated_unit(request, None)))
+                    .collect();
+                Some(SyncEntry::Dictionary(owned))
+            }
+            Target::Index(_) | Target::WholeArray | Target::AllPairs => None,
+        }
     }
 
     /// Elements of the live entries for diagnostics.
@@ -957,6 +1077,7 @@ impl Change<'_> {
                 if !elements.is_some_and(|elements| elements.remove(&index).is_some()) {
                     return Err(Rejected::NotFound);
                 }
+                remove_if_empty(unit);
                 unit.meta.revision = self.request.revision;
                 unit.meta.last_sync = None;
                 Ok(Accepted::Updated(unit.meta.remaining(self.now)))
@@ -1080,6 +1201,7 @@ fn apply_replicate(
                     if let Some(elements) = &mut unit.value {
                         elements.remove(&index);
                     }
+                    remove_if_empty(unit);
                     unit.meta = Metadata {
                         deadline: unit.meta.deadline,
                         ..meta
@@ -1171,6 +1293,23 @@ fn merge<V>(
             Merged::Taken
         }
         Content::Digest { .. } => Merged::NeedsValue,
+    }
+}
+
+/// The unit a Replicate of `request` carries with `value`, [`None`] for a tombstone.
+fn replicated_unit<V>(request: &Publication, value: Option<V>) -> SyncUnit<V> {
+    SyncUnit {
+        revision: request.revision,
+        remaining: request.lifetime,
+        token: request.token,
+        content: Content::Value(value),
+    }
+}
+
+/// Makes an Array without elements a tombstone: deleting its last element deletes it.
+fn remove_if_empty(unit: &mut Unit<Elements>) {
+    if unit.value.as_ref().is_some_and(Elements::is_empty) {
+        unit.value = None;
     }
 }
 
@@ -1486,6 +1625,42 @@ mod tests {
     }
 
     #[test]
+    fn deleting_the_last_array_element_leaves_a_tombstone() {
+        let mut store = Store::new(100);
+        let owner = Owner::new();
+        let now = Instant::now();
+        store
+            .accept(owner.write(Target::Index(1), 1, b"a"), MAX, now)
+            .unwrap();
+        let delete = owner.request(Target::Index(1), 2, PublishMode::Delete);
+        store.accept(delete, MAX, now).unwrap();
+        assert_eq!(store.fetch(&KEY, None, None, now), Err(Rejected::NotFound));
+        let local = store.local_elements(&KEY, now);
+        assert_eq!(local.len(), 1);
+        assert!(!local[0].exists);
+    }
+
+    #[test]
+    fn stat_of_an_array_index_describes_that_element() {
+        let mut store = Store::new(100);
+        let owner = Owner::new();
+        let now = Instant::now();
+        store
+            .accept(owner.write(Target::Index(3), 1, b"c"), MAX, now)
+            .unwrap();
+        let fingerprint = owner.token.fingerprint();
+        let stat = store
+            .stat(&KEY, None, index(3).as_ref(), &fingerprint, now)
+            .unwrap();
+        assert!(stat.owned);
+        assert_eq!(stat.element.map(|element| element.exists), Some(true));
+        assert_eq!(
+            store.stat(&KEY, None, index(2).as_ref(), &fingerprint, now),
+            Err(Rejected::NotFound)
+        );
+    }
+
+    #[test]
     fn dictionary_pairs_have_their_own_owner() {
         let mut store = Store::new(100);
         let alice = Owner::new();
@@ -1728,26 +1903,31 @@ mod tests {
             Content::Digest { exists: true }
         ));
         assert_eq!(
-            replica.merge(KEY, digest.clone(), Sender::Peer, now),
+            replica.merge(KEY, digest.clone(), Sender::Peer, now).needed,
             Some(Units::All)
         );
         assert!(replica.is_empty());
 
         let full = root.sync_entry(&KEY, &Units::All, now).unwrap();
-        assert_eq!(replica.merge(KEY, full.clone(), Sender::Peer, now), None);
+        let outcome = replica.merge(KEY, full.clone(), Sender::Peer, now);
+        assert_eq!(outcome.needed, None);
+        assert_eq!(outcome.taken, Some(Units::All));
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"a".to_vec())]
         );
-        // the current revision: nothing needed
-        assert_eq!(replica.merge(KEY, digest, Sender::Peer, now), None);
+        // the current revision: nothing needed or taken
+        assert_eq!(
+            replica.merge(KEY, digest, Sender::Peer, now),
+            MergeOutcome::default()
+        );
 
         // a newer revision is needed and taken
         root.accept(owner.write(Target::Single, 2, b"b"), MAX, now)
             .unwrap();
         let newer = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
         assert_eq!(
-            replica.merge(KEY, newer, Sender::Peer, now),
+            replica.merge(KEY, newer, Sender::Peer, now).needed,
             Some(Units::All)
         );
         let newer = root.sync_entry(&KEY, &Units::All, now).unwrap();
@@ -1758,7 +1938,10 @@ mod tests {
         );
 
         // an older revision is ignored
-        assert_eq!(replica.merge(KEY, full, Sender::Peer, now), None);
+        assert_eq!(
+            replica.merge(KEY, full, Sender::Peer, now),
+            MergeOutcome::default()
+        );
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(None, b"b".to_vec())]
@@ -1822,6 +2005,66 @@ mod tests {
     }
 
     #[test]
+    fn authoritative_digest_of_another_type_keeps_the_entry_until_its_values() {
+        let owner = Owner::new();
+        let now = Instant::now();
+        let mut root = Store::new(100);
+        let mut replica = Store::new(100);
+        replica
+            .accept(owner.write(Target::Single, 1, b"old"), MAX, now)
+            .unwrap();
+        root.accept(owner.write(pair("a"), 1, b"new"), MAX, now)
+            .unwrap();
+
+        let full = root.sync_entry(&KEY, &Units::All, now).unwrap();
+        let outcome = replica.merge(KEY, digest_of(full.clone()), Sender::Authoritative, now);
+        assert_eq!(
+            outcome.needed,
+            Some(Units::Pairs(BTreeSet::from(["a".to_string()])))
+        );
+        assert_eq!(
+            values(replica.fetch(&KEY, None, None, now).unwrap()),
+            vec![(None, b"old".to_vec())]
+        );
+
+        replica.merge(KEY, full, Sender::Authoritative, now);
+        assert_eq!(
+            values(replica.fetch(&KEY, None, None, now).unwrap()),
+            vec![(id("a"), b"new".to_vec())]
+        );
+    }
+
+    #[test]
+    fn replicates_of_peers_are_merged() {
+        let owner = Owner::new();
+        let now = Instant::now();
+        let mut replica = Store::new(100);
+        let write = owner.write(Target::Single, 1, b"a");
+        let entry = replica.replicated_entry(&write, now).unwrap();
+        assert_eq!(
+            replica.merge(KEY, entry, Sender::Peer, now).taken,
+            Some(Units::All)
+        );
+
+        // a repeated update doesn't extend the lifetime at a peer
+        let repeated = Publication {
+            lifetime: HOUR,
+            ..owner.write(Target::Single, 1, b"a")
+        };
+        let entry = replica.replicated_entry(&repeated, now).unwrap();
+        assert_eq!(
+            replica.merge(KEY, entry, Sender::Peer, now),
+            MergeOutcome::default()
+        );
+        let lifetime = replica.fetch(&KEY, None, None, now).unwrap().elements[0].lifetime;
+        assert_eq!(lifetime, Duration::from_secs(100));
+
+        // an element of an Array is only part of its unit
+        let element = owner.write(Target::Index(0), 2, b"x");
+        assert_eq!(replica.replicated_entry(&element, now), None);
+    }
+
+    #[test]
     fn dictionaries_merge_per_pair() {
         let alice = Owner::new();
         let now = Instant::now();
@@ -1837,7 +2080,10 @@ mod tests {
         root.accept(alice.write(pair("b"), 3, b"3"), MAX, now)
             .unwrap();
         let digest = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
-        let needed = replica.merge(KEY, digest, Sender::Peer, now).unwrap();
+        let needed = replica
+            .merge(KEY, digest, Sender::Peer, now)
+            .needed
+            .unwrap();
         assert_eq!(needed, Units::Pairs(BTreeSet::from(["b".to_string()])));
 
         let full = root.sync_entry(&KEY, &needed, now).unwrap();
@@ -1845,7 +2091,7 @@ mod tests {
             panic!("not a Dictionary: {full:?}");
         };
         assert_eq!(pairs.len(), 1);
-        assert_eq!(replica.merge(KEY, full, Sender::Peer, now), None);
+        assert_eq!(replica.merge(KEY, full, Sender::Peer, now).needed, None);
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(id("a"), b"1".to_vec()), (id("b"), b"3".to_vec())]

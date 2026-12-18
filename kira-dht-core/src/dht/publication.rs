@@ -47,14 +47,19 @@ impl Dht {
             tracing::warn!(?request, "Answering RPC while not connected to kirad");
         }
 
-        // every node on the path answers a Fetch or Stat if it holds a live entry as replica
-        // a dislodged entry may be outdated, so it isn't used
+        // every node on the path answers a Fetch or Stat if it holds the selected element,
+        // a value or a tombstone, as replica, otherwise it forwards it; a draining or
+        // dislodged entry may be outdated, so it isn't used
         if let KeyRouted::Fetch(fetch) = &request
             && self
                 .overlay
                 .as_ref()
                 .is_none_or(|overlay| overlay.is_replica(&key, self.config.redundancy))
-            && self.store.get(&key, self.now).is_some()
+            && self.store.holds(
+                &key,
+                Option::<Selector>::from(fetch.selector.clone()).as_ref(),
+                self.now,
+            )
         {
             return Routed::Answer(self.fetched(fetch));
         }
@@ -213,8 +218,9 @@ impl Dht {
 
     /// Applies a Write or Delete replicated by the root.
     ///
-    /// Authoritative if no valid contact is closer to the key than the sender;
-    /// otherwise, e.g. while the overlay views differ, the rules of the root apply.
+    /// Authoritative if no valid contact is closer to the key than the sender; otherwise,
+    /// e.g. while the overlay views differ, it is merged like a sync with values, so this
+    /// node never extends a lifetime.
     pub(super) fn replicated(&mut self, request: PublishReq) {
         let sender = self.sender(&request.key, &request.origin.id);
         let key = request.key;
@@ -233,19 +239,23 @@ impl Dht {
             token: request.token,
             mode: PublishMode::from(request.mode),
         };
-        let result = match sender {
-            Sender::Authoritative => self.store.apply_replicate(request, self.now),
+        let taken = match sender {
+            Sender::Authoritative => match self.store.apply_replicate(request, self.now) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::debug!(%key, error = ?e, "Replicate not applied");
+                    false
+                }
+            },
             Sender::Peer => self
                 .store
-                .accept(request, self.config.max_lifetime, self.now)
-                .map(|_| ()),
+                .replicated_entry(&request, self.now)
+                .and_then(|entry| self.store.merge(key, entry, sender, self.now).taken)
+                .is_some(),
         };
-        match result {
-            // a newer revision may reach a dislodged entry: it drains again
-            Ok(()) => self.obtained_values(key),
-            Err(e) => {
-                tracing::debug!(%key, ?sender, error = ?e, "Replicated store not applied")
-            }
+        // a newer revision may reach a draining or dislodged entry
+        if taken {
+            self.obtained_values(key);
         }
     }
 }
