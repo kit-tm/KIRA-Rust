@@ -40,6 +40,7 @@ use crate::{
     domain::{
         InsertionStrategy,
         NodeId,
+        NodeNumberEstimate,
         PathSegmentation,
         ProtocolMessageKind,
         RoutingTable,
@@ -242,6 +243,7 @@ where
 
         let context = C::new(ContextConfig {
             root_id,
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table,
             runtime,
             insertion_strategy,

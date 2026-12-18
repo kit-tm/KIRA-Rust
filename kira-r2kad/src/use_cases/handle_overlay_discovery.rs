@@ -360,6 +360,7 @@ mod tests {
             ConnectionId,
             InterfaceId,
             Link,
+            NodeNumberEstimate,
             NotVia,
             Path,
             SafeStateSeqNr,
@@ -392,6 +393,7 @@ mod tests {
         crate::tests::init();
         let ctx = Ctx::new(ContextConfig {
             root_id: root(),
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table: SingleBucketRT::<BUCKET_SIZE>::new(root()),
             runtime: TestingUseCaseRuntime::default(),
             insertion_strategy: (),

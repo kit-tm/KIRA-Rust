@@ -816,6 +816,7 @@ mod tests {
         domain::{
             ConnectionId,
             InterfaceId,
+            NodeNumberEstimate,
             Nonce,
             SafeStateSeqNr,
             StateSeqNr,
@@ -862,6 +863,7 @@ mod tests {
         crate::tests::init();
         Ctx::new(ContextConfig {
             root_id: root(),
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table: RT::new(root()),
             runtime: TestingUseCaseRuntime::default(),
             insertion_strategy: UNSStrategy::new(InOrderCycleRemover, ShortestFirstPathSimplifier),

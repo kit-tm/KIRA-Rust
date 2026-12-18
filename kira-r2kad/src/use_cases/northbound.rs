@@ -477,6 +477,7 @@ mod tests {
             SyncContext,
         },
         domain::{
+            NodeNumberEstimate,
             NotViaStateList,
             Path,
             SafeStateSeqNr,
@@ -524,6 +525,7 @@ mod tests {
         }
         SyncContext::new(ContextConfig {
             root_id,
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table,
             uln_table: InMemoryULNTable::new(),
             insertion_strategy: (),

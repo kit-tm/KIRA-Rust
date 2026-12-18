@@ -211,6 +211,19 @@ impl NodeId {
         output.copy_from_slice(&self.node_id.to_be_bytes()[2..]);
         output
     }
+
+    // comparison of a and b by XOR metric as distance measure to this NodeId
+    pub fn cmp_by_xor(&self, a: &NodeId, b: &NodeId) -> Ordering {
+        if a == b {
+            Ordering::Equal
+        } else {
+            if (a ^ self) < (b ^ self) {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+    }
 }
 
 impl serde::Serialize for NodeId {

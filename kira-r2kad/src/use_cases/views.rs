@@ -153,6 +153,7 @@ mod tests {
             ConnectionId,
             InterfaceId,
             KeySubnet,
+            NodeNumberEstimate,
             Path,
             SafeStateSeqNr,
             ULNTable,
@@ -191,6 +192,7 @@ mod tests {
         crate::tests::init();
         Ctx::new(ContextConfig {
             root_id: root,
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table: ProtectedRoutingTable::from(FlatRoutingTable::new(root).unwrap()),
             runtime: TestingUseCaseRuntime::default(),
             insertion_strategy: UNSStrategy::new(InOrderCycleRemover, ShortestFirstPathSimplifier),

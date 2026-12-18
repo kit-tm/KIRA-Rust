@@ -1100,6 +1100,7 @@ mod tests {
         domain::{
             ConnectionId,
             InterfaceId,
+            NodeNumberEstimate,
             SafeStateSeqNr,
             UnderlayNeighborSource,
             routing_table::SingleBucketRT,
@@ -1149,6 +1150,7 @@ mod tests {
 
         let ctx = Ctx::new(ContextConfig {
             root_id: root(),
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table: SingleBucketRT::<BUCKET_SIZE>::new(root()),
             runtime: TestingUseCaseRuntime::with_unique_timer_ids(),
             insertion_strategy: (),

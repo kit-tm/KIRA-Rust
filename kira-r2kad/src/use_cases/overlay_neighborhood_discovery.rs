@@ -466,7 +466,7 @@ where
             common_header: CommonHeader::new(
                 ProtocolMessageKind::FindNodeReq,
                 *context.root_id(),
-                random_id, //random ID
+                random_id, // random ID
                 Some(new_nonce),
                 *context.uln_table().state_seq_nr(),
                 context.uln_table().size(),
@@ -652,14 +652,18 @@ where
             (
                 ONDState::Running { timer_contexts, .. },
                 UseCaseEvent::Message(
-                    ProtocolMessage::FindNodeRsp(ReqRspMessage { common_header, .. }),
+                    ProtocolMessage::FindNodeRsp(ReqRspMessage {
+                        common_header,
+                        data,
+                        ..
+                    }),
                     _,
                 ),
             ) => {
                 let recvd_nonce = common_header.msg_id();
                 // need to extract latest nonce from timer state
                 // currently we do not care about tracking responses to random exploration messages
-                if let Some((latest_nonce, _)) =
+                if let Some((latest_nonce, random_id)) =
                     timer_contexts[TimerType::PeriodicJoin as usize].last_msg_state
                     && latest_nonce == recvd_nonce
                 {
@@ -669,12 +673,19 @@ where
                         recvd_nonce,
                         common_header.src_node_id(),
                     );
+                    // sort contacts by XOR to target (random_id)
+                    let mut tmp_vec: Vec<NodeId> = data.contacts.iter().map(|c| *c.id()).collect();
+                    tmp_vec.sort_unstable_by(|a, b| random_id.cmp_by_xor(a, b));
+                    // react on random exploration response: estimate number of nodes in the network
+                    context
+                        .node_number_estimate_mut()
+                        .update_nodenumber_estimate(&random_id, &tmp_vec);
+
                     // delete last msg state
                     timer_contexts[TimerType::PeriodicJoin as usize].last_msg_state = None;
                     // nothing else to do, because timer will trigger sending of the next join message
                 }
-                // TODO react on random exploration response: estimate number of nodes in the network and
-                // get statistics about failed requests (may be a hint about network stability)
+                // TODO get statistics about failed requests (may be a hint about network stability)
             }
             // An error response was received
             (
@@ -781,6 +792,7 @@ mod tests {
             ConnectionId,
             Contact,
             InterfaceId,
+            NodeNumberEstimate,
             Path,
             SafeStateSeqNr,
             routing_table::SingleBucketRT,
@@ -813,6 +825,7 @@ mod tests {
         crate::tests::init();
         let ctx = Ctx::new(ContextConfig {
             root_id: root(),
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table: SingleBucketRT::<BUCKET_SIZE>::new(root()),
             runtime: TestingUseCaseRuntime::with_unique_timer_ids(),
             insertion_strategy: (),

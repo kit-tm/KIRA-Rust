@@ -2106,6 +2106,7 @@ mod tests {
         },
         domain::{
             ConnectionId,
+            NodeNumberEstimate,
             Path,
             routing_table::SingleBucketRT,
             underlay_neighbor_table::InMemoryULNTable,
@@ -2159,6 +2160,7 @@ mod tests {
         runtime.set_current_time(t0);
         let ctx = Ctx::new(ContextConfig {
             root_id: root(),
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table: SingleBucketRT::<BUCKET_SIZE>::new(root()),
             runtime,
             insertion_strategy: (),

@@ -9,6 +9,7 @@ pub use sync_context::SyncContext;
 
 use crate::domain::{
     NodeId,
+    NodeNumberEstimate,
     PathIdFwdState,
 };
 
@@ -17,6 +18,7 @@ pub mod sync_context;
 /// Configuration Wrapper for all dependencies of a [UseCaseContext].
 pub struct ContextConfig<RT, RU, IS, UN, VG> {
     pub root_id: NodeId,
+    pub node_number_estimate: NodeNumberEstimate,
     pub routing_table: RT,
     pub runtime: RU,
     pub insertion_strategy: IS,
@@ -50,6 +52,10 @@ pub trait UseCaseContext {
     ) -> Self;
 
     fn root_id(&self) -> &NodeId;
+
+    fn node_number_estimate(&self) -> Ref<'_, NodeNumberEstimate>;
+
+    fn node_number_estimate_mut(&self) -> RefMut<'_, NodeNumberEstimate>;
 
     fn routing_table(&self) -> Ref<'_, Self::RoutingTable>;
 

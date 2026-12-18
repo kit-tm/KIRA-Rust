@@ -72,7 +72,6 @@ tokio = { workspace = true, default-features = true, features = [
   "signal",
   "tracing",
 ] }
-itertools = { version = "0.15", optional = true }
 
 log = { workspace = true }
 tracing = { workspace = true, features = ["attributes"] }

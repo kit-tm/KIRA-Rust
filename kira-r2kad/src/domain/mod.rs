@@ -59,6 +59,9 @@ pub use key_routing::{
 mod node_id;
 pub use node_id::*;
 
+pub mod node_number_estimate;
+pub use node_number_estimate::NodeNumberEstimate;
+
 pub mod path;
 #[doc(inline)]
 pub use path::{

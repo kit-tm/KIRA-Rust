@@ -915,6 +915,7 @@ mod tests {
             SyncContext,
         },
         domain::{
+            NodeNumberEstimate,
             PathIdTableUpdate,
             SafeStateSeqNr,
             protocol_event::forwarding::ForwardingTablesUpdate,
@@ -958,6 +959,7 @@ mod tests {
         uln_table.insert(neighbor_id, (ulnid, ULNState::Bidirectional));
         let sync_context = SyncContext::new(ContextConfig {
             root_id,
+            node_number_estimate: NodeNumberEstimate::new(),
             routing_table,
             uln_table,
             insertion_strategy: (),
@@ -1024,6 +1026,7 @@ mod tests {
         use crate::domain::{
             ConnectionId,
             InterfaceId,
+            NodeNumberEstimate,
         };
 
         #[test]
@@ -1063,6 +1066,7 @@ mod tests {
 
             let sync_context = SyncContext::new(ContextConfig {
                 root_id,
+                node_number_estimate: NodeNumberEstimate::new(),
                 routing_table,
                 uln_table,
                 insertion_strategy: (),
@@ -1186,6 +1190,7 @@ mod tests {
 
             let sync_context = SyncContext::new(ContextConfig {
                 root_id,
+                node_number_estimate: NodeNumberEstimate::new(),
                 routing_table,
                 uln_table,
                 insertion_strategy: (),
@@ -1307,6 +1312,7 @@ mod tests {
 
             let sync_context = SyncContext::new(ContextConfig {
                 root_id,
+                node_number_estimate: NodeNumberEstimate::new(),
                 routing_table,
                 uln_table,
                 insertion_strategy: (),
@@ -1424,6 +1430,7 @@ mod tests {
 
             let sync_context = SyncContext::new(ContextConfig {
                 root_id,
+                node_number_estimate: NodeNumberEstimate::new(),
                 routing_table,
                 uln_table,
                 insertion_strategy: (),
@@ -1560,6 +1567,7 @@ mod tests {
         use crate::domain::{
             ConnectionId,
             InterfaceId,
+            NodeNumberEstimate,
         };
 
         fn ulnid() -> UnderlayNeighborId {
@@ -1583,6 +1591,7 @@ mod tests {
 
             let sync_context = SyncContext::new(ContextConfig {
                 root_id,
+                node_number_estimate: NodeNumberEstimate::new(),
                 routing_table: SingleBucketRT::<20>::new(root_id),
                 uln_table,
                 insertion_strategy: (),
@@ -1626,6 +1635,7 @@ mod tests {
         use crate::domain::{
             ConnectionId,
             InterfaceId,
+            NodeNumberEstimate,
             Timestamp,
         };
 
@@ -1669,6 +1679,7 @@ mod tests {
 
             let ctx = SyncContext::new(ContextConfig {
                 root_id,
+                node_number_estimate: NodeNumberEstimate::new(),
                 routing_table: SingleBucketRT::<20>::new(root_id),
                 uln_table,
                 insertion_strategy: (),
