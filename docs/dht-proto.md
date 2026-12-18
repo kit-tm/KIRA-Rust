@@ -359,11 +359,15 @@ authoritative. With **keep alive**, the module refreshes the elements before the
 
 The DHT module needs from kirad:
 
-* **K1 Own node.** Its NodeID and NodeIP.
+* **K1 Own node.** Its NodeID and NodeIP, and whether its fast forwarding tier supports key-based
+  routing ([Section 9](#9-routing-of-requests)), with the prefix of the KeyIPs.
 * **K2 Contact notifications.** A notification whenever a contact becomes valid, becomes invalid,
   is removed or is replaced; on connecting, one for every valid contact.
 * **K3 Delivery.** Datagrams to the NodeIP of a contact are delivered along the overlay path, by the
   fast forwarding tier.
+* **K4 Key-based delivery** (optional, as reported by K1). A datagram to the KeyIP of an identifier,
+  its prefix followed by the identifier, is delivered by the fast forwarding tier to the node whose
+  NodeID is closest to the identifier, as far as kirad knows.
 
 The DHT module derives `closest`, roots and replicas from its overlay view
 ([Section 5.3](#53-overlay-view)) and does not ask kirad per message.
@@ -371,13 +375,14 @@ The DHT module derives `closest`, roots and replicas from its overlay view
 
 # 8. Messages
 
-Every message is one UDP datagram to the DHT port of a node's NodeIP. It carries a protocol version
+Every message is one UDP datagram to the DHT port of a node's NodeIP, or for a `Publish`, of the
+KeyIP of its key ID ([Section 9](#9-routing-of-requests)). It carries a protocol version
 and a nonce; a response echoes the nonce of its request and goes straight to the address of the
 request's origin. Messages of other versions are dropped. The encoding is defined separately.
 
 | Message | Direction | Routing | Answered by |
 |---|---|---|---|
-| `Publish` (Write, Delete, Refresh) | data owner → root | key-based, hop by hop | `Published` or `Error` |
+| `Publish` (Write, Delete, Refresh) | data owner → root | key-based, by KeyIP or hop by hop | `Published` or `Error` |
 | `Fetch` (Values, Stat) | requester → first holder or root | key-based, hop by hop | `Values`, `Stat` or `Error` |
 | `Replicate` | root → replicas | direct | — |
 | `Sync` | holder → holder | direct | `SyncAck` if requested, else — |
@@ -386,11 +391,11 @@ request's origin. Messages of other versions are dropped. The encoding is define
 Fields:
 
 * **Common to requests:** the origin (NodeID and address), the key ID.
-* **`Publish`, `Replicate`:** overlay hops so far, type, selector, revision, lifetime (requested in a
+* **`Publish`, `Replicate`:** DHT hops so far, type, selector, revision, lifetime (requested in a
   `Publish`, granted in a `Replicate`), token, and the mode: `Write` with the value, `Delete`, or `Refresh`.
   A `Replicate` is a `Publish` the root accepted, with the root as origin.
 * **`Published`:** whether a unit was created, and the granted lifetime.
-* **`Fetch`:** overlay hops so far, expected type (optional), selector (optional), and the mode:
+* **`Fetch`:** DHT hops so far, expected type (optional), selector (optional), and the mode:
   `Values`, or `Stat` with a fingerprint of the requester's token, to tell whether it owns the entry.
 * **`Values`:** type, and the selected elements with selector, remaining lifetime and value.
 * **`Stat`:** type, existence, highest revision, highest remaining lifetime, whether the requester
@@ -410,11 +415,26 @@ Whether a `Replicate` or `Sync` is applied as authoritative is decided by the re
 
 # 9. Routing of Requests
 
-`Publish` and `Fetch` are routed by key, hop by hop: every DHT module on the way decides on its own
-overlay view whether it answers or forwards to its next hop, the valid contact closest to the key
-if it is closer than the module itself. A module that has no next hop is the root and answers.
-A request that exceeds the maximum number of overlay hops is answered with `HopLimit`.
+`Publish` and `Fetch` are routed by key: every DHT module that receives one decides on its own
+overlay view whether it is the root, and otherwise forwards it towards the root. Its **next hop** is
+the valid contact closest to the key if it is closer than the module itself; a module without a next
+hop is the root and answers. Every forward by a DHT module, including the first one by the origin, is
+a **DHT hop**; a request that exceeds `max_hops` DHT hops is answered with `HopLimit`.
 Responses go straight to the origin.
+
+A module forwards
+
+* a `Publish` to the KeyIP of the key ID if its fast forwarding tier supports key-based routing
+  (K1, K4), and to the NodeIP of its next hop otherwise;
+* a `Fetch` to the NodeIP of its next hop, so that every module on the way can answer it.
+
+By key-based routing, a `Publish` reaches the node that kirad considers closest to the key without
+passing the DHT modules in between. Its DHT module still decides on its own overlay view: if it
+knows a closer contact, e.g. while its view lags behind kirad, it forwards the `Publish` again.
+A module whose node supports key-based routing MUST receive datagrams to the KeyIPs delivered to its
+node. A datagram to a KeyIP is dropped by nodes without key-based routing on its path, so a module
+SHOULD use key-based routing only if all nodes of the KIRA domain support it; a lost `Publish` is
+handled like any lost datagram, by the timeout and retry of the origin.
 
 **Per-hop lookup.** Every module on the way answers a `Fetch` if it holds a live entry for the key and
 is ROOT or REPLICA of it. A DRAINING or DISLODGED entry is not used: it is not kept up to date.
@@ -776,7 +796,7 @@ Parameters MAY differ between nodes.
 | `restore_interval` | 5 min | Interval of re-replication and of its suppression. |
 | `collect_interval` | 1 min | Interval of expiry and dislodgement. |
 | `rpc_timeout` | 5 s | Time to wait for a response, except for seeding and handover. |
-| `max_hops` | — | Overlay hops of a key-based request before `HopLimit`. |
+| `max_hops` | — | DHT hops of a key-based request before `HopLimit`. |
 | `max_value_size` | below 64 KiB | Largest value; every message fits into one datagram. |
 | `churn_window` | 10 s | Window of the churn level: kirad's probing interval of close contacts. |
 | `churn_alpha_up`, `churn_alpha_down` | 0.35, 0.09 | Weights of the churn level. |
@@ -799,7 +819,7 @@ acknowledgements. A `Stat` never reveals the token, only whether the requester o
 * Caching at the penultimate hop of a `Fetch`, with a lifetime inversely proportional to the
   distance to the root.
 * Publish and subscribe to keys.
-* Native key-based routing in the fast forwarding tier, instead of hop-by-hop routing by the DHT modules.
+* Key-based routing of `Fetch` by KeyIP: it skips the per-hop lookup and the caching above.
 
 # Appendix A. Correspondence to the Requirements Draft
 
