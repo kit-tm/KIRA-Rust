@@ -62,6 +62,21 @@ impl InterfaceState {
     }
 }
 
+impl InterfaceState {
+    /// A [ConnectionId] no neighbor on this interface uses.
+    ///
+    /// The ids wrap around on overflow skipping in use [ConnectionId]s.
+    fn allocate_cid(&mut self) -> ConnectionId {
+        // terminates as an interface never has 2^32 neighbors
+        let mut cid = self.next_cid;
+        while self.neighbors.contains(&cid) {
+            cid = ConnectionId(cid.0.wrapping_add(1));
+        }
+        self.next_cid = ConnectionId(cid.0.wrapping_add(1));
+        cid
+    }
+}
+
 impl From<Interface> for InterfaceState {
     fn from(interface: Interface) -> Self {
         InterfaceState {
@@ -96,7 +111,7 @@ impl UnderlayInformationBase {
         let InterfaceState { interface, .. } = self
             .interfaces
             .get(neighbor.interface_id())
-            .expect("interface should be up as enforced by register_neighbor");
+            .expect("neighbors of an interface are removed when it goes down");
 
         let info = neighbor.information(interface);
         log::trace!(target: "underlay_observer::information_base", "get_information {ulnid}: {info:?}");
@@ -118,39 +133,25 @@ impl UnderlayInformationBase {
             .get_mut(neighbor.interface_id())
             .ok_or(UnderlayNeighborInterfaceDownError(*neighbor.interface_id()))?;
 
+        let connection_id = interface_state.allocate_cid();
+        interface_state.neighbors.insert(connection_id);
         let ulnid = UnderlayNeighborId {
             interface_id: *neighbor.interface_id(),
-            connection_id: interface_state.next_cid,
+            connection_id,
         };
-
-        // FIXME: Handle ConnectionId overflow gracefully
         assert!(
             self.neighbors.insert(ulnid, neighbor).is_none(),
-            "Collision of active underlay neighbor ids because unhandled overflow"
+            "allocated ConnectionIds are unused"
         );
         assert!(
             self.neighbor_ids.insert(neighbor, ulnid).is_none(),
-            "Generation of a new ConnectionID necessitates an unknown UnderlayNeighbor"
-        );
-
-        // update interface with new neighbor
-        assert!(
-            interface_state.neighbors.insert(interface_state.next_cid),
-            "ConnectionId should be unused"
+            "only unknown neighbors are registered"
         );
 
         log::debug!(
             target: "underlay_observer::information_base",
             "underlay neighbor registered: {ulnid:?} -> {neighbor:?}",
         );
-
-        // increment underlay neighbor id
-        {
-            // overflow can occur here but this is only a problem on "live" ConnectionIds
-            //       and checked for on insert
-            interface_state.next_cid =
-                ConnectionId(interface_state.next_cid.0.checked_add(1).unwrap_or(1));
-        }
         Ok(ulnid)
     }
 
@@ -159,14 +160,13 @@ impl UnderlayInformationBase {
 
         let neighbor = self.neighbors.remove(ulnid)?;
         assert_eq!(self.neighbor_ids.remove(&neighbor), Some(*ulnid));
-
         assert!(
             self.interfaces
                 .get_mut(&ulnid.interface_id)
-                .expect("Interface of Underlay should be up")
+                .expect("neighbors of an interface are removed when it goes down")
                 .neighbors
                 .remove(&ulnid.connection_id),
-            "UnderlayNeighbor not registered to Interface"
+            "a neighbor is registered at its interface"
         );
 
         Some(neighbor)
@@ -183,7 +183,10 @@ impl UnderlayInformationBase {
 
         log::debug!(target: "underlay_observer::information_base", "Downing all neighbors of interface: {interface_id}");
         for ulnid in interface_state.neighbors() {
-            let neighbor = self.neighbors.remove(&ulnid)?;
+            let neighbor = self
+                .neighbors
+                .remove(&ulnid)
+                .expect("the neighbors of an interface are registered");
             assert_eq!(self.neighbor_ids.remove(&neighbor), Some(ulnid));
 
             log::trace!(target: "underlay_observer::information_base", "Unregistering neighbor: {ulnid:?}");
@@ -266,32 +269,47 @@ mod test {
         assert!(interfaces.is_empty(), "no interfaces");
     }
 
-    #[test]
-    #[should_panic(
-        expected = "Collision of active underlay neighbor ids because unhandled overflow"
-    )]
-    fn avoid_ulnid_collision() {
-        let mut ulnib = UnderlayInformationBase::default();
+    fn neighbor(n: u128) -> UnderlayNeighbor {
+        let (interface_id, _) = sample_interface();
+        UnderlayNeighbor::new(Ipv6Addr::from_bits(LL_IPV6.to_bits() + n), interface_id)
+    }
 
-        // insert link with matching ID first
-        let (interface_id, interface) = sample_interface();
-        assert!(ulnib.interface_up(interface), "interface wasn't up");
-
-        // TODO: cause collision
-
-        let _ = ulnib.register_neighbor(UnderlayNeighbor::new(LL_IPV6, interface_id));
-
-        // force wrap around
+    fn set_next_cid(ulnib: &mut UnderlayInformationBase, cid: u32) {
+        let (interface_id, _) = sample_interface();
         ulnib
             .interfaces
             .get_mut(&interface_id)
             .expect("should be state associated with upped interface")
-            .next_cid = ConnectionId::from(0);
+            .next_cid = ConnectionId(cid);
+    }
 
-        let _ = ulnib.register_neighbor(UnderlayNeighbor::new(
-            Ipv6Addr::from_bits(LL_IPV6.to_bits() + 1),
-            interface_id,
-        ));
+    #[test]
+    fn avoid_ulnid_collision() {
+        let mut ulnib = UnderlayInformationBase::default();
+        let (_, interface) = sample_interface();
+        assert!(ulnib.interface_up(interface), "interface wasn't up");
+
+        let first = ulnib.register_neighbor(neighbor(0)).unwrap();
+        // the ids wrapped around to the one of the first neighbor
+        set_next_cid(&mut ulnib, first.connection_id.0);
+        let second = ulnib.register_neighbor(neighbor(1)).unwrap();
+
+        assert_ne!(first, second);
+        assert!(ulnib.get_information(&first).is_some());
+        assert!(ulnib.get_information(&second).is_some());
+    }
+
+    #[test]
+    fn connection_ids_wrap_around() {
+        let mut ulnib = UnderlayInformationBase::default();
+        let (_, interface) = sample_interface();
+        assert!(ulnib.interface_up(interface), "interface wasn't up");
+        set_next_cid(&mut ulnib, u32::MAX);
+
+        let last = ulnib.register_neighbor(neighbor(0)).unwrap();
+        let wrapped = ulnib.register_neighbor(neighbor(1)).unwrap();
+        assert_eq!(last.connection_id, ConnectionId(u32::MAX));
+        assert_eq!(wrapped.connection_id, ConnectionId(0));
     }
 
     #[test]
