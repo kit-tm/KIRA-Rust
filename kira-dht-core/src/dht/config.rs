@@ -7,24 +7,11 @@ use std::time::Duration;
 
 use kira_r2kad::domain::bucket::DEFAULT_BUCKET_SIZE;
 
-// Fixed by the protocol (docs/dht-proto.md, Section 18).
+pub use crate::transport::RetryPolicy;
 
-/// Attempts of a seeding without an acknowledgement.
-pub(super) const SEEDING_ATTEMPTS: u32 = 5;
-
-/// Attempts of a handover Sync of a draining entry without an acknowledgement; the next
-/// re-replication round tries again.
-pub(super) const HANDOVER_ATTEMPTS: u32 = 3;
-
-/// How long the first attempt of an acknowledged sync waits for its acknowledgement;
-/// doubled for each further attempt.
-pub(super) const ACK_WAIT: Duration = Duration::from_secs(3);
-
-/// Attempts of a Pull without a response.
-pub(super) const PULL_ATTEMPTS: usize = 3;
-
-/// Delay of forwarding received elements and of the first handover, jittered: the
-/// elements of a key that arrive in several datagrams are forwarded at once.
+/// Delay of forwarding received elements and of the first handover, jittered, fixed by the
+/// protocol (Section 18): the elements of a key that arrive in several datagrams are
+/// forwarded at once.
 pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 /// Configuration of the DHT module.
@@ -48,8 +35,11 @@ pub struct Config {
     ///
     /// The interval is jittered by 0.5–1.5x.
     pub collect_interval: Duration,
-    /// Time to wait for the answer to an RPC.
-    pub rpc_timeout: Duration,
+    /// Retries of the requests routed by key: Publish and Fetch of the data owner, also
+    /// its refreshes. Not held back by the churn delay.
+    pub key_routed_retry: RetryPolicy,
+    /// Retries of the requests between holders: acknowledged Syncs and Pulls.
+    pub direct_retry: RetryPolicy,
     /// Maximum size of a value in bytes (`TooLarge`).
     ///
     /// Every RPC fits into one UDP datagram over the fast-forwarding tier, so values
@@ -87,7 +77,8 @@ impl Default for Config {
             keepalive_interval: Duration::from_secs(60 * 60),
             restore_interval: Duration::from_secs(5 * 60),
             collect_interval: Duration::from_secs(60),
-            rpc_timeout: Duration::from_secs(5),
+            key_routed_retry: RetryPolicy::DEFAULT,
+            direct_retry: RetryPolicy::DEFAULT,
             max_value_size: 16 * 1024,
             max_hops: 64,
             churn_window: Duration::from_secs(10),

@@ -61,12 +61,6 @@ use crate::{
     util::jitter,
 };
 
-/// Attempts of a Publish or Fetch of the origin without a response: a datagram lost on
-/// the way doesn't fail the operation. Repeating is safe, as the root accepts the same
-/// revision and value again and answers a repeated delete with `Outdated`, which is retried
-/// with a revision above the root's.
-const ROUTED_ATTEMPTS: usize = 3;
-
 /// What this node knows about the entries it owns.
 #[derive(Debug, Default)]
 pub(super) struct Owned {
@@ -264,13 +258,8 @@ impl Dht {
             let result = match self.routed(request) {
                 Routed::Answer(response) => Ok(response),
                 Routed::Forward(next_hop, request) => {
-                    match self.transport.request(
-                        next_hop,
-                        request.into(),
-                        ROUTED_ATTEMPTS,
-                        Purpose::Operation(key),
-                        self.now,
-                    ) {
+                    match self.request_key_routed(next_hop, request.into(), Purpose::Operation(key))
+                    {
                         Ok(()) => {
                             let queue = self.operations.0.get_mut(&key).expect("running");
                             assert!(queue.running.is_none(), "no pending request of key"); // requests per key are serialized
@@ -564,7 +553,9 @@ impl Dht {
                     }
                     Err(e) => {
                         tracing::debug!(%key, error = %e, "Refresh failed, retrying");
-                        self.now + jitter(&mut self.rng, self.config.rpc_timeout * 6)
+                        // all retries of the refresh failed: try again after the longest wait
+                        let wait = self.config.key_routed_retry.last_wait();
+                        self.now + jitter(&mut self.rng, wait)
                     }
                 };
                 let current = self.owned.keep_alive.get_mut(&element).expect("checked");

@@ -1,5 +1,5 @@
 //! Acknowledged syncs (docs/dht-proto.md, Sections 12.2 and 13.1): the Syncs of a
-//! seeding or handover, each repeated with backoff until it is acknowledged.
+//! seeding or handover, each repeated by the direct retry policy until it is acknowledged.
 
 use std::{
     collections::VecDeque,
@@ -9,11 +9,6 @@ use std::{
 use super::{
     Dht,
     Purpose,
-    config::{
-        ACK_WAIT,
-        HANDOVER_ATTEMPTS,
-        SEEDING_ATTEMPTS,
-    },
     sync::Form,
 };
 use crate::{
@@ -21,7 +16,6 @@ use crate::{
     rpc,
     transport::RpcFailure,
     units::Units,
-    util::jitter,
 };
 
 /// Why this node sends an acknowledged sync.
@@ -44,97 +38,59 @@ impl SyncReason {
             Self::Handover { values: false, .. } => Form::Digest,
         }
     }
-
-    /// Attempts of each Sync without an acknowledgement.
-    fn attempts(self) -> u32 {
-        match self {
-            // the contact's DHT module may not be up yet
-            Self::Seeding => SEEDING_ATTEMPTS,
-            Self::Handover { .. } => HANDOVER_ATTEMPTS,
-        }
-    }
 }
 
-/// One attempt of an acknowledged sync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Attempt {
+/// The pending part of an acknowledged sync: the Syncs that follow the one waiting for
+/// its acknowledgement, one per datagram.
+#[derive(Debug)]
+pub(super) struct AckedSync {
     to: Ipv6Addr,
     key: KeyId,
     reason: SyncReason,
-    /// Counted from 0.
-    number: u32,
-}
-
-/// The pending part of an acknowledged sync: the Sync of the current attempt and the
-/// ones that follow it, one per datagram.
-#[derive(Debug)]
-pub(super) struct AckedSync {
-    attempt: Attempt,
-    current: rpc::Request,
     remaining: VecDeque<rpc::Request>,
 }
 
 impl Dht {
-    /// Sends `key` to `to` for `reason` and waits for each Sync to be acknowledged,
-    /// repeating it with backoff.
+    /// Sends `key` to `to` for `reason`, one Sync after another, each once the previous
+    /// one is acknowledged.
+    ///
+    /// The churn delay applies before, when the seeding or handover is scheduled, not to
+    /// the retries.
     pub(super) fn sync_acknowledged(&mut self, to: Ipv6Addr, key: KeyId, reason: SyncReason) {
-        let mut syncs: VecDeque<rpc::Request> =
+        let mut remaining: VecDeque<rpc::Request> =
             self.syncs(key, &Units::All, reason.form(), true).into();
-        let attempt = Attempt {
-            to,
-            key,
-            reason,
-            number: 0,
-        };
-        match syncs.pop_front() {
-            Some(current) => self.send_attempt(AckedSync {
-                attempt,
-                current,
-                remaining: syncs,
-            }),
+        match remaining.pop_front() {
+            Some(first) => self.send_acked(
+                first,
+                AckedSync {
+                    to,
+                    key,
+                    reason,
+                    remaining,
+                },
+            ),
             None => tracing::debug!(%to, %key, "Nothing to sync"),
         }
     }
 
-    /// Sends one attempt of the current Sync of `sync`.
-    ///
-    /// The attempt waits `jitter(ACK_WAIT × 2^attempt)` plus the churn delay
-    /// for the acknowledgement.
-    fn send_attempt(&mut self, sync: AckedSync) {
-        let attempt = sync.attempt;
-        let backoff = ACK_WAIT * 2u32.saturating_pow(attempt.number);
-        let wait = jitter(&mut self.rng, backoff) + self.churn.delay(self.now);
-        let request = sync.current.clone();
-        if let Err(e) =
-            self.transport
-                .request_within(attempt.to, request, wait, Purpose::Sync(sync), self.now)
-        {
-            tracing::debug!(to = %attempt.to, key = %attempt.key, error = %e, "Sync failed");
+    /// Sends the Sync `request` of `sync`, retried by the direct retry policy.
+    fn send_acked(&mut self, request: rpc::Request, sync: AckedSync) {
+        let (to, key) = (sync.to, sync.key);
+        if let Err(e) = self.request_direct(to, request, Purpose::Sync(sync)) {
+            tracing::debug!(%to, %key, error = %e, "Sync failed");
         }
     }
 
-    /// The acknowledgement of an attempt arrived, or none in time.
+    /// The acknowledgement of a Sync arrived, or none after all its retries.
     pub(super) fn sync_attempt_done(
         &mut self,
         mut sync: AckedSync,
         result: Result<rpc::Response, RpcFailure>,
     ) {
-        let Attempt {
-            to,
-            key,
-            reason,
-            number,
-        } = sync.attempt;
+        let (to, key, reason) = (sync.to, sync.key, sync.reason);
         match result {
             Ok(rpc::Response::SyncAck) => match sync.remaining.pop_front() {
-                Some(next) => self.send_attempt(AckedSync {
-                    attempt: Attempt {
-                        number: 0,
-                        ..sync.attempt
-                    },
-                    current: next,
-                    remaining: sync.remaining,
-                }),
+                Some(next) => self.send_acked(next, sync),
                 None => {
                     // an acknowledged sync counts as a sync once it is acknowledged
                     self.store.mark_synced(&key, self.now);
@@ -143,18 +99,12 @@ impl Dht {
                     }
                 }
             },
-            Err(RpcFailure::Timeout) if number + 1 < reason.attempts() => {
-                sync.attempt.number += 1;
-                self.send_attempt(sync);
-            }
             // a failed handover is repeated by the next re-replication round; a failed
             // seeding is repaired by re-replication
             Ok(other) => {
                 tracing::debug!(%to, %key, ?other, "Unexpected response to a sync");
             }
-            Err(e) => {
-                tracing::debug!(%to, %key, attempts = number + 1, error = %e, "Sync failed");
-            }
+            Err(e) => tracing::debug!(%to, %key, error = %e, "Sync failed"),
         }
     }
 }

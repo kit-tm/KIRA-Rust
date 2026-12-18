@@ -458,6 +458,21 @@ A `Publish` is only answered by the root.
 
 `Replicate`, `Sync` and `Pull` go directly to a contact's address.
 
+**Retries.** A request without a response is sent again under a new nonce right away, waiting twice
+as long as the attempt before: attempt *i* (from 0) waits `first_wait × 2^i`, jittered by ±50 %,
+and the request fails after `retries` retries. Requests are retried by one of two policies, as they
+travel differently:
+
+* **Key-routed** (`key_routed_retry`): `Publish` and `Fetch` of the origin, refreshes included. They
+  don't cascade, so they go out at once and are never held back by the churn delay.
+* **Direct** (`direct_retry`): acknowledged `Sync`s and `Pull`s between holders. Reactive messages
+  that start a chain of syncs, `Replicate` and the `Sync`s of seeding, forwarding and the first
+  handover, are held back by the churn delay before their first send
+  ([Section 12.6](#126-churn-delay)); their retries are not.
+
+Responses are never delayed and never retried: nothing acknowledges them. One-way `Sync`s and
+`Replicate` are not retried.
+
 # 10. Publication
 
 ## 10.1 Acceptance at the Root
@@ -508,7 +523,7 @@ own ([Section 14](#14-merging)).
 For a kept-alive element, value or tombstone, the data owner sends a refresh every
 `keepalive_interval` (jittered), and never later than half the granted lifetime. If the root answers
 `NotFound`, the data owner writes the value, or deletes the element, again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
-Other failures are retried soon.
+Other failures are retried after the longest wait of the key-routed policy, jittered by ±50 %.
 
 ## 10.5 Without kirad
 
@@ -524,6 +539,9 @@ overlay view ([ADR-0002](adr/0002-root-driven-replication.md)):
 * A write or delete is sent as `Replicate`, carrying the granted lifetime. No digest precedes it, and it
   is not answered.
 * A refresh is sent as a one-way digest `Sync`: replicas holding the revision take the new lifetime.
+
+The root answers the origin at once, but holds the replication back by the churn delay
+([Section 12.6](#126-churn-delay)); a `Replicate` carries the lifetime that remains of the granted one.
 
 A receiver applies a `Replicate` from an authoritative sender as is, including token and lifetime;
 otherwise, e.g. while the overlay views differ, it merges it like a `Sync` with values
@@ -543,7 +561,8 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
 1. The receiver merges the units ([Section 14](#14-merging)).
 2. For every unit of a digest it lacks or holds in an older revision, and would take, it sends a
    `Pull` to the sender. A `Pulled` carries as many units as fit into one datagram; the receiver pulls
-   the remaining ones again as long as some arrive. A `Pull` MAY be retried.
+   the remaining ones again as long as some arrive. A `Pull` is retried by the direct policy
+   ([Section 9](#9-routing-of-requests)), and never held back: it answers a `Sync` that already was.
 3. If the `Sync` requested an acknowledgement, the receiver answers `SyncAck` **once it holds all
    units of the `Sync` it takes** by the merge rules: right after merging, or after its pulls completed.
    Units it doesn't take count as settled: another owner's unit from a sender that isn't authoritative,
@@ -565,14 +584,14 @@ This is what seeding and handover rely on ([Section 13](#13-draining-and-handove
 
 For every entry this node was ROOT of before C appeared, if C is among its *k* closest contacts to the
 key, the node sends C a `Sync` **with values**, requesting an acknowledgement: C is expected to lack
-the entry. C's DHT module may not be up yet, so the node makes up to 5 attempts with binary exponential
-backoff: attempt *i* (from 0) waits `3 s × 2^i`, jittered by ±50 %, for the acknowledgement.
-The first attempt and every wait are delayed by the churn delay ([Section 12.6](#126-churn-delay)).
+the entry. The seeding waits for the churn delay ([Section 12.6](#126-churn-delay)); then each `Sync` is
+retried by the direct policy ([Section 9](#9-routing-of-requests)) until it is acknowledged, e.g. as
+C's DHT module may not be up yet.
 
 If C is closer to the key than the node, C is the new root, and the node seeds it like any other
 contact. The node stays a replica, or starts DRAINING if it is no replica anymore
 ([Section 13](#13-draining-and-handover)). A replica keeps the entry, so nothing is lost if all
-attempts fail: re-replication gives the entry to C. Failed attempts don't suppress it
+retries fail: re-replication gives the entry to C. Failed attempts don't suppress it
 ([Section 4.2](#42-units)).
 
 Nodes that were not ROOT MUST NOT push entries to appearing contacts: the root's seeding suffices, and
@@ -607,7 +626,8 @@ e.g. twice per interval. A replica SHOULD skip an entry if it sent or received a
 current revision within the last `restore_interval`: then usually only one replica syncs an entry per
 interval, instead of all of them.
 DRAINING entries are synced to the closest contact only, regardless of suppression
-([Section 13.3](#133-fallback)). DISLODGED entries are not synced: a node that is no replica
+([Section 13.3](#133-fallback)). Re-replication is periodic: its `Sync`s are never held back by the
+churn delay. DISLODGED entries are not synced: a node that is no replica
 doesn't know the replicas well.
 
 ## 12.5 Handover
@@ -624,10 +644,11 @@ window updates a moving average `churn += α × (relative − churn)`, with `α 
 window's churn is higher than the average and `churn_alpha_down` otherwise: the level rises fast and
 falls slowly. Windows without notifications count as zero.
 
-The **churn delay** is `min(churn × churn_window, max_churn_delay)`. It delays seeding, forwarding and
-the first handover sync of a draining entry, and every wait for an acknowledgement of a seeding
-or handover. Periodic tasks start on time, but the waits for the acknowledgements of their syncs,
-e.g. of a fallback round, include the churn delay.
+The **churn delay** is `min(churn × churn_window, max_churn_delay)`. It holds back the first send of
+the reactive direct messages that can cascade through the network while it converges: the
+`Replicate`s of the root, and the `Sync`s of seeding, forwarding and the first handover of a draining
+entry. It doesn't lengthen their retries. Periodic tasks, re-replication and fallback, are not
+delayed, nor are `Pull`s, responses and key-routed requests ([Section 9](#9-routing-of-requests)).
 
 # 13. Draining and Handover
 
@@ -644,8 +665,7 @@ the entry, e.g. from a node that took it for the root ([Section 12.3](#123-forwa
 
 The **handover**: the node sends an acknowledged `Sync` after the delay of a forward
 ([Section 12.3](#123-forwarding)) to its target, the closest contact to the key when the `Sync` is
-sent. It makes up to 3 attempts: attempt *i* (from 0) waits `3 s × 2^i`, jittered by ±50 %, plus the
-churn delay. The `Sync` is a digest, or carries the values if the node was ROOT right before: then the
+sent, retried by the direct policy ([Section 9](#9-routing-of-requests)). The `Sync` is a digest, or carries the values if the node was ROOT right before: then the
 target likely lacks the entry.
 
 ## 13.2 Confirmation
@@ -663,8 +683,9 @@ On confirmation, the entry is DISLODGED.
 ## 13.3 Fallback
 
 With every re-replication round, a node sends a digest `Sync` of each DRAINING entry to its then
-closest contact to the key, asking it to acknowledge, regardless of suppression. It sends to that
-contact only: the node is no replica and doesn't know the replicas well.
+closest contact to the key, asking it to acknowledge, regardless of suppression, retried by the direct
+policy without the churn delay. It sends to that contact only: the node is no replica and doesn't
+know the replicas well.
 
 The closest contact acknowledges once it holds the entry, after pulling the values it lacks
 ([Section 12.1](#121-the-sync-exchange)). That acknowledgement confirms the draining.
@@ -727,13 +748,14 @@ Delayed reactive tasks wait for a timer, but are triggered by an event.
 | Task | Kind | Trigger | Runs at | Section |
 |---|---|---|---|---|
 | Answer or forward `Publish` / `Fetch` | reactive | message | every hop | [9](#9-routing-of-requests), [10.1](#101-acceptance-at-the-root) |
-| Replication | reactive | accepted publication | root | [11](#11-replication-by-the-root) |
+| Replication | reactive, delayed by churn | accepted publication | root | [11](#11-replication-by-the-root) |
 | Merge, pull, acknowledge | reactive | `Replicate`, `Sync`, `Pulled` | any holder | [12.1](#121-the-sync-exchange), [14](#14-merging) |
 | Seeding | reactive, delayed by churn | contact appears | root | [12.2](#122-seeding) |
 | Forwarding | reactive, delayed 3 s + churn | values obtained | replica that knows a closer node | [12.3](#123-forwarding) |
 | Start draining, handover | reactive, sync delayed 3 s + churn | any event leaving an entry neither ROOT nor REPLICA | any holder | [13.1](#131-starting) |
 | Confirm, end draining | reactive | `SyncAck`, contact change | draining holder | [13.2](#132-confirmation), [13.4](#134-ending-without-confirmation) |
-| Retry seeding / handover | reactive, backoff + churn | missing `SyncAck` | root, draining holder | [12.2](#122-seeding), [13.1](#131-starting) |
+| Retry `Publish` / `Fetch` | reactive, key-routed backoff | missing response | data owner | [9](#9-routing-of-requests) |
+| Retry acknowledged `Sync` / `Pull` | reactive, direct backoff | missing `SyncAck` / `Pulled` | any holder | [9](#9-routing-of-requests), [12.1](#121-the-sync-exchange) |
 | Publish of the application | reactive | application call | data owner | [10](#10-publication) |
 | Refresh | periodic, `keepalive_interval` | timer | data owner | [10.4](#104-keep-alive) |
 | Re-replication, fallback | periodic, `restore_interval` | timer | replica, draining holder | [12.4](#124-re-replication), [13.3](#133-fallback) |
@@ -819,15 +841,15 @@ Parameters MAY differ between nodes.
 | `keepalive_interval` | 1 h | Interval of refreshes of kept-alive elements. |
 | `restore_interval` | 5 min | Interval of re-replication and of its suppression. |
 | `collect_interval` | 1 min | Interval of expiry and dislodgement. |
-| `rpc_timeout` | 5 s | Time to wait for a response, except for seeding and handover. |
+| `key_routed_retry` | 0.5 s, 5 retries | First wait and retries of `Publish` and `Fetch` of the origin. |
+| `direct_retry` | 0.5 s, 5 retries | First wait and retries of acknowledged `Sync`s and `Pull`s. |
 | `max_hops` | — | DHT hops of a key-based request before `HopLimit`. |
 | `max_value_size` | below 64 KiB | Largest value; every message fits into one datagram. |
 | `churn_window` | 10 s | Window of the churn level: kirad's probing interval of close contacts. |
 | `churn_alpha_up`, `churn_alpha_down` | 0.35, 0.09 | Weights of the churn level. |
 | `max_churn_delay` | 60 s | Largest churn delay. |
 
-Fixed by this protocol: 5 attempts of seeding with a first wait of 3 s, 3 attempts of a handover
-sync and of a `Pull`, and the forward delay of 3 s.
+Fixed by this protocol: the forward delay of 3 s.
 
 # 19. Security Considerations
 

@@ -932,10 +932,11 @@ fn unreachable_root() {
         sim.put(6, KEY, EntryType::Single, None, b"a"),
         Err(api::Error::Timeout)
     );
-    // a routed request is sent 3 times, the repetitions after a jittered pause
-    let timeout = Config::default().rpc_timeout;
+    // a routed request waits 0.5, 1, 2, 4, 8 and 16 s, each jittered by 0.5–1.5×
+    let policy = Config::default().key_routed_retry;
+    let total = policy.first_wait * (2u32.pow(policy.retries + 1) - 1);
     let took = sim.now - start;
-    assert!(timeout * 4 <= took && took <= timeout * 6, "took {took:?}");
+    assert!(total / 2 <= took && took <= total * 3 / 2, "took {took:?}");
     assert_eq!(
         sim.put(6, KEY, EntryType::Single, None, &[0; 20_000]),
         Err(api::Error::TooLarge)
@@ -953,7 +954,7 @@ fn origin_repeats_lost_requests() {
         6,
         Sim::put_request(KEY, EntryType::Single, None, b"a", false),
     );
-    sim.advance(Config::default().rpc_timeout / 2);
+    sim.advance(Config::default().key_routed_retry.first_wait / 4);
     sim.set_down(1, false);
     assert!(matches!(sim.response(put), Ok(Answer::Put(_))));
     assert_eq!(sim.values(6, KEY), Ok(vec![b"a".to_vec()]));
@@ -1096,6 +1097,8 @@ fn kept_alive_deletes_keep_the_key_reserved() {
     assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
 
     sim.put(6, KEY, EntryType::Single, None, b"mine").unwrap();
+    // the restarts are churn: the root holds the replication back by the churn delay
+    sim.advance(config.max_churn_delay + Duration::from_secs(1));
     assert_eq!(sim.values(4, KEY), Ok(vec![b"mine".to_vec()]));
 }
 
@@ -1301,8 +1304,43 @@ fn seeding_reaches_a_contact_whose_dht_starts_late() {
     sim.set_down(1, false);
     assert!(!sim.holds(1, KEY));
 
-    sim.advance(config.rpc_timeout * 3);
+    // the retries of the seeding Sync reach it within the next doubled waits
+    sim.advance(Duration::from_secs(10));
     assert!(sim.holds(1, KEY));
+}
+
+/// Under churn of its closest contacts, the root answers a put at once but holds the
+/// replication back by the churn delay: only reactive direct messages wait.
+#[test]
+fn churn_delays_replication_not_the_response() {
+    let mut sim = Sim::new();
+    // 4 observed contacts; no re-replication within the test
+    let config = Config {
+        redundancy: 3,
+        bucket_size: 1,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+
+    // the contact 3 of the root 2 flaps 4 times per window, 3 windows long
+    for _ in 0..3 {
+        for _ in 0..4 {
+            sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
+            sim.knows(2, &[3]);
+        }
+        sim.advance(config.churn_window);
+    }
+    let delay = sim.nodes[&address(2)].clone_churn().delay(sim.now);
+    assert!(delay > Duration::from_secs(10), "{delay:?}");
+
+    let start = sim.now;
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+    assert!(sim.now - start < Duration::from_secs(1));
+    assert!(sim.holds(2, KEY));
+    assert!(!sim.holds(3, KEY) && !sim.holds(4, KEY));
+    sim.advance(delay + Duration::from_secs(1));
+    assert!(sim.holds(3, KEY) && sim.holds(4, KEY));
 }
 
 /// Under churn of its closest contacts, a root delays the seeding at a new
@@ -1339,8 +1377,8 @@ fn churn_delays_seeding() {
     assert!(sim.holds(1, KEY));
 }
 
-/// A seeding is attempted 5 times, each attempt waiting twice as long as the
-/// one before, from about 3 s.
+/// A seeding Sync is retried by the direct retry policy: each attempt waits twice as long
+/// as the one before, from about 0.5 s, and the next one goes out right away.
 #[test]
 fn seeding_backs_off() {
     let mut sim = Sim::new();
@@ -1361,29 +1399,31 @@ fn seeding_backs_off() {
     // only the root 2 syncs at the new contact
     sim.knows(2, &[1]);
     let mut attempts = vec![(sim.sent_by(2) - sent, Duration::ZERO)];
-    for _ in 0..300 {
-        sim.advance(Duration::from_millis(500));
+    for _ in 0..1000 {
+        sim.advance(Duration::from_millis(100));
         if sim.sent_by(2) - sent > attempts.len() {
             attempts.push((sim.sent_by(2) - sent, sim.now - start));
         }
     }
     let times: Vec<Duration> = attempts.iter().map(|(_, at)| *at).collect();
-    assert_eq!(attempts.len(), 5, "{times:?}");
+    let policy = config.direct_retry;
+    assert_eq!(attempts.len() as u32, policy.retries + 1, "{times:?}");
+    let step = Duration::from_millis(100);
     for (i, pair) in times.windows(2).enumerate() {
-        let backoff = Duration::from_secs(3) * 2u32.pow(i as u32);
+        let backoff = policy.first_wait * 2u32.pow(i as u32);
         let gap = pair[1] - pair[0];
-        // ±50 % jitter, the steps of the clock and a small churn delay
+        // ±50 % jitter and the steps of the clock; no churn delay in the retries
         assert!(
-            gap >= backoff / 2 && gap <= backoff * 3 / 2 + Duration::from_secs(1),
+            gap + step >= backoff / 2 && gap <= backoff * 3 / 2 + step,
             "{times:?}"
         );
     }
 }
 
-/// A new contact whose DHT module comes up half a minute late still gets the proactive
-/// sync.
+/// A new contact whose DHT module comes up after the first retries of the seeding
+/// still gets the proactive sync from a later retry.
 #[test]
-fn seeding_reaches_a_contact_up_after_half_a_minute() {
+fn seeding_reaches_a_contact_up_late() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
@@ -1399,10 +1439,11 @@ fn seeding_reaches_a_contact_up_after_half_a_minute() {
     for id in 2..=5 {
         sim.knows(id, &[1]);
     }
-    sim.advance(Duration::from_secs(30));
+    // the last retry goes out after at least half of 0.5 + 1 + 2 + 4 + 8 s
+    sim.advance(Duration::from_secs(7));
     sim.set_down(1, false);
     assert!(!sim.holds(1, KEY));
-    sim.advance(Duration::from_secs(70));
+    sim.advance(Duration::from_secs(60));
     assert!(sim.holds(1, KEY));
 }
 

@@ -9,7 +9,6 @@ use std::{
 use super::{
     Dht,
     Purpose,
-    config::PULL_ATTEMPTS,
 };
 use crate::{
     key::KeyId,
@@ -183,10 +182,7 @@ impl Dht {
             needed,
             acknowledge,
         };
-        if let Err(e) =
-            self.transport
-                .request(from.address, request, PULL_ATTEMPTS, purpose, self.now)
-        {
+        if let Err(e) = self.request_direct(from.address, request, purpose) {
             tracing::debug!(to = %from.address, %key, error = %e, "Pull failed");
         }
     }

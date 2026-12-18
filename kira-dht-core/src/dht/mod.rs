@@ -7,7 +7,7 @@
 //! * `publication`: routing by key, acceptance at the root and replication
 //!   (Sections 9 to 11);
 //! * `sync`: the sync exchange between holders (Section 12.1);
-//! * `acked_sync`: syncs repeated until acknowledged, of seedings and handovers;
+//! * `acked_sync`: syncs retried until acknowledged, of seedings and handovers;
 //! * `seeding`, `forwarding`, `re_replication`: keeping entries at their replicas
 //!   (Sections 12.2 to 12.4);
 //! * `holding`: the holding state of entries, draining and handover (Sections 5.2
@@ -19,18 +19,20 @@
 //!
 //! The tasks of Section 16 and where they run. Reactive tasks run while their input is
 //! handled; delayed ones wait in `scheduled` for a jittered delay plus the churn delay;
-//! periodic ones run on jittered timers in [Dht::handle_timeout].
+//! periodic ones run on jittered timers in [Dht::handle_timeout]. The transport retries
+//! requests by [Config::key_routed_retry] (`request_key_routed`) or [Config::direct_retry]
+//! (`request_direct`), Section 9.
 //!
 //! | Task | Kind | Entry point |
 //! |---|---|---|
 //! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root` |
-//! | Replication | reactive | `replicate`; received by `replicated` |
+//! | Replication | delayed | `Scheduled::Replicate`, `replicate`; received by `replicated` |
 //! | Merge, pull, acknowledge | reactive | `synced`, `pulled`, `pull_done` |
 //! | Seeding | delayed | `seed`, `Scheduled::Seed` |
 //! | Forwarding | delayed | `forward_received`, `Scheduled::Forward` |
 //! | Start draining, handover | reactive; sync delayed | `reestablish`, `Scheduled::Handover` |
 //! | Confirm, end draining | reactive | `confirmed`, `reestablish` |
-//! | Retry seeding / handover | reactive | `sync_attempt_done` |
+//! | Retry `Publish` / `Fetch`, acknowledged `Sync` / `Pull` | reactive | `Transport::handle_timeout` |
 //! | Publish of the application | reactive | `application`, then the data owner's `Op` |
 //! | Refresh | periodic | `keep_alive` |
 //! | Re-replication, fallback | periodic | `re_replicate` |
@@ -66,7 +68,10 @@ use std::{
 };
 
 use acked_sync::AckedSync;
-pub use config::Config;
+pub use config::{
+    Config,
+    RetryPolicy,
+};
 use holding::Holding;
 use kira_r2kad::domain::NodeId;
 use rand::{
@@ -187,10 +192,17 @@ enum Purpose {
     Sync(AckedSync),
 }
 
-/// A task triggered by an event that waits for its time: a jittered delay plus the churn
-/// delay.
+/// A reactive direct message held back before its first send: a jittered delay plus the
+/// churn delay, so that it doesn't cascade while the network converges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scheduled {
+    /// The replication of a write or delete the root accepted at `accepted`.
+    Replicate {
+        request: PublishReq,
+        accepted: Instant,
+    },
+    /// The replication of a refresh of the `units` of `key` the root accepted.
+    ReplicateRefresh { key: KeyId, units: Units },
     /// Seeding `key` at the new contact `to`.
     Seed { to: Ipv6Addr, key: KeyId },
     /// The first handover of the draining entry `key`, unless it restarted after
@@ -330,7 +342,7 @@ impl Dht {
     /// `seed` seeds the randomness of the core, e.g. nonces and jitter.
     pub fn new(config: Config, secret: Secret, seed: u64, now: Instant) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
-        let transport = Transport::new(config.rpc_timeout, rng.random());
+        let transport = Transport::new(rng.random());
         let next_collect = now + jitter(&mut rng, config.collect_interval);
         // entries are synced at most once per interval, so check more often
         let next_re_replication = now + jitter(&mut rng, config.restore_interval / 2);
@@ -496,6 +508,16 @@ impl Dht {
     /// Runs a scheduled task.
     fn run_scheduled(&mut self, task: Scheduled) {
         match task {
+            Scheduled::Replicate { request, accepted } => {
+                // the granted lifetime runs from the acceptance
+                let waited = self.now.saturating_duration_since(accepted);
+                let lifetime = Duration::from(request.lifetime).saturating_sub(waited);
+                self.replicate(PublishReq {
+                    lifetime: lifetime.into(),
+                    ..request
+                });
+            }
+            Scheduled::ReplicateRefresh { key, units } => self.replicate_refresh(key, units),
             Scheduled::Seed { to, key } => self.run_seed(to, key),
             Scheduled::Forward { key, units, from } => self.forward(key, &units, &from),
             Scheduled::Handover { key, generation } => self.run_handover(key, generation),
@@ -555,6 +577,33 @@ impl Dht {
                 self.respond_to(to, nonce, response);
             }
         }
+    }
+
+    /// Sends a request routed by key, retrying by [Config::key_routed_retry].
+    ///
+    /// Repeating is safe: the root accepts the same revision and value again, and answers
+    /// a repeated delete with `Outdated`, which is retried with a revision above the root's.
+    fn request_key_routed(
+        &mut self,
+        to: Ipv6Addr,
+        request: rpc::Request,
+        purpose: Purpose,
+    ) -> Result<(), RpcFailure> {
+        let policy = self.config.key_routed_retry;
+        self.transport
+            .request(to, request, policy, purpose, self.now)
+    }
+
+    /// Sends a request to another holder, retrying by [Config::direct_retry].
+    fn request_direct(
+        &mut self,
+        to: Ipv6Addr,
+        request: rpc::Request,
+        purpose: Purpose,
+    ) -> Result<(), RpcFailure> {
+        let policy = self.config.direct_retry;
+        self.transport
+            .request(to, request, policy, purpose, self.now)
     }
 
     /// Answers a key-based routed request here or forwards it to the next hop; the
