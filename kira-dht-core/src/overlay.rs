@@ -12,7 +12,10 @@ use std::{
     net::Ipv6Addr,
 };
 
-use kira_r2kad::domain::NodeId;
+use kira_r2kad::domain::{
+    Ipv6Prefix16,
+    NodeId,
+};
 
 /// This node as reported by kirad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +24,20 @@ pub struct Node {
     pub id: NodeId,
     /// IPv6 address of this node.
     pub address: Ipv6Addr,
+    /// Prefix of the KeyIPs if the fast forwarding tier of this node routes them
+    /// (key-based routing); [`None`] otherwise.
+    pub key_ip_prefix: Option<Ipv6Prefix16>,
+}
+
+impl Node {
+    /// The KeyIP of `key`, routed to the node closest to it, if this node supports
+    /// key-based routing.
+    pub fn key_ip(&self, key: &NodeId) -> Option<Ipv6Addr> {
+        const KEY_BITS: u32 = Ipv6Addr::BITS - Ipv6Prefix16::LENGTH as u32;
+        self.key_ip_prefix.map(|prefix| {
+            Ipv6Addr::from_bits((u128::from(prefix.bits()) << KEY_BITS) | u128::from(*key))
+        })
+    }
 }
 
 /// An overlay contact of the routing table of kirad.
@@ -57,25 +74,34 @@ pub fn distance(id: &NodeId, key: &NodeId) -> u128 {
     u128::from(*id ^ *key)
 }
 
-/// The valid contacts of this node.
-#[derive(Debug, Clone)]
+/// The view of the overlay of this node: itself and its valid contacts
+/// (docs/dht-proto.md, Section 5.3).
+///
+/// Without a connection to kirad the view is empty: this node is root of every key.
+#[derive(Debug, Clone, Default)]
 pub struct Overlay {
-    local: Node,
+    /// [`None`] while not connected to kirad.
+    local: Option<Node>,
     contacts: BTreeMap<NodeId, Contact>,
 }
 
 impl Overlay {
-    /// The overlay of `local` without contacts.
+    /// The view of `local` without contacts.
     pub fn new(local: Node) -> Self {
         Self {
-            local,
+            local: Some(local),
             contacts: BTreeMap::new(),
         }
     }
 
-    /// This node.
-    pub fn local(&self) -> &Node {
-        &self.local
+    /// The empty view of a node not connected to kirad.
+    pub fn disconnected() -> Self {
+        Self::default()
+    }
+
+    /// This node; [`None`] while not connected to kirad.
+    pub fn local(&self) -> Option<&Node> {
+        self.local.as_ref()
     }
 
     /// Applies a contact notification
@@ -93,7 +119,8 @@ impl Overlay {
                 new.valid.then_some(new)
             }
         };
-        let contact = added.filter(|contact| contact.id != self.local.id)?;
+        let local = self.local.as_ref()?;
+        let contact = added.filter(|contact| contact.id != local.id)?;
         let id = contact.id;
         let new = self.contacts.insert(id, contact).is_none();
         new.then(|| &self.contacts[&id])
@@ -125,7 +152,7 @@ impl Overlay {
     ///
     /// [`None`] if the local node is root node.
     pub fn next_hop(&self, key: &NodeId) -> Option<&Contact> {
-        let local = distance(&self.local.id, key);
+        let local = distance(&self.local.as_ref()?.id, key);
         self.contacts
             .values()
             .filter(|contact| distance(&contact.id, key) < local)
@@ -142,7 +169,10 @@ impl Overlay {
     /// Neither this node nor any valid contact is closer to `key` than `sender`.
     pub fn is_authoritative(&self, key: &NodeId, sender: &NodeId) -> bool {
         let limit = distance(sender, key);
-        distance(&self.local.id, key) > limit && self.closer_than(key, sender) == 0
+        self.local
+            .as_ref()
+            .is_some_and(|local| distance(&local.id, key) > limit)
+            && self.closer_than(key, sender) == 0
     }
 
     /// Whether this node is a replica of `key`.
@@ -156,12 +186,16 @@ impl Overlay {
     pub fn is_replica(&self, key: &NodeId, k: usize) -> bool {
         match self.next_hop(key) {
             None => true,
-            Some(closest) => self.closer_than(&self.local.id, &closest.id) < k,
+            // a next hop requires a local node
+            Some(closest) => self
+                .local
+                .as_ref()
+                .is_some_and(|local| self.closer_than(&local.id, &closest.id) < k),
         }
     }
 
     /// The `k` closest contacts to `key`, closest first: the nodes a replica syncs an
-    /// entry at (DHT-14).
+    /// entry at.
     ///
     /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).
     pub fn other_replicas(&self, key: &NodeId, k: usize) -> Vec<&Contact> {
@@ -169,18 +203,6 @@ impl Overlay {
             return Vec::new();
         }
         self.closest(key, k)
-    }
-
-    /// The contacts closer to `key` than this node and the `k` closest contacts to `key`,
-    /// closest first: the nodes a replica forwards received elements to (DHT-22).
-    ///
-    /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).
-    pub fn forward_targets(&self, key: &NodeId, k: usize) -> Vec<&Contact> {
-        if !self.is_replica(key, k) {
-            return Vec::new();
-        }
-        let closer = self.closer_than(key, &self.local.id);
-        self.closest(key, closer.max(k))
     }
 }
 
@@ -192,6 +214,7 @@ mod tests {
         Node {
             id: NodeId::from(id),
             address: Ipv6Addr::from_bits(id),
+            key_ip_prefix: None,
         }
     }
 

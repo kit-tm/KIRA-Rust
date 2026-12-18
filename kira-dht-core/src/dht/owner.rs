@@ -1,4 +1,5 @@
-//! The application operations and the behaviour of the data owner.
+//! The data owner (docs/dht-proto.md, Sections 5.1 and 10): the application's operations
+//! on a key, its revisions and the elements it keeps alive.
 //!
 //! Operations on the same key take effect one after another in call order
 //! ([Operations]). The running one is an explicit state machine ([Op]): it says which
@@ -25,6 +26,7 @@ use super::{
     KeyRouted,
     Purpose,
     Routed,
+    application::unexpected,
 };
 use crate::{
     api::{
@@ -32,7 +34,6 @@ use crate::{
         Delete,
         Error,
         Get,
-        LocalEntry,
         Metadata,
         Put,
         Request,
@@ -56,8 +57,7 @@ use crate::{
         RpcError,
         WireOption,
     },
-    store::StoreMode,
-    transport::RpcFailure,
+    store::PublishMode,
     util::jitter,
 };
 
@@ -68,7 +68,7 @@ pub(super) struct Owned {
     ///
     /// A revision is unknown after a restart.
     revisions: BTreeMap<KeyId, u64>,
-    /// Elements to keep alive (DHT-20).
+    /// Elements to keep alive.
     keep_alive: BTreeMap<(KeyId, Option<Selector>), KeepAlive>,
 }
 
@@ -76,8 +76,9 @@ pub(super) struct Owned {
 #[derive(Debug, Clone)]
 struct KeepAlive {
     entry_type: EntryType,
-    /// Stored again if the root lost the entry.
-    value: Vec<u8>,
+    /// Stored again if the root lost the entry: the value, or [`None`] for a tombstone,
+    /// which keeps the element deleted.
+    value: Option<Vec<u8>>,
     /// Requested lifetime.
     lifetime: Duration,
     /// Time of the next refresh.
@@ -121,13 +122,17 @@ enum Op {
         put: Put,
         /// Requested lifetime.
         lifetime: Duration,
-        store: StoreOwned,
+        store: Publishing,
     },
     /// Stores the tombstone.
     Delete {
         id: RequestId,
         selector: Option<Selector>,
-        store: StoreOwned,
+        entry_type: EntryType,
+        /// Requested lifetime of the tombstone.
+        lifetime: Duration,
+        keep_alive: bool,
+        store: Publishing,
     },
     /// Refreshes an element kept alive, or stores it again.
     Refresh {
@@ -135,7 +140,7 @@ enum Op {
         kept: KeepAlive,
         /// Whether the element is being stored again as the root lost it.
         rewriting: bool,
-        store: StoreOwned,
+        store: Publishing,
     },
 }
 
@@ -148,26 +153,26 @@ enum Flow {
     Done,
 }
 
-/// A Store, Delete or Refresh of this node's entry at the root (RPC-5).
+/// A Write, Delete or Refresh of this node's entry at the root.
 ///
-/// Writes and deletes use the next revision (DHT-19): if this node doesn't know the
+/// Writes and deletes use the next revision: if this node doesn't know the
 /// last one, e.g. after a restart, it learns it with a Stat first. A root holding a
 /// newer revision with this node's token (`Outdated`) means this node forgot it, so
 /// the request is repeated once with a revision above the root's.
 #[derive(Debug)]
-struct StoreOwned {
+struct Publishing {
     entry_type: EntryType,
     selector: Option<Selector>,
-    mode: StoreMode,
+    mode: PublishMode,
     lifetime: Duration,
-    phase: StorePhase,
+    phase: PublishPhase,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum StorePhase {
+enum PublishPhase {
     /// Waits for the Stat telling the last revision.
     LearningRevision,
-    /// Waits for the response to the Store with `revision`.
+    /// Waits for the response to the Publish with `revision`.
     Storing {
         revision: u64,
         /// The revision was taken from an `Outdated` response.
@@ -175,9 +180,9 @@ enum StorePhase {
     },
 }
 
-/// How a [StoreOwned] continues.
+/// How a [Publishing] continues.
 #[derive(Debug)]
-enum StoreStep {
+enum PublishStep {
     /// Send this request towards the key.
     Send(KeyRouted),
     /// The root's answer.
@@ -185,17 +190,9 @@ enum StoreStep {
 }
 
 impl Dht {
-    /// Starts an application operation.
-    ///
-    /// Operations on the same key take effect in call order.
-    pub(super) fn application(&mut self, id: RequestId, request: Request) {
-        match request.key() {
-            Some(key) => self.enqueue(key, Operation::Application(id, request)),
-            None => {
-                let entries = self.dump_local();
-                self.respond(id, Ok(Answer::DumpLocal(entries)));
-            }
-        }
+    /// Starts the application operation `id` on `key` once the earlier ones on it are done.
+    pub(super) fn start(&mut self, key: KeyId, id: RequestId, request: Request) {
+        self.enqueue(key, Operation::Application(id, request));
     }
 
     /// Queues an operation on `key` behind the earlier ones.
@@ -261,13 +258,8 @@ impl Dht {
             let result = match self.routed(request) {
                 Routed::Answer(response) => Ok(response),
                 Routed::Forward(next_hop, request) => {
-                    match self.transport.request(
-                        next_hop,
-                        request.into(),
-                        1,
-                        Purpose::Operation(key),
-                        self.now,
-                    ) {
+                    match self.request_key_routed(next_hop, request.into(), Purpose::Operation(key))
+                    {
                         Ok(()) => {
                             let queue = self.operations.0.get_mut(&key).expect("running");
                             assert!(queue.running.is_none(), "no pending request of key"); // requests per key are serialized
@@ -285,11 +277,11 @@ impl Dht {
     /// Answers a request of this node here or tells where to send it towards its key.
     ///
     /// Without kirad or valid contacts, this node is the root of every key: it stores and
-    /// answers its operations itself. Once contacts appear, seeding (DHT-13)
-    /// moves the entries to their roots (DHT-21).
+    /// answers its operations itself. Once contacts appear, seeding
+    /// moves the entries to their roots.
     fn routed(&mut self, request: KeyRouted) -> Routed {
-        // `route` would drop the request without kirad
-        if self.overlay.is_none() {
+        // `route` warns about RPCs it answers without kirad
+        if self.overlay.local().is_none() {
             Routed::Answer(self.answer_at_root(request))
         } else {
             self.route(request)
@@ -324,18 +316,14 @@ impl Dht {
                 let request = self.fetch_request(key, entry_type, selector, FetchMode::Stat(owner));
                 return Some((Op::Stat(id), Flow::Send(request)));
             }
-            // APP-OP-1: stores the value at the root; answers the granted lifetime.
+            // Stores the value at the root; answers the granted lifetime.
             Operation::Application(id, Request::Put(put)) => {
-                if put.value.len() > self.config.max_value_size {
-                    self.respond(id, Err(Error::TooLarge));
-                    return None;
-                }
                 let lifetime = put.lifetime.unwrap_or(self.config.default_lifetime);
-                let (store, step) = self.store_owned(
+                let (store, step) = self.publish_owned(
                     key,
                     put.entry_type,
                     put.selector.clone(),
-                    StoreMode::Write(put.value.clone()),
+                    PublishMode::Write(put.value.clone()),
                     lifetime,
                 );
                 let op = Op::Put {
@@ -346,34 +334,40 @@ impl Dht {
                 };
                 (op, step)
             }
-            // APP-OP-4: replaces the element or entry with a tombstone at the root;
+            // Replaces the element or entry with a tombstone at the root;
             // answers the remaining lifetime of the tombstone.
             Operation::Application(
                 id,
                 Request::Delete(Delete {
                     entry_type,
                     selector,
+                    lifetime,
+                    keep_alive,
                     ..
                 }),
             ) => {
-                let (store, step) = self.store_owned(
+                let lifetime = lifetime.unwrap_or(self.config.default_lifetime);
+                let (store, step) = self.publish_owned(
                     key,
                     entry_type,
                     selector.clone(),
-                    StoreMode::Delete,
-                    Duration::ZERO,
+                    PublishMode::Delete,
+                    lifetime,
                 );
                 (
                     Op::Delete {
                         id,
                         selector,
+                        entry_type,
+                        lifetime,
+                        keep_alive,
                         store,
                     },
                     step,
                 )
             }
             Operation::Application(_, Request::DumpLocal) => unreachable!("not queued"),
-            // DHT-20: if the root lost the element, it's stored again.
+            // If the root lost the element, it's stored again.
             Operation::Refresh(selector) => {
                 let Some(kept) = self.owned.keep_alive.get(&(key, selector.clone())).cloned()
                 else {
@@ -385,11 +379,11 @@ impl Dht {
                     EntryType::Dictionary => selector.clone(),
                     EntryType::Single | EntryType::Array => None,
                 };
-                let (store, step) = self.store_owned(
+                let (store, step) = self.publish_owned(
                     key,
                     kept.entry_type,
                     unit,
-                    StoreMode::Refresh,
+                    PublishMode::Refresh,
                     kept.lifetime,
                 );
                 let op = Op::Refresh {
@@ -401,14 +395,14 @@ impl Dht {
                 (op, step)
             }
         };
-        let flow = self.store_step(key, &mut op, step);
+        let flow = self.publish_step(key, &mut op, step);
         Some((op, flow))
     }
 
     /// Continues `op` with the response to its request.
     fn resume(&mut self, key: KeyId, op: &mut Op, result: Result<Response, Error>) -> Flow {
         let step = match op {
-            // APP-OP-2: the values of the first holder on the path or the root.
+            // The values of the first holder on the path or the root.
             Op::Get(id) => {
                 let response = result.and_then(|body| match body {
                     Response::Values(values) => Ok(Answer::Get(Entry {
@@ -430,7 +424,7 @@ impl Dht {
                 self.respond(*id, response);
                 return Flow::Done;
             }
-            // APP-OP-3: the metadata of the first holder on the path or the root.
+            // The metadata of the first holder on the path or the root.
             Op::Stat(id) => {
                 let response = result.and_then(|body| match body {
                     Response::Stat(stat) => Ok(Answer::Stat(Metadata {
@@ -450,18 +444,18 @@ impl Dht {
                 return Flow::Done;
             }
             Op::Put { store, .. } | Op::Delete { store, .. } | Op::Refresh { store, .. } => {
-                self.store_resume(key, store, result)
+                self.publish_resume(key, store, result)
             }
         };
-        self.store_step(key, op, step)
+        self.publish_step(key, op, step)
     }
 
-    /// Continues a storing `op` after a step of its [StoreOwned].
-    fn store_step(&mut self, key: KeyId, op: &mut Op, mut step: StoreStep) -> Flow {
+    /// Continues a publishing `op` after a step of its [Publishing].
+    fn publish_step(&mut self, key: KeyId, op: &mut Op, mut step: PublishStep) -> Flow {
         loop {
             let result = match step {
-                StoreStep::Send(request) => return Flow::Send(request),
-                StoreStep::Done(result) => result,
+                PublishStep::Send(request) => return Flow::Send(request),
+                PublishStep::Done(result) => result,
             };
             if let Op::Refresh {
                 selector,
@@ -472,15 +466,14 @@ impl Dht {
                 && result == Err(Error::NotFound)
                 && !*rewriting
             {
-                tracing::info!(%key, "Storing the entry kept alive again");
+                tracing::info!(%key, "Storing the element kept alive again");
                 *rewriting = true;
-                let (rewrite, next) = self.store_owned(
-                    key,
-                    kept.entry_type,
-                    selector.clone(),
-                    StoreMode::Write(kept.value.clone()),
-                    kept.lifetime,
-                );
+                let mode = match &kept.value {
+                    Some(value) => PublishMode::Write(value.clone()),
+                    None => PublishMode::Delete,
+                };
+                let (rewrite, next) =
+                    self.publish_owned(key, kept.entry_type, selector.clone(), mode, kept.lifetime);
                 *store = rewrite;
                 step = next;
                 continue;
@@ -502,7 +495,7 @@ impl Dht {
                     if put.keep_alive {
                         let kept = KeepAlive {
                             entry_type: put.entry_type,
-                            value: put.value.clone(),
+                            value: Some(put.value.clone()),
                             lifetime: *lifetime,
                             due: self.next_refresh(granted),
                             refreshing: false,
@@ -515,18 +508,36 @@ impl Dht {
                 });
                 self.respond(*id, response);
             }
-            Op::Delete { id, selector, .. } => {
+            Op::Delete {
+                id,
+                selector,
+                entry_type,
+                lifetime,
+                keep_alive,
+                ..
+            } => {
                 let response = result.map(|stored| {
+                    let remaining = stored.lifetime.into();
                     // stop keeping the deleted elements alive
                     self.owned.keep_alive.retain(|(kept, kept_selector), _| {
                         *kept != key || (selector.is_some() && kept_selector != selector)
                     });
-                    Answer::Delete(stored.lifetime.into())
+                    if *keep_alive {
+                        let kept = KeepAlive {
+                            entry_type: *entry_type,
+                            value: None,
+                            lifetime: *lifetime,
+                            due: self.next_refresh(remaining),
+                            refreshing: false,
+                        };
+                        self.owned.keep_alive.insert((key, selector.clone()), kept);
+                    }
+                    Answer::Delete(remaining)
                 });
                 self.respond(*id, response);
             }
-            // If the root answers `Conflict` or `PermissionDenied`, refreshing stops
-            // (APP-3); other failures are retried soon.
+            // If the root answers `Conflict` or `PermissionDenied`, refreshing stops;
+            // other failures are retried soon.
             Op::Refresh { selector, .. } => {
                 let element = (key, selector.clone());
                 if !self.owned.keep_alive.contains_key(&element) {
@@ -535,14 +546,16 @@ impl Dht {
                 let due = match result {
                     Ok(response) => self.next_refresh(response.lifetime.into()),
                     Err(e @ (Error::Conflict | Error::PermissionDenied)) => {
-                        // TODO: report to the application (APP-3)
+                        // TODO: report to the application
                         tracing::warn!(%key, error = %e, "The root rejected the refresh, stopping keep-alive");
                         self.owned.keep_alive.remove(&element);
                         return;
                     }
                     Err(e) => {
                         tracing::debug!(%key, error = %e, "Refresh failed, retrying");
-                        self.now + jitter(&mut self.rng, self.config.rpc_timeout * 6)
+                        // all retries of the refresh failed: try again after the longest wait
+                        let wait = self.config.key_routed_retry.last_wait();
+                        self.now + jitter(&mut self.rng, wait)
                     }
                 };
                 let current = self.owned.keep_alive.get_mut(&element).expect("checked");
@@ -554,98 +567,98 @@ impl Dht {
     }
 
     /// Starts storing `mode` at the root of `key`.
-    fn store_owned(
+    fn publish_owned(
         &self,
         key: KeyId,
         entry_type: EntryType,
         selector: Option<Selector>,
-        mode: StoreMode,
+        mode: PublishMode,
         lifetime: Duration,
-    ) -> (StoreOwned, StoreStep) {
-        let mut store = StoreOwned {
+    ) -> (Publishing, PublishStep) {
+        let mut store = Publishing {
             entry_type,
             selector,
             mode,
             lifetime,
-            phase: StorePhase::LearningRevision,
+            phase: PublishPhase::LearningRevision,
         };
         let step = match self.owned.revisions.get(&key) {
-            Some(&known) => self.store_revision(key, &mut store, known),
+            Some(&known) => self.publish_revision(key, &mut store, known),
             None => {
                 let owner = self.secret.token(&key).fingerprint();
-                StoreStep::Send(self.fetch_request(key, None, None, FetchMode::Stat(owner)))
+                PublishStep::Send(self.fetch_request(key, None, None, FetchMode::Stat(owner)))
             }
         };
         (store, step)
     }
 
     /// Sends the Store following the last revision `known`.
-    fn store_revision(&self, key: KeyId, store: &mut StoreOwned, known: u64) -> StoreStep {
-        let revision = if store.mode == StoreMode::Refresh {
+    fn publish_revision(&self, key: KeyId, store: &mut Publishing, known: u64) -> PublishStep {
+        let revision = if store.mode == PublishMode::Refresh {
             known
         } else {
-            // revisions never wrap (DHT-10)
+            // revisions never wrap
             match known.checked_add(1) {
                 Some(revision) => revision,
-                None => return StoreStep::Done(Err(Error::Conflict)),
+                None => return PublishStep::Done(Err(Error::Conflict)),
             }
         };
-        store.phase = StorePhase::Storing {
+        store.phase = PublishPhase::Storing {
             revision,
             resynced: false,
         };
-        StoreStep::Send(self.store_request(key, store, revision))
+        PublishStep::Send(self.publish_request(key, store, revision))
     }
 
     /// Continues storing with the response to the last request.
-    fn store_resume(
+    fn publish_resume(
         &mut self,
         key: KeyId,
-        store: &mut StoreOwned,
+        store: &mut Publishing,
         result: Result<Response, Error>,
-    ) -> StoreStep {
+    ) -> PublishStep {
         match store.phase {
             // the last revision of this node's entry `key`; 0 if there's no entry
-            StorePhase::LearningRevision => {
+            PublishPhase::LearningRevision => {
                 let revision = match result {
                     Ok(Response::Stat(stat)) => stat.revision,
                     Ok(Response::Error(RpcError::NotFound)) => 0,
-                    Ok(Response::Error(e)) => return StoreStep::Done(Err(e.into())),
-                    Ok(other) => return StoreStep::Done(Err(unexpected(other))),
-                    Err(e) => return StoreStep::Done(Err(e)),
+                    Ok(Response::Error(e)) => return PublishStep::Done(Err(e.into())),
+                    Ok(other) => return PublishStep::Done(Err(unexpected(other))),
+                    Err(e) => return PublishStep::Done(Err(e)),
                 };
                 let known = self.owned.revisions.entry(key).or_insert(revision);
                 *known = (*known).max(revision);
                 let known = *known;
-                self.store_revision(key, store, known)
+                self.publish_revision(key, store, known)
             }
-            StorePhase::Storing { revision, resynced } => match result {
+            PublishPhase::Storing { revision, resynced } => match result {
                 Ok(Response::Published(response)) => {
                     self.owned.revisions.insert(key, revision);
-                    StoreStep::Done(Ok(response))
+                    PublishStep::Done(Ok(response))
                 }
                 Ok(Response::Error(RpcError::Outdated { revision: stored }))
-                    if !resynced && store.mode != StoreMode::Refresh =>
+                    if !resynced && store.mode != PublishMode::Refresh =>
                 {
                     tracing::debug!(%key, revision, stored, "Resyncing the revision");
                     let Some(revision) = stored.checked_add(1) else {
-                        return StoreStep::Done(Err(Error::Conflict));
+                        return PublishStep::Done(Err(Error::Conflict));
                     };
-                    store.phase = StorePhase::Storing {
+                    store.phase = PublishPhase::Storing {
                         revision,
                         resynced: true,
                     };
-                    StoreStep::Send(self.store_request(key, store, revision))
+                    PublishStep::Send(self.publish_request(key, store, revision))
                 }
-                Ok(Response::Error(e)) => StoreStep::Done(Err(e.into())),
-                Ok(other) => StoreStep::Done(Err(unexpected(other))),
-                Err(e) => StoreStep::Done(Err(e)),
+                Ok(Response::Error(e)) => PublishStep::Done(Err(e.into())),
+                Ok(other) => PublishStep::Done(Err(unexpected(other))),
+                Err(e) => PublishStep::Done(Err(e)),
             },
         }
     }
 
     /// A Store of this node's entry `key` with `revision`.
-    fn store_request(&self, key: KeyId, store: &StoreOwned, revision: u64) -> KeyRouted {
+    fn publish_request(&self, key: KeyId, store: &Publishing, revision: u64) -> KeyRouted {
         KeyRouted::Publish(PublishReq {
             origin: self.own_origin(),
             hops: 0,
@@ -678,7 +691,7 @@ impl Dht {
     }
 
     /// Time of the next refresh of an element with the granted lifetime: every keep-alive
-    /// interval with jitter, but never later than half the granted lifetime (DHT-20).
+    /// interval with jitter, but never later than half the granted lifetime.
     fn next_refresh(&mut self, granted: Duration) -> Instant {
         self.now + jitter(&mut self.rng, self.config.keepalive_interval).min(granted / 2)
     }
@@ -711,20 +724,6 @@ impl Dht {
         }
     }
 
-    /// APP-7: the locally stored entries.
-    fn dump_local(&self) -> Vec<LocalEntry> {
-        let now = self.now;
-        self.store
-            .entries(now)
-            .map(|(key, entry)| LocalEntry {
-                key: *key,
-                entry_type: entry.entry_type(),
-                role: self.role(key),
-                elements: self.store.local_elements(key, now),
-            })
-            .collect()
-    }
-
     /// This node as origin of its requests.
     ///
     /// Without kirad, the origin is unknown. Then this node answers its requests itself
@@ -734,33 +733,5 @@ impl Dht {
             id: NodeId::UNDEFINED,
             address: Ipv6Addr::UNSPECIFIED,
         })
-    }
-}
-
-fn unexpected(response: Response) -> Error {
-    tracing::warn!(?response, "Unexpected response");
-    Error::Timeout
-}
-
-impl From<RpcError> for Error {
-    fn from(e: RpcError) -> Self {
-        match e {
-            RpcError::Unsupported => Self::Unsupported,
-            RpcError::Token => Self::PermissionDenied,
-            RpcError::Outdated { .. } => Self::Conflict,
-            RpcError::NotFound => Self::NotFound,
-            RpcError::TooLarge => Self::TooLarge,
-            RpcError::Invalid => Self::invalid_argument("selector"),
-            RpcError::HopLimit => Self::Timeout,
-        }
-    }
-}
-
-impl From<RpcFailure> for Error {
-    fn from(e: RpcFailure) -> Self {
-        match e {
-            RpcFailure::Timeout => Self::Timeout,
-            RpcFailure::TooLarge => Self::TooLarge,
-        }
     }
 }

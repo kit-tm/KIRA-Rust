@@ -65,9 +65,6 @@ pub enum Error {
     /// No answer in time.
     #[display("no answer in time")]
     Timeout,
-    /// The operation is not implemented.
-    #[display("not implemented")]
-    NotImplemented,
 }
 
 impl Error {
@@ -94,7 +91,7 @@ pub struct Metadata {
     pub lifetime: Duration,
     /// Metadata of the selected element.
     ///
-    /// Only for dictionaries with a selector.
+    /// Only with a selector; the elements of an Array share the metadata of the entry.
     pub element: Option<ElementStat>,
 }
 
@@ -118,14 +115,13 @@ pub enum Role {
     Root,
     /// One of the replicas of the key.
     Replica,
-    /// Was root of the key; holds the entry until the new root confirmed that it holds
-    /// it (DHT-24).
+    /// Neither root nor replica of the key; holds the entry until the closest node it
+    /// knows confirmed that it holds it.
     Draining,
-    /// No longer a replica of the key.
+    /// Neither root nor replica of the key, and the closest node it knows confirmed that
+    /// it holds the entry.
     ///
     /// Deleted by the next periodic collect; until then never synced or used to answer
-    /// a Fetch or Stat (DHT-17).
+    /// a Fetch or Stat.
     Dislodged,
-    /// Cached the entry (OFR-4).
-    Cache,
 }

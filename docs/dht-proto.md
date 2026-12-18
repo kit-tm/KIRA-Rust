@@ -39,7 +39,7 @@ Design decisions are recorded as architectural decision records ([MADR]) in [`ad
 10. [Publication](#10-publication)
 11. [Replication by the Root](#11-replication-by-the-root)
 12. [Synchronization](#12-synchronization)
-13. [Draining and Transfer](#13-draining-and-transfer)
+13. [Draining and Handover](#13-draining-and-handover)
 14. [Merging](#14-merging)
 15. [Expiry and Dislodgement](#15-expiry-and-dislodgement)
 16. [Tasks](#16-tasks)
@@ -63,8 +63,8 @@ maintenance, with two deviations:
 * **Root-driven replication** ([ADR-0002](adr/0002-root-driven-replication.md)): the data owner
   only talks to the root; the root validates every change and pushes it to the replicas. The root
   is the single point of order per key, which makes conflict resolution trivial.
-* **No loss on hand-over**: a node only drops an entry it should no longer hold after a closer node
-  confirmed that it holds the entry ([Section 13](#13-draining-and-transfer)).
+* **No loss on handover**: a node only drops an entry it is neither root nor replica of after a
+  closer node confirmed that it holds the entry ([Section 13](#13-draining-and-handover)).
 
 # 2. Terminology
 
@@ -119,15 +119,16 @@ Synchronization (sync)
 : Replicas and other holders of an entry exchanging its state, to repair what churn and loss
   break ([Section 12](#12-synchronization)). A **digest** describes the units of an entry without
   their values; the receiver **pulls** the values it lacks. Synchronization comes in four forms:
-  * **seeding**: the root gives an entry to a contact that appeared among the replicas;
+  * **seeding**: the root gives an entry to a contact that appeared among the replicas, also to a
+    contact closer than itself, the new root;
   * **forwarding**: a holder passes an entry it received on towards the root;
   * **re-replication**: replicas periodically exchange digests of their entries;
-  * **transfer**: a holder that should no longer hold an entry passes it to a closer node,
-    see draining.
+  * **handover**: a node that is neither root nor replica of an entry passes it to its closest
+    contact to the key, see draining.
 
 Draining
-: The state of an entry that a node keeps until a closer node confirmed that it holds the entry
-  ([Section 13](#13-draining-and-transfer)).
+: The state of an entry that a node is neither root nor replica of, kept until the closest contact
+  confirmed that it holds the entry ([Section 13](#13-draining-and-handover)).
 
 Dislodged
 : The state of an entry that a node is no replica of and that a closer node confirmed to hold.
@@ -160,7 +161,7 @@ Three components on every node take part, each with its own interface and level 
 ```
 
 * The **application** sees a key-value store with ownership. It does not see roles, replicas,
-  revisions or tokens.
+  revisions or tokens, except that `dump` shows the holding state for diagnostics.
 * The **DHT module** plays two parts for every key: the **data owner** part for the entries
   this node created ([Section 5.1](#51-data-owner-state)), and the **holder** part for the entries
   this node stores for the DHT ([Section 5.2](#52-holder-state)).
@@ -195,7 +196,7 @@ Every unit carries:
 | Value | yes | Bytes, or the elements of an Array; absent in a tombstone and in a digest. |
 | Remaining lifetime | yes | Time until the unit expires. Times travel as durations, never as clock values ([ADR-0003](adr/0003-relative-time-on-wire.md)). |
 | Deadline | no | Local time when the unit expires: the receiving node's time plus the remaining lifetime. |
-| Last sync | no | Local time of the last sync of the unit's current revision sent or received; suppresses re-replication ([Section 12.4](#124-re-replication)). |
+| Last sync | no | Local time of the last sync of the unit's current revision sent or received; suppresses re-replication ([Section 12.4](#124-re-replication)). A sent sync that requested an acknowledgement counts only once it is acknowledged. |
 
 An entry ceases to exist when its last unit expires.
 
@@ -219,26 +220,27 @@ The token is not kept: it is derived from a node-local secret and the key whenev
 ## 5.2 Holder State
 
 Per entry this node holds, the holder part keeps its units ([Section 4.2](#42-units)) and its
-**holding state**, one of ROOT, REPLICA, DRAINING (transfer), DRAINING (dislodge) and DISLODGED:
+**holding state**, one of ROOT, REPLICA, DRAINING and DISLODGED:
 
 ```
-                        (a) closer contact appears
-     +---------+ -------------------------------------> +---------------------+
-     |  ROOT   |                                        | DRAINING (transfer) |
-     +---------+ <------------------------------------- +---------------------+
-            ^            (b) no closer contact left        |                |
-            | (d) no closer                 (e) confirmed, |                | (f) confirmed,
-            |     contact left                  replica    |                |     no replica
-     +---------+ <-----------------------------------------+                |
-     | REPLICA |                                                            v
-     +---------+ <------------------------+                          +-----------+
-       |                (g) replica again |                          | DISLODGED |
-   (h) |                                  |                          +-----------+
-       v                                  |                            ^   |   |
-     +---------------------+ -------------+                            |   |   | (k) collect
-     | DRAINING (dislodge) | ----------------- (i) confirmed ----------+   |   v
-     +---------------------+ <---------------- (j) values received --------+  deleted
+                  (a) closer contact appears
+     +------+ ------------------------------> +---------+
+     | ROOT |                                 | REPLICA |
+     +------+ <------------------------------ +---------+
+      |   ^     (b) no closer contact left      |    ^
+  (c) |   | (d) root again                  (c) |    | (d) replica again
+      v   |                                     v    |
+     +-----------------------------------------------+
+     |                    DRAINING                   |
+     +-----------------------------------------------+
+           | (e) confirmed              ^ (f) values obtained
+           v                            |
+     +-----------------------------------------------+   (h) collect
+     |                   DISLODGED                   | ------------> deleted
+     +-----------------------------------------------+
 ```
+
+(g), from DISLODGED back to ROOT or REPLICA, is not drawn.
 
 The holding state is not stored for ROOT and REPLICA: they are derived from the overlay view
 and the key whenever needed. DRAINING and DISLODGED are stored, because they depend on what
@@ -248,12 +250,8 @@ other nodes confirmed:
 |---|---|---|
 | ROOT | derived | No valid contact is closer to the key. |
 | REPLICA | derived | Not ROOT; the closest contact to the key is among the node's *k* closest contacts. |
-| DRAINING (transfer) | stored, with its target | Was ROOT and transferred the entry to a closer contact; not confirmed yet. |
-| DRAINING (dislodge) | stored, with its target | Neither ROOT nor REPLICA; not confirmed yet. |
+| DRAINING | stored, with its target | Neither ROOT nor REPLICA; the handover is not confirmed yet. |
 | DISLODGED | stored | Neither ROOT nor REPLICA; the closest contact confirmed that it holds the entry. |
-
-Draining states also record whether the node **falls back** to re-replication for the confirmation
-([Section 13.3](#133-fallback)).
 
 The holding state is a state of the entry, not of its units: all units of an entry share it.
 
@@ -265,28 +263,26 @@ notification, an application call and a timer.
 **Invariant H2.** An entry becomes DISLODGED only from DRAINING, by a confirmation
 ([Section 13.2](#132-confirmation)), whatever its state was before.
 
-Transitions, by trigger ([Section 13](#13-draining-and-transfer) gives the details):
+Transitions, by trigger ([Section 13](#13-draining-and-handover) gives the details):
 
 | | From | To | Trigger | Kind |
 |---|---|---|---|---|
 | | — | ROOT or REPLICA | The node obtains the entry while being root or replica of its key. | reactive |
-| | — | DRAINING (dislodge) | The node obtains the entry while being neither root nor replica. | reactive |
-| (a) | ROOT | DRAINING (transfer) | A contact appears that is closer to the key. | reactive |
-| (b) | DRAINING (any) | ROOT | No valid contact is closer to the key anymore. | reactive |
-| (d) | REPLICA | ROOT | No valid contact is closer to the key anymore. | reactive |
-| (e) | DRAINING (transfer) | REPLICA | The target confirms, and the node is a replica. | reactive |
-| (f) | DRAINING (transfer) | DISLODGED | The target confirms, and the node is no replica. | reactive |
-| (g) | DRAINING (dislodge) | REPLICA | The node is a replica again. | reactive |
-| (h) | REPLICA | DRAINING (dislodge) | The node is no replica anymore. | reactive |
-| (i) | DRAINING (dislodge) | DISLODGED | The closest contact confirms. | reactive |
-| (j) | DISLODGED | DRAINING (dislodge) | The node obtains values of the entry: they may be newer than what was confirmed. | reactive |
-| (k) | DISLODGED | — | The next collect deletes the entry. | periodic |
-| | DISLODGED | ROOT or REPLICA | The node is root or a replica again before the collect. | reactive |
+| | — | DRAINING | The node obtains the entry while being neither root nor replica. | reactive |
+| (a) | ROOT | REPLICA | A contact appears that is closer to the key, and the node is a replica. The node seeds the contact ([Section 12.2](#122-seeding)). | reactive |
+| (b) | REPLICA | ROOT | No valid contact is closer to the key anymore. | reactive |
+| (c) | ROOT or REPLICA | DRAINING | The node is neither root nor replica anymore. | reactive |
+| (d) | DRAINING | ROOT or REPLICA | The node is root or a replica again. | reactive |
+| (e) | DRAINING | DISLODGED | The target confirms ([Section 13.2](#132-confirmation)). | reactive |
+| (f) | DISLODGED | DRAINING | The node obtains values of the entry: they may be newer than what was confirmed. | reactive |
+| (g) | DISLODGED | ROOT or REPLICA | The node is root or a replica again before the collect. | reactive |
+| (h) | DISLODGED | — | The next collect deletes the entry. | periodic |
 | | any | — | The last unit expires. | periodic |
 
-There is no transition from ROOT to REPLICA but through (a) and (e): a root that learns of a closer
-node always transfers the entry. A node keeps draining a transfer while it is a replica: its target
-is the new root, which has to hold the entry before the old root can rely on others to hold it.
+A node enters DRAINING only when it is neither root nor replica: only then would it delete the entry.
+A root that learns of a closer node seeds it and stays a replica of the key, so it keeps the entry.
+If the seeding fails, nothing is lost: re-replication gives the entry to the new root
+([Section 12.2](#122-seeding)).
 
 ## 5.3 Overlay View
 
@@ -309,20 +305,35 @@ The DHT module MUST offer the operations below to local applications over the [V
 
 | Operation | Arguments | Result |
 |---|---|---|
-| `put` | key, type, selector, value, requested lifetime, keep alive | Granted lifetime. |
+| `put` | key, type, selector (Array and Dictionary only), value, requested lifetime (optional), keep alive (optional) | Granted lifetime. |
 | `get` | key, type (optional), selector (optional) | Value(s), each with its remaining lifetime. |
-| `stat` | key, type (optional), selector (optional) | Type, existence, revision, remaining lifetime, whether the caller owns it; pair metadata for a Dictionary selector. Never the token. |
-| `delete` | key, type, selector (optional) | Remaining lifetime of the tombstone. |
+| `stat` | key, type (optional), selector (optional) | Type, existence, remaining lifetime, whether the caller owns it; with a selector, the same for the selected element only. Never the revision or the token. |
+| `delete` | key, type, selector (optional), requested lifetime (optional), keep alive (optional) | Remaining lifetime of the tombstone. |
 | `dump` | — | The entries held locally, with their holding state and elements, for diagnostics. |
 
 Without a selector, `get` returns all elements of an Array or Dictionary, and `delete` deletes all
-elements of the caller.
+elements of the caller. With a selector, `stat` describes the selected element only: `NotFound` if
+there is none.
+
+A `delete` of an element that doesn't exist creates its tombstone: the element stays deleted, and
+reserved for the caller, until the tombstone expires ([Section 10.1](#101-acceptance-at-the-root)).
+With **keep alive**, the tombstone is refreshed like a kept-alive value.
+
+A `put` MUST give a selector for an Array or Dictionary and MUST NOT give one for a Single; no
+operation takes a selector for a Single. Otherwise the module answers `InvalidArgument`.
+
+A selector of the wrong kind, an identifier for an Array or an index for a Dictionary, MAY be
+translated: an index to the identifier of its decimal string, an identifier to
+the index it parses to as a decimal `u32` in canonical form (no sign, no leading zeros), so that both
+directions are inverse. A module that translates answers `InvalidArgument` if the translation fails;
+a module that doesn't translate answers `Unsupported`.
 
 ## 6.2 Lifetimes
 
+A `put` without a requested lifetime requests `default_lifetime` ([Section 18](#18-parameters)).
 The root grants `min(requested, max_lifetime)`; the application MUST treat the granted lifetime as
-authoritative. With **keep alive**, the module refreshes the elements before they expire
-([Section 10.4](#104-keep-alive)).
+authoritative. With **keep alive**, the module refreshes the elements, values or tombstones, before
+they expire ([Section 10.4](#104-keep-alive)).
 
 ## 6.3 Errors
 
@@ -331,10 +342,14 @@ authoritative. With **keep alive**, the module refreshes the elements before the
 | `NotFound` | No live entry or element under the key. |
 | `PermissionDenied` | The caller is not the data owner. |
 | `Conflict` | A newer revision exists, or the revision is exhausted. |
-| `Unsupported` | The operation or selector doesn't fit the entry type. |
+| `Unsupported` | The operation doesn't fit the entry type, or the selector is of the wrong kind and the module doesn't translate it ([Section 6.1](#61-operations)). |
 | `TooLarge` | Key, value or entry exceed a node limit. |
-| `InvalidArgument` | Malformed key, selector or lifetime. |
+| `InvalidArgument` | Malformed key, selector or lifetime; a selector missing or given contrary to [Section 6.1](#61-operations); or a selector of the wrong kind that fails to translate. |
 | `Timeout` | No answer in time. |
+
+The errors of the protocol ([Section 8](#8-messages)) map to them: `Token` to `PermissionDenied`,
+`Outdated` to `Conflict`, `Invalid` to `InvalidArgument`, `HopLimit` to `Timeout`, and the others to
+the error of the same name.
 
 ## 6.4 Guarantees
 
@@ -353,11 +368,15 @@ authoritative. With **keep alive**, the module refreshes the elements before the
 
 The DHT module needs from kirad:
 
-* **K1 Own node.** Its NodeID and NodeIP.
+* **K1 Own node.** Its NodeID and NodeIP, and whether its fast forwarding tier supports key-based
+  routing ([Section 9](#9-routing-of-requests)), with the prefix of the KeyIPs.
 * **K2 Contact notifications.** A notification whenever a contact becomes valid, becomes invalid,
   is removed or is replaced; on connecting, one for every valid contact.
 * **K3 Delivery.** Datagrams to the NodeIP of a contact are delivered along the overlay path, by the
   fast forwarding tier.
+* **K4 Key-based delivery** (optional, as reported by K1). A datagram to the KeyIP of an identifier,
+  its prefix followed by the identifier, is delivered by the fast forwarding tier to the node whose
+  NodeID is closest to the identifier, as far as kirad knows.
 
 The DHT module derives `closest`, roots and replicas from its overlay view
 ([Section 5.3](#53-overlay-view)) and does not ask kirad per message.
@@ -365,13 +384,14 @@ The DHT module derives `closest`, roots and replicas from its overlay view
 
 # 8. Messages
 
-Every message is one UDP datagram to the DHT port of a node's NodeIP. It carries a protocol version
+Every message is one UDP datagram to the DHT port of a node's NodeIP, or for a `Publish`, of the
+KeyIP of its key ID ([Section 9](#9-routing-of-requests)). It carries a protocol version
 and a nonce; a response echoes the nonce of its request and goes straight to the address of the
 request's origin. Messages of other versions are dropped. The encoding is defined separately.
 
 | Message | Direction | Routing | Answered by |
 |---|---|---|---|
-| `Publish` (Write, Delete, Refresh) | data owner → root | key-based, hop by hop | `Published` or `Error` |
+| `Publish` (Write, Delete, Refresh) | data owner → root | key-based, by KeyIP or hop by hop | `Published` or `Error` |
 | `Fetch` (Values, Stat) | requester → first holder or root | key-based, hop by hop | `Values`, `Stat` or `Error` |
 | `Replicate` | root → replicas | direct | — |
 | `Sync` | holder → holder | direct | `SyncAck` if requested, else — |
@@ -380,11 +400,11 @@ request's origin. Messages of other versions are dropped. The encoding is define
 Fields:
 
 * **Common to requests:** the origin (NodeID and address), the key ID.
-* **`Publish`, `Replicate`:** overlay hops so far, type, selector, revision, lifetime (requested in a
+* **`Publish`, `Replicate`:** DHT hops so far, type, selector, revision, lifetime (requested in a
   `Publish`, granted in a `Replicate`), token, and the mode: `Write` with the value, `Delete`, or `Refresh`.
   A `Replicate` is a `Publish` the root accepted, with the root as origin.
-* **`Published`:** whether a unit was created, and the granted lifetime.
-* **`Fetch`:** overlay hops so far, expected type (optional), selector (optional), and the mode:
+* **`Published`:** whether the addressed element was created, and the granted lifetime.
+* **`Fetch`:** DHT hops so far, expected type (optional), selector (optional), and the mode:
   `Values`, or `Stat` with a fingerprint of the requester's token, to tell whether it owns the entry.
 * **`Values`:** type, and the selected elements with selector, remaining lifetime and value.
 * **`Stat`:** type, existence, highest revision, highest remaining lifetime, whether the requester
@@ -404,14 +424,33 @@ Whether a `Replicate` or `Sync` is applied as authoritative is decided by the re
 
 # 9. Routing of Requests
 
-`Publish` and `Fetch` are routed by key, hop by hop: every DHT module on the way decides on its own
-overlay view whether it answers or forwards to its next hop, the valid contact closest to the key
-if it is closer than the module itself. A module that has no next hop is the root and answers.
-A request that exceeds the maximum number of overlay hops is answered with `HopLimit`.
+`Publish` and `Fetch` are routed by key: every DHT module that receives one decides on its own
+overlay view whether it is the root, and otherwise forwards it towards the root. Its **next hop** is
+the valid contact closest to the key if it is closer than the module itself; a module without a next
+hop is the root and answers. Every forward by a DHT module, including the first one by the origin, is
+a **DHT hop**; a request that exceeds `max_hops` DHT hops is answered with `HopLimit`.
 Responses go straight to the origin.
 
-**Per-hop lookup.** Every module on the way answers a `Fetch` if it holds a live entry for the key and
-is ROOT or REPLICA of it. A DRAINING or DISLODGED entry is not used: it is not kept up to date.
+The origin sends
+
+* a `Publish` to the KeyIP of the key ID if its fast forwarding tier supports key-based routing
+  (K1, K4), and to the NodeIP of its next hop otherwise;
+* a `Fetch` to the NodeIP of its next hop, so that every module on the way can answer it.
+
+Every other module forwards a request to the NodeIP of its next hop.
+
+By key-based routing, a `Publish` reaches the node that kirad considers closest to the key without
+passing the DHT modules in between. Its DHT module still decides on its own overlay view: if it
+knows a closer contact, e.g. while its view lags behind kirad, it forwards the `Publish` to that
+contact's NodeIP, as kirad would deliver the KeyIP to itself again.
+A module whose node supports key-based routing MUST receive datagrams to the KeyIPs delivered to its
+node. A datagram to a KeyIP is dropped by nodes without key-based routing on its path, so a module
+SHOULD use key-based routing only if all nodes of the KIRA domain support it; a lost `Publish` is
+handled like any lost datagram, by the timeout and retry of the origin.
+
+**Per-hop lookup.** Every module on the way answers a `Fetch` if it is ROOT or REPLICA of the key and
+holds a live entry for it, with the selected element if the `Fetch` has a selector; otherwise it
+forwards the `Fetch`. A DRAINING or DISLODGED entry is not used: it is not kept up to date.
 The root answers `NotFound` if it holds no live entry. A `Fetch` MUST NOT be answered from a unit
 past its deadline, and MUST NOT extend any lifetime.
 
@@ -419,12 +458,28 @@ A `Publish` is only answered by the root.
 
 `Replicate`, `Sync` and `Pull` go directly to a contact's address.
 
+**Retries.** A request without a response is sent again under a new nonce right away, waiting twice
+as long as the attempt before: attempt *i* (from 0) waits `first_wait × 2^i`, jittered by ±50 %,
+and the request fails after `retries` retries. Requests are retried by one of two policies, as they
+travel differently:
+
+* **Key-routed** (`key_routed_retry`): `Publish` and `Fetch` of the origin, refreshes included. They
+  don't cascade, so they go out at once and are never held back by the churn delay.
+* **Direct** (`direct_retry`): acknowledged `Sync`s and `Pull`s between holders. Reactive messages
+  that contact changes trigger and that start a chain of syncs, the `Sync`s of seeding, forwarding
+  and the first handover, are held back by the churn delay before their first send
+  ([Section 12.6](#126-churn-delay)); their retries are not.
+
+Responses are never delayed and never retried: nothing acknowledges them. One-way `Sync`s and
+`Replicate` are not retried.
+
 # 10. Publication
 
 ## 10.1 Acceptance at the Root
 
-The root applies a `Publish` to the addressed unit, checking in this order and rejecting at the first
-failure:
+The root applies a `Publish` to the addressed unit. It first rejects a malformed `Publish`, a selector
+that doesn't fit the type or a write without an element, with `Invalid` or `Unsupported`, and a value
+over `max_value_size` with `TooLarge`. Then it checks in this order and rejects at the first failure:
 
 1. The entry exists and its type differs: `Unsupported`.
 2. The unit exists and the token differs: `Token`.
@@ -432,13 +487,17 @@ failure:
    * for a write: a lower revision, or the same revision with another value;
    * for a delete: a lower or the same revision;
    * for a refresh: a lower revision.
-4. The revision would exceed `u64::MAX`: rejected; revisions never wrap.
 
-If the unit doesn't exist, a write creates it; a delete or refresh fails with `NotFound`.
+A tombstone is a unit like any other; it differs from a value only in its existence. If the unit
+doesn't exist, a write creates it and a delete creates a tombstone, both with the deadline from the
+granted lifetime; a refresh fails with `NotFound`.
 
 * A **write** sets token, revision, value and the deadline from the granted lifetime.
-* A **delete** replaces the value by a tombstone, keeping token and deadline.
-* A **refresh** sets the deadline from the granted lifetime and touches nothing else.
+* A **delete** replaces the value by a tombstone, keeping token and deadline. A delete of an Array
+  element removes the element and keeps the unit; the unit becomes a tombstone when its last element
+  is removed. A delete of an element of an Array that doesn't exist fails with `NotFound`.
+* A **refresh** sets the deadline from the granted lifetime and touches nothing else, also of a
+  tombstone.
 
 The root grants `min(requested, max_lifetime)`.
 An accepted write or delete is replicated ([Section 11](#11-replication-by-the-root)).
@@ -450,7 +509,8 @@ one; a refresh carries the last revision. If it doesn't know the revision, e.g. 
 MUST learn it with a `Fetch` (Stat) first. If the root answers `Outdated`, the data owner MAY retry
 once with the stored revision plus one.
 
-A data owner whose revision reached `u64::MAX` recovers by letting the entry expire.
+Revisions never wrap: a data owner whose last revision is `u64::MAX` answers an update with
+`Conflict` without sending it, and recovers by letting the entry expire.
 
 ## 10.3 Republishing
 
@@ -460,16 +520,16 @@ own ([Section 14](#14-merging)).
 
 ## 10.4 Keep Alive
 
-For a kept-alive element, the data owner sends a refresh every `keepalive_interval` (jittered), and
-never later than half the granted lifetime. If the root answers `NotFound`, the data owner writes the
-element again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
-Other failures are retried soon.
+For a kept-alive element, value or tombstone, the data owner sends a refresh every
+`keepalive_interval` (jittered), and never later than half the granted lifetime. If the root answers
+`NotFound`, the data owner writes the value, or deletes the element, again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
+Other failures are retried after the longest wait of the key-routed policy, jittered by ±50 %.
 
 ## 10.5 Without kirad
 
 A node without a connection to kirad is the root of every key for its own operations. When it
-connects, the entries it published meanwhile reach the actual roots by seeding and transfer
-([Section 12.2](#122-seeding), [Section 13](#13-draining-and-transfer)).
+connects, the entries it published meanwhile reach the actual roots by seeding and handover
+([Section 12.2](#122-seeding), [Section 13](#13-draining-and-handover)).
 
 # 11. Replication by the Root
 
@@ -480,9 +540,12 @@ overlay view ([ADR-0002](adr/0002-root-driven-replication.md)):
   is not answered.
 * A refresh is sent as a one-way digest `Sync`: replicas holding the revision take the new lifetime.
 
+The root answers the origin and replicates at once, also while its contacts churn: holding
+`Replicate` back would let replicas answer `Fetch`es with the old value meanwhile.
+
 A receiver applies a `Replicate` from an authoritative sender as is, including token and lifetime;
-otherwise, e.g. while the overlay views differ, the acceptance rules of the root apply
-([Section 10.1](#101-acceptance-at-the-root)).
+otherwise, e.g. while the overlay views differ, it merges it like a `Sync` with values
+([Section 14](#14-merging)): a non-root never extends a lifetime.
 
 Replication counts as a sync of the entry: it suppresses re-replication ([Section 12.4](#124-re-replication)).
 
@@ -498,21 +561,22 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
 1. The receiver merges the units ([Section 14](#14-merging)).
 2. For every unit of a digest it lacks or holds in an older revision, and would take, it sends a
    `Pull` to the sender. A `Pulled` carries as many units as fit into one datagram; the receiver pulls
-   the remaining ones again as long as some arrive. A `Pull` MAY be retried.
+   the remaining ones again as long as some arrive. A `Pull` is retried by the direct policy
+   ([Section 9](#9-routing-of-requests)), and never held back: it answers a `Sync` that already was.
 3. If the `Sync` requested an acknowledgement, the receiver answers `SyncAck` **once it holds all
    units of the `Sync` it takes** by the merge rules: right after merging, or after its pulls completed.
    Units it doesn't take count as settled: another owner's unit from a sender that isn't authoritative,
    a value over its size limit, or an expired unit. If a pull fails, it sends no acknowledgement;
-   the sender retries.
-4. A receiver that obtained values, by a `Sync` with values or by pulling, forwards them
-   ([Section 12.3](#123-forwarding)).
+   the sender retries. A `Pulled` without any of the needed units, or `NotFound`, is a failed pull.
+4. A receiver that obtained values of an acknowledged `Sync`, with values or by pulling, forwards
+   them ([Section 12.3](#123-forwarding)).
 
 A receiver that already holds every unit in that revision pulls nothing and forwards nothing,
 which ends every chain of syncs.
 
 A `SyncAck` therefore means: the receiver holds the units in at least the revision of the `Sync`,
 or holds a state that prevails over them, as the receiver is closer to the root than the sender.
-This is what transfer relies on ([Section 13](#13-draining-and-transfer)).
+This is what seeding and handover rely on ([Section 13](#13-draining-and-handover)).
 
 ## 12.2 Seeding
 
@@ -520,34 +584,48 @@ This is what transfer relies on ([Section 13](#13-draining-and-transfer)).
 
 For every entry this node was ROOT of before C appeared, if C is among its *k* closest contacts to the
 key, the node sends C a `Sync` **with values**, requesting an acknowledgement: C is expected to lack
-the entry. C's DHT module may not be up yet, so the node makes up to 5 attempts with binary exponential
-backoff: attempt *i* (from 0) waits `3 s × 2^i`, jittered by ±50 %, for the acknowledgement.
-The first attempt and every wait are delayed by the churn delay ([Section 12.6](#126-churn-delay)).
+the entry. The seeding waits for the churn delay ([Section 12.6](#126-churn-delay)); then each `Sync` is
+retried by the direct policy ([Section 9](#9-routing-of-requests)) until it is acknowledged, e.g. as
+C's DHT module may not be up yet.
 
-If C is closer to the key than the node, C is the new root: the entry starts DRAINING (transfer)
-towards C ([Section 13](#13-draining-and-transfer)).
+If C is closer to the key than the node, C is the new root, and the node seeds it like any other
+contact. The node stays a replica, or starts DRAINING if it is no replica anymore
+([Section 13](#13-draining-and-handover)). A replica keeps the entry, so nothing is lost if all
+retries fail: re-replication gives the entry to C. Failed attempts don't suppress it
+([Section 4.2](#42-units)).
 
 Nodes that were not ROOT MUST NOT push entries to appearing contacts: the root's seeding suffices, and
 re-replication repairs the rest.
 
 ## 12.3 Forwarding
 
-*Reactive: this node obtained values of an entry.*
+*Reactive: this node obtained values of an entry by an acknowledged `Sync`.*
 
 The sender of an entry need not know the root. E.g. a node that published an entry while isolated
-seeds it at a new contact C; C learned about the root before it held the entry, so no contact
-appears that would make C seed the root, and re-replication of C stays suppressed by the syncs of
-the sender.
+seeds it at a new contact C, taking it for the root; C learned about the root before it held the
+entry, so no contact appears that would make C seed the root, and re-replication of C stays
+suppressed by the syncs of the sender.
 
-So a node that obtained values of an entry, by a `Sync` with values or a `Pulled`, and knows a contact
-closer to the key than itself:
+An acknowledged `Sync`, a seeding, handover or forward, is what a node sends when it takes the
+receiver for the root. So a node that obtained values of an entry by an acknowledged `Sync`, with
+values or by pulling after a digest:
 
-* if it is a REPLICA, MUST send a one-way digest `Sync` of these units to the contacts closer to the key
-  than itself and to its *k* closest contacts to the key, except the nodes it got the values from;
-* if it is no replica, drains the entry instead ([Section 13](#13-draining-and-transfer)).
+* if it is a REPLICA and knows a contact closer to the key than itself, MUST send an acknowledged
+  digest `Sync` of these units to its closest contact to the key, unless that contact is a node it
+  got the values from; the receiver forwards in turn what it obtains, so the values pass from contact
+  to contact towards the root, like a handover that keeps the entry;
+* if it is the ROOT, MUST send a one-way digest `Sync` of these units to its other *k* closest
+  contacts to the key, except the nodes it got the values from, like the replication of a refresh
+  ([Section 11](#11-replication-by-the-root));
+* if it is no replica, drains the entry instead ([Section 13](#13-draining-and-handover)).
 
-It forwards after a delay of 3 s, jittered by ±50 %, plus the churn delay; units of the entry obtained
-meanwhile are forwarded with them. The root forwards nothing.
+Values obtained by a one-way `Sync`, a `Replicate` or a `Pulled` answering a one-way digest are not
+forwarded: their senders know the root's replicas, and re-replication repairs what they miss. This
+keeps a forward to one message per hop instead of a fan-out at every receiver.
+
+The node forwards after a delay of 3 s, jittered by ±50 %, plus the churn delay; units of the entry
+obtained meanwhile are forwarded with them. The forward is retried by the direct policy
+([Section 9](#9-routing-of-requests)).
 
 ## 12.4 Re-replication
 
@@ -558,65 +636,74 @@ that every entry is synced at least once per `restore_interval`: the rounds run 
 e.g. twice per interval. A replica SHOULD skip an entry if it sent or received a sync with the entry's
 current revision within the last `restore_interval`: then usually only one replica syncs an entry per
 interval, instead of all of them.
-Entries that DRAIN with fallback are synced regardless ([Section 13.3](#133-fallback)).
-
-DRAINING and DISLODGED entries are not part of re-replication otherwise: a node that is no replica
+DRAINING entries are synced to the closest contact only, regardless of suppression
+([Section 13.3](#133-fallback)). Re-replication is periodic: its `Sync`s are never held back by the
+churn delay. DISLODGED entries are not synced: a node that is no replica
 doesn't know the replicas well.
 
-## 12.5 Transfer
+## 12.5 Handover
 
-A sync that ends a draining; see [Section 13](#13-draining-and-transfer).
+A sync that ends a draining; see [Section 13](#13-draining-and-handover).
 
 ## 12.6 Churn Delay
 
 While the closest contacts of a node change a lot, e.g. during network start-up, syncs triggered by
-contact changes would chase short-lived contacts. So a node measures the churn of its innermost
-4 buckets: per `churn_window`, it counts the notifications that change the valid contacts among
-`closest(own NodeID, 4 × bucket_size)`, relative to `4 × bucket_size`. The relative churn of each
-window updates a moving average `churn += α × (relative − churn)`, with `α = churn_alpha_up` if the
-window's churn is higher than the average and `churn_alpha_down` otherwise: the level rises fast and
-falls slowly. Windows without notifications count as zero.
+contact changes would chase short-lived contacts and cascade through the network. So a node measures
+its **neighborhood churn**: every notification that changes the valid contacts among
+`closest(own NodeID, 2 × bucket_size)`, its innermost 2 buckets, adds 1 to a level that decays
+continuously with the time constant `neighborhood_churn_time_constant` (τ). At any time, the level is
+`Σ e^(−age/τ)` over the past changes, so it rises with every change and almost vanishes 4τ after the
+last one. As decay composes (`e^(−a/τ) · e^(−b/τ) = e^(−(a+b)/τ)`), a node brings the level up to
+date only when it counts a change or reads it; a level below 0.01 counts as 0.
 
-The **churn delay** is `min(churn × churn_window, max_churn_delay)`. It delays seeding, forwarding and
-the first transfer sync of a dislodged entry, and every wait for an acknowledgement of a seeding
-or transfer. Periodic tasks are not delayed.
+The **neighborhood churn signal** is `min(1, level / max(10, 2k))`, from 0 to 1: a replaced replica
+takes two changes, one out and one in, so 2*k* changes replace about all replicas of a key close to the
+node. At least 10 changes saturate it, so that a single change, e.g. a join, costs at most a tenth of
+the churn delay with a small redundancy.
 
-# 13. Draining and Transfer
+The **churn delay** is the signal times `max_churn_delay`. It holds back the first send of the
+reactive direct messages that contact changes trigger and that can cascade through the network
+while it converges: the `Sync`s of seeding, forwarding and the first handover of a draining entry.
+It doesn't lengthen their retries. Periodic tasks, re-replication and fallback, are not delayed, nor
+are the root's replication ([Section 11](#11-replication-by-the-root)), `Pull`s, responses and
+key-routed requests ([Section 9](#9-routing-of-requests)).
 
-A node may hold the only copy of an entry: a root that just accepted a publication, or a node that
-received an entry from a node that didn't know the root. So a node MUST NOT drop an entry it should
-no longer hold before a closer node confirmed that it holds the entry. Until then the entry is
-DRAINING.
+# 13. Draining and Handover
+
+A node may hold the only copy of an entry: a root that was just displaced by closer nodes before its
+`Replicate` arrived, or a node that received an entry from a node that didn't know the root. So a node
+MUST NOT drop an entry it is neither root nor replica of before the closest contact confirmed that it
+holds the entry. Until then the entry is DRAINING. A root or replica drops an entry only by expiry.
 
 ## 13.1 Starting
 
-An entry starts DRAINING
+An entry starts DRAINING as soon as the node holds an entry it is neither ROOT nor REPLICA of, whatever
+its state was before: because its contacts changed, e.g. closer nodes appeared, or because it received
+the entry, e.g. from a node that took it for the root ([Section 12.3](#123-forwarding)).
 
-* **(transfer)** when the node is ROOT of the key and a contact C appears that is closer to the key.
-  The seeding `Sync` with values to C ([Section 12.2](#122-seeding)) is the transfer; its target is C.
-* **(dislodge)** as soon as the node holds an entry it is neither ROOT nor REPLICA of, whatever its
-  state was before: because its contacts changed, or because it received the entry, e.g. from a node
-  that took it for the root ([Section 12.3](#123-forwarding)). Its target is the closest contact to the
-  key. The node sends the target an acknowledged digest `Sync` after the delay of a forward
-  ([Section 12.3](#123-forwarding)), with up to 3 attempts, and again with every re-replication round.
+The **handover**: the node sends an acknowledged `Sync` after the delay of a forward
+([Section 12.3](#123-forwarding)) to its target, the closest contact to the key when the `Sync` is
+sent, retried by the direct policy ([Section 9](#9-routing-of-requests)). The `Sync` is a digest, or carries the values if the node was ROOT right before: then the
+target likely lacks the entry.
 
 ## 13.2 Confirmation
 
 A draining ends with confirmation when the node receives a `SyncAck` for the last `Sync` of the entry
-it sent to the target. Only the target confirms a draining, or, with fallback, the closest contact of
-the re-replication round ([Section 13.3](#133-fallback)): an acknowledgement of an earlier target that
-arrives late does not confirm a newer draining.
+it sent to the target. Only the target confirms a draining, or the closest contact of a fallback round
+([Section 13.3](#133-fallback)): an acknowledgement of an earlier target that arrives late does not
+confirm a newer draining.
 
-On confirmation, the entry is REPLICA if the node is a replica of the key, and DISLODGED otherwise.
+Values of the entry obtained after the last handover or fallback `Sync` was sent restart the
+handover: only the acknowledgement of a `Sync` sent after them confirms.
+
+On confirmation, the entry is DISLODGED.
 
 ## 13.3 Fallback
 
-If all attempts of a transfer fail, or for a dislodged entry from its start, the node falls back to
-re-replication: with every re-replication round, it sends a digest `Sync` of the entry, regardless of
-suppression,
-
-* (transfer) to its *k* closest contacts to the key, of which the closest is asked to acknowledge;
-* (dislodge) only to the closest contact, asked to acknowledge: the node is no replica.
+With every re-replication round, a node sends a digest `Sync` of each DRAINING entry to its then
+closest contact to the key, asking it to acknowledge, regardless of suppression, retried by the direct
+policy without the churn delay. It sends to that contact only: the node is no replica and doesn't
+know the replicas well.
 
 The closest contact acknowledges once it holds the entry, after pulling the values it lacks
 ([Section 12.1](#121-the-sync-exchange)). That acknowledgement confirms the draining.
@@ -628,18 +715,16 @@ Two cases arise at the closest contact:
 
 ## 13.4 Ending without Confirmation
 
-* **Root again.** If no valid contact is closer to the key anymore, the node is ROOT again and stops
-  draining. This covers a target that disappears.
-* **Replica again.** A node draining a dislodged entry that is a replica again stops draining.
-  A node keeps draining a transfer while it is a replica, until it is confirmed.
+* **Root or replica again.** If the node is ROOT or REPLICA of the key again, it stops draining.
+  This covers a target that disappears.
 * **Expiry.** The draining ends when the entry expires.
 
 ## 13.5 Termination
 
-Every draining ends: as long as the node is neither ROOT nor confirmed, each re-replication round sends
-an acknowledged sync to the then closest contact. kirad invalidates unreachable contacts, so an
-unreachable target drops out of the closest contacts; if none is left that is closer, the node is
-ROOT again. And at the latest, the entry expires.
+Every draining ends: as long as the node is neither ROOT, REPLICA nor confirmed, each re-replication
+round sends an acknowledged sync to the then closest contact. kirad invalidates unreachable contacts,
+so an unreachable target drops out of the closest contacts; if none is left that is closer, the node
+is ROOT again. And at the latest, the entry expires.
 
 # 14. Merging
 
@@ -684,11 +769,11 @@ Delayed reactive tasks wait for a timer, but are triggered by an event.
 | Replication | reactive | accepted publication | root | [11](#11-replication-by-the-root) |
 | Merge, pull, acknowledge | reactive | `Replicate`, `Sync`, `Pulled` | any holder | [12.1](#121-the-sync-exchange), [14](#14-merging) |
 | Seeding | reactive, delayed by churn | contact appears | root | [12.2](#122-seeding) |
-| Start transfer | reactive | closer contact appears | root | [13.1](#131-starting) |
-| Forwarding | reactive, delayed 3 s + churn | values obtained | replica that knows a closer node | [12.3](#123-forwarding) |
-| Start draining (dislodge) | reactive, sync delayed 3 s + churn | any event leaving an entry neither ROOT nor REPLICA | any holder | [13.1](#131-starting) |
+| Forwarding | reactive, delayed 3 s + churn | values obtained by an acknowledged `Sync` | replica that knows a closer node, root | [12.3](#123-forwarding) |
+| Start draining, handover | reactive, sync delayed 3 s + churn | any event leaving an entry neither ROOT nor REPLICA | any holder | [13.1](#131-starting) |
 | Confirm, end draining | reactive | `SyncAck`, contact change | draining holder | [13.2](#132-confirmation), [13.4](#134-ending-without-confirmation) |
-| Retry seeding / transfer | reactive, backoff + churn | missing `SyncAck` | root, draining holder | [12.2](#122-seeding) |
+| Retry `Publish` / `Fetch` | reactive, key-routed backoff | missing response | data owner | [9](#9-routing-of-requests) |
+| Retry acknowledged `Sync` / `Pull` | reactive, direct backoff | missing `SyncAck` / `Pulled` | any holder | [9](#9-routing-of-requests), [12.1](#121-the-sync-exchange) |
 | Publish of the application | reactive | application call | data owner | [10](#10-publication) |
 | Refresh | periodic, `keepalive_interval` | timer | data owner | [10.4](#104-keep-alive) |
 | Re-replication, fallback | periodic, `restore_interval` | timer | replica, draining holder | [12.4](#124-re-replication), [13.3](#133-fallback) |
@@ -738,9 +823,10 @@ root's state.
 
 While the overlay changes, the root of a key moves. An entry is not lost as long as some node holds it:
 
-* A root that learns of a closer node transfers the entry and keeps it until the new root confirmed
-  ([Section 13](#13-draining-and-transfer)); the confirmation means the new root holds it (12.1).
-* A node that is no replica keeps the entry until the closest node it knows confirmed (13.1).
+* A root that learns of a closer node seeds it and keeps the entry as long as it is a replica
+  ([Section 12.2](#122-seeding)); re-replication repairs a failed seeding (12.4).
+* A node that is no replica keeps the entry until the closest node it knows confirmed (13.2);
+  the confirmation means that node holds it (12.1).
   That node is closer to the key; repeating this, the entry moves towards the root.
 * A node that received an entry and knows a closer node forwards it ([Section 12.3](#123-forwarding)), so
   an entry also reaches a root that its sender didn't know.
@@ -756,7 +842,7 @@ root's granted lifetime allows, and deleted elements disappear everywhere (G5).
 ## 17.5 Limits
 
 The DHT is eventually consistent (G4). While the root of a key moves, a `Fetch` routed to the new
-root may get `NotFound` until the transfer or a forward reached it; the churn delay lengthens this
+root may get `NotFound` until the seeding, a forward or a re-replication reached it; the churn delay lengthens this
 window on purpose, while contacts are short-lived. Messages are not authenticated beyond the token
 ([Section 19](#19-security-considerations)).
 
@@ -773,15 +859,14 @@ Parameters MAY differ between nodes.
 | `keepalive_interval` | 1 h | Interval of refreshes of kept-alive elements. |
 | `restore_interval` | 5 min | Interval of re-replication and of its suppression. |
 | `collect_interval` | 1 min | Interval of expiry and dislodgement. |
-| `rpc_timeout` | 5 s | Time to wait for a response, except for seeding and transfer. |
-| `max_hops` | — | Overlay hops of a key-based request before `HopLimit`. |
+| `key_routed_retry` | 0.5 s, 5 retries | First wait and retries of `Publish` and `Fetch` of the origin. |
+| `direct_retry` | 0.5 s, 5 retries | First wait and retries of acknowledged `Sync`s and `Pull`s. |
+| `max_hops` | — | DHT hops of a key-based request before `HopLimit`. |
 | `max_value_size` | below 64 KiB | Largest value; every message fits into one datagram. |
-| `churn_window` | 10 s | Window of the churn level: kirad's probing interval of close contacts. |
-| `churn_alpha_up`, `churn_alpha_down` | 0.35, 0.09 | Weights of the churn level. |
-| `max_churn_delay` | 60 s | Largest churn delay. |
+| `neighborhood_churn_time_constant` | 2 s | Time constant τ of the decay of the neighborhood churn. |
+| `max_churn_delay` | 4 s | Churn delay at full neighborhood churn. |
 
-Fixed by this protocol: 5 attempts of seeding and transfer with a first wait of 3 s, 3 attempts of an
-acknowledged fallback sync and of a `Pull`, and the forward delay of 3 s.
+Fixed by this protocol: the forward delay of 3 s.
 
 # 19. Security Considerations
 
@@ -797,7 +882,7 @@ acknowledgements. A `Stat` never reveals the token, only whether the requester o
 * Caching at the penultimate hop of a `Fetch`, with a lifetime inversely proportional to the
   distance to the root.
 * Publish and subscribe to keys.
-* Native key-based routing in the fast forwarding tier, instead of hop-by-hop routing by the DHT modules.
+* Key-based routing of `Fetch` by KeyIP: it skips the per-hop lookup and the caching above.
 
 # Appendix A. Correspondence to the Requirements Draft
 
@@ -822,13 +907,14 @@ acknowledgements. A `Stat` never reveals the token, only whether the requester o
 | DHT-21 (isolated node is root) | [5.3](#53-overlay-view), [10.5](#105-without-kirad) |
 | DHT-22 (forwarding restore) | Forwarding, [12.3](#123-forwarding) |
 | DHT-23 (churn signal) | Churn delay, [12.6](#126-churn-delay) |
-| DHT-24 (draining) | [13](#13-draining-and-transfer) |
+| DHT-24 (draining) | [13](#13-draining-and-handover) |
 | KIRA-1..5 | [7](#7-kira-interface), [9](#9-routing-of-requests) |
 | RPC-1..7 | [8](#8-messages) |
 | OFR-1, OFR-2, OFR-4 | [20](#20-open-issues) |
 
 Renamed messages: `Store` is `Publish`, `Stored` is `Published`, `StoreDirect` is `Replicate`,
-`Restore` is `Sync` and `Restored` is `SyncAck`.
+`Restore` is `Sync` and `Restored` is `SyncAck`. The draining of a transfer is replaced by seeding of
+the new root ([Section 12.2](#122-seeding)); DRAINING (dislodge) is DRAINING.
 
 [KIRA I-D]: https://datatracker.ietf.org/doc/draft-bless-rtgwg-kira/
 [Kademlia paper]: https://homes.cs.aau.dk/~bnielsen/DSE04/papers/kademlia.pdf

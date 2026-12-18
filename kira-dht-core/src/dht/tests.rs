@@ -1,5 +1,11 @@
 //! Clusters of DHT cores in a deterministic simulation: an in-memory network delivering
 //! datagrams in order and without delay, and a virtual clock.
+//!
+//! A [Sim] hands each call to a node and settles: it delivers the datagrams in flight
+//! until none is left. Advancing the clock jumps to the next timeout of any node. Nodes
+//! that are down drop the datagrams sent to them, which is how the tests lose datagrams.
+//! A raw client at `::ff` sends handcrafted RPCs for the tests of the protocol, and the
+//! Sim counts the datagrams each node sends.
 
 use std::{
     collections::{
@@ -17,8 +23,8 @@ use std::{
 use kira_r2kad::domain::NodeId;
 
 use super::{
+    acked_sync::SyncReason,
     sync::{
-        SyncReason,
         chunks,
         unit_size,
     },
@@ -49,6 +55,9 @@ use crate::{
     },
     token::Token,
 };
+
+/// Prefix of the KeyIPs of nodes with key-based routing.
+const KEY_IP_PREFIX: kira_r2kad::domain::Ipv6Prefix16 = kira_r2kad::domain::DEFAULT_KEY_IP_PREFIX;
 
 /// The address of the node `id`.
 fn address(id: u128) -> Ipv6Addr {
@@ -92,6 +101,12 @@ struct Sim {
     /// Responses to the client by nonce.
     client: BTreeMap<u64, rpc::Response>,
     next_nonce: u64,
+    /// Whether nodes spawned from now on support key-based routing: datagrams to a KeyIP
+    /// are delivered to the running node closest to the key.
+    key_routing: bool,
+    /// The node KeyIPs are delivered to instead of the closest one, e.g. while kirad's view
+    /// lags behind.
+    key_owner: Option<Ipv6Addr>,
 }
 
 impl Sim {
@@ -108,6 +123,8 @@ impl Sim {
             next_request: 0,
             client: BTreeMap::new(),
             next_nonce: 0,
+            key_routing: false,
+            key_owner: None,
         }
     }
 
@@ -122,11 +139,13 @@ impl Sim {
     fn spawn_with(&mut self, id: u128, config: &Config, secret: Secret) {
         let dht = Dht::new(config.clone(), secret, id as u64, self.now);
         self.nodes.insert(address(id), dht);
+        let key_ip_prefix = self.key_routing.then_some(KEY_IP_PREFIX);
         self.event(
             id,
             KiraEvent::Connected(Node {
                 id: NodeId::from(id),
                 address: address(id),
+                key_ip_prefix,
             }),
         );
     }
@@ -166,6 +185,7 @@ impl Sim {
         while let Some((to, datagram)) = self.in_flight.pop_front() {
             delivered += 1;
             assert!(delivered < MAX_DELIVERIES, "the network doesn't settle");
+            let to = self.key_route(to);
             if to == address(Self::CLIENT) {
                 let message = rpc::Message::decode(&datagram).unwrap();
                 let rpc::Body::Response(response) = message.body else {
@@ -176,6 +196,23 @@ impl Sim {
                 self.input(to, Input::Datagram(datagram));
             }
         }
+    }
+
+    /// The node a datagram to `to` is delivered to: the running node closest to the key of
+    /// a KeyIP, like key-based routing of the forwarding tier with a complete view.
+    fn key_route(&self, to: Ipv6Addr) -> Ipv6Addr {
+        if !KEY_IP_PREFIX.contains(&to) {
+            return to;
+        }
+        if let Some(owner) = self.key_owner {
+            return owner;
+        }
+        let key = to.to_bits() & ((1 << 112) - 1);
+        self.nodes
+            .keys()
+            .min_by_key(|node| (node.to_bits() & ((1 << 112) - 1)) ^ key)
+            .copied()
+            .unwrap_or(to)
     }
 
     /// The earliest timeout of all cores.
@@ -287,7 +324,7 @@ impl Sim {
     }
 
     /// A Publish of the client via `via`.
-    fn store(
+    fn accept(
         &mut self,
         via: u128,
         key: u128,
@@ -419,10 +456,23 @@ impl Sim {
         entry_type: EntryType,
         selector: Option<api::Selector>,
     ) -> Result<Duration, api::Error> {
+        self.delete_with(id, key, entry_type, selector, false)
+    }
+
+    fn delete_with(
+        &mut self,
+        id: u128,
+        key: u128,
+        entry_type: EntryType,
+        selector: Option<api::Selector>,
+        keep_alive: bool,
+    ) -> Result<Duration, api::Error> {
         let request = Request::Delete(api::Delete {
             key: NodeId::from(key),
             entry_type,
             selector,
+            lifetime: Some(Duration::from_secs(600)),
+            keep_alive,
         });
         match self.call(id, request)? {
             Answer::Delete(lifetime) => Ok(lifetime),
@@ -453,6 +503,26 @@ impl Sim {
             let others: Vec<u128> = ids.iter().copied().filter(|other| other != id).collect();
             self.knows(*id, &others);
         }
+        self.converge();
+    }
+
+    /// Lets the network converge: the churn of nodes meeting each other decays.
+    fn converge(&mut self) {
+        self.advance(Config::default().neighborhood_churn_time_constant * 10);
+    }
+
+    /// Waits out the longest churn delay, which holds back reactions to contact changes.
+    fn wait_churn_delay(&mut self) {
+        self.advance(Config::default().max_churn_delay + Duration::from_secs(1));
+    }
+
+    /// Advances in small steps until `done`, at most by the longest churn delay.
+    fn wait_for(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let deadline = self.now + Config::default().max_churn_delay;
+        while !done(self) {
+            assert!(self.now < deadline, "not within the longest churn delay");
+            self.advance(Duration::from_millis(100));
+        }
     }
 }
 
@@ -481,151 +551,7 @@ fn chain(sim: &mut Sim, config: Config) {
     sim.knows(8, &[2]);
     sim.knows(2, &[8, 1]);
     sim.knows(1, &[2]);
-}
-
-#[test]
-fn store_is_routed_to_root_and_replicated() {
-    let mut sim = Sim::new();
-    chain(&mut sim, Config::default());
-
-    let sent_by_root = sim.sent_by(1);
-    let response = sim.store(8, KEY, 1, WirePublishMode::Write(Bytes(b"v".to_vec())));
-    assert_eq!(
-        response,
-        rpc::Response::Published(PublishRsp {
-            created: true,
-            lifetime: Millis(60_000),
-        })
-    );
-    // the response and one direct store to the other replica, no digest round trip
-    assert_eq!(sim.sent_by(1) - sent_by_root, 2);
-
-    // the root replicated to 2, which answers fetches on the path (DHT-6)
-    assert_eq!(value(sim.fetch(2, KEY)), b"v");
-    sim.set_down(1, true);
-    assert_eq!(value(sim.fetch(8, KEY)), b"v");
-}
-
-#[test]
-fn root_answers_not_found_and_errors() {
-    let mut sim = Sim::new();
-    chain(&mut sim, Config::default());
-
-    assert_eq!(
-        sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
-    );
-    sim.store(8, KEY, 5, WirePublishMode::Write(Bytes(b"v".to_vec())));
-    assert_eq!(
-        sim.store(8, KEY, 4, WirePublishMode::Refresh),
-        rpc::Response::Error(RpcError::Outdated { revision: 5 })
-    );
-    assert_eq!(
-        sim.store(8, KEY, 6, WirePublishMode::Delete),
-        rpc::Response::Published(PublishRsp {
-            created: false,
-            lifetime: Millis(60_000),
-        })
-    );
-    // the tombstone reached the replica, which answers NotFound on the path
-    sim.set_down(1, true);
-    assert_eq!(
-        sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
-    );
-}
-
-/// A replica on the path answers from its live entry, the whole Single, Array or
-/// Dictionary, even if the selected element is missing: it eventually holds the state of
-/// the root (DHT-11), so lookups of missing elements are spread across the replicas
-/// (DHT-6).
-#[test]
-fn replicas_answer_missing_elements_of_their_entries() {
-    let mut sim = Sim::new();
-    chain(&mut sim, Config::default());
-    // the root of both keys is 1, 2 is a replica on the path from 8
-    const ARRAY: u128 = 1;
-    let index = |i| Some(api::Selector::Index(i));
-    sim.put(8, KEY, EntryType::Dictionary, identifier("x"), b"1")
-        .unwrap();
-    sim.put(8, ARRAY, EntryType::Array, index(0), b"1").unwrap();
-
-    let sent_by_root = sim.sent_by(1);
-    assert_eq!(sim.get(8, KEY, identifier("z")), Err(api::Error::NotFound));
-    assert_eq!(sim.get(8, ARRAY, index(5)), Err(api::Error::NotFound));
-    assert_eq!(sim.sent_by(1), sent_by_root);
-}
-
-#[test]
-fn hop_limit_stops_routing() {
-    let mut sim = Sim::new();
-    chain(
-        &mut sim,
-        Config {
-            max_hops: 1,
-            ..Config::default()
-        },
-    );
-
-    // 8 forwards (hop 1), 2 must not forward again
-    assert_eq!(
-        sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::HopLimit))
-    );
-    // 2 is one hop closer
-    assert_eq!(
-        sim.fetch(2, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
-    );
-}
-
-#[test]
-fn disconnected_node_answers_routed_requests() {
-    let mut sim = Sim::new();
-    chain(&mut sim, Config::default());
-    sim.event(8, KiraEvent::Disconnected);
-    assert_eq!(
-        sim.fetch(8, KEY),
-        Some(rpc::Response::Error(RpcError::NotFound))
-    );
-}
-
-#[test]
-fn syncs_are_chunked() {
-    let unit = |size| WireUnit {
-        digest: WireDigest {
-            key: WireOption(None),
-            revision: 1,
-            exists: true,
-            remaining: Millis(1000),
-            token: Token([0; 32]),
-        },
-        value: WireUnitValue::Bytes(Bytes(vec![0; size])),
-    };
-    assert_eq!(chunks(Vec::new(), unit_size).len(), 0);
-    assert_eq!(chunks(vec![unit(10); 3], unit_size).len(), 1);
-    let sizes: Vec<usize> = chunks(vec![unit(20_000); 5], unit_size)
-        .iter()
-        .map(Vec::len)
-        .collect();
-    assert_eq!(sizes, vec![2, 2, 1]);
-    // every chunk fits into a datagram
-    for chunk in chunks(vec![unit(16 * 1024); 7], unit_size) {
-        let message = rpc::Message::new(
-            1,
-            rpc::Request::Sync(SyncReq {
-                origin: Origin {
-                    id: NodeId::from(1),
-                    address: address(1),
-                },
-                key: NodeId::from(1),
-                entry_type: WireEntryType::Single,
-                acknowledge: true,
-                content: SyncContent::Values(List(chunk)),
-            }),
-        );
-        assert!(message.encode().unwrap().len() <= crate::rpc::MAX_DATAGRAM);
-    }
+    sim.converge();
 }
 
 /// k = 3
@@ -639,6 +565,85 @@ fn config3() -> Config {
 /// 6 nodes, k = 3; [KEY] is closest to 1, 2 and 3.
 fn six(sim: &mut Sim) {
     sim.mesh(&[1, 2, 3, 4, 5, 6], &config3());
+}
+
+/// The isolated node 128 stores KEY, then learns 1, the closest node to the key, and
+/// 129, 130 and 131, its own 3 closest contacts: it seeds 1, then drains the entry, as it
+/// isn't a replica anymore.
+fn rejoin_128(sim: &mut Sim, config: &Config) {
+    sim.mesh(&[129, 130, 131], config);
+    sim.spawn(128, config);
+    sim.event(128, KiraEvent::Disconnected);
+    sim.put(128, KEY, EntryType::Single, None, b"a").unwrap();
+    sim.event(
+        128,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+            key_ip_prefix: None,
+        }),
+    );
+    sim.knows(128, &[1, 129, 130, 131]);
+}
+
+impl Sim {
+    /// Lets the node `id` hand its draining entry `key` over now, like its re-replication
+    /// rounds do.
+    fn handover(&mut self, id: u128, key: u128) {
+        let dht = self.nodes.get_mut(&address(id)).expect("running");
+        // the core's clock is the time of its last input or timeout
+        dht.handle_timeout(self.now);
+        dht.handover(NodeId::from(key));
+        self.take_outputs(address(id));
+    }
+}
+
+/// 128 drains KEY: all attempts of the seeding and handover to 1 failed while 1 was
+/// unreachable.
+fn failed_handover_from_128(sim: &mut Sim) {
+    let config = Config {
+        redundancy: 3,
+        // no re-replication rounds within the test
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    rejoin_128(sim, &config);
+    sim.advance(Duration::from_secs(200));
+    sim.set_down(1, false);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+}
+
+// ---------------------------------------------------------------------------
+// Section 6: the application interface
+// ---------------------------------------------------------------------------
+
+/// The module checks the arguments of an operation against the entry type before it
+/// sends anything (Section 6.1); it doesn't translate between index and identifier.
+#[test]
+fn arguments_are_checked_before_anything_is_sent() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+    let sent = sim.sent_by(8);
+    let index = Some(api::Selector::Index(0));
+    assert_eq!(
+        sim.put(8, KEY, EntryType::Single, index.clone(), b"v"),
+        Err(api::Error::invalid_argument("selector"))
+    );
+    assert_eq!(
+        sim.put(8, KEY, EntryType::Array, None, b"v"),
+        Err(api::Error::invalid_argument("selector"))
+    );
+    assert_eq!(
+        sim.put(8, KEY, EntryType::Dictionary, index.clone(), b"v"),
+        Err(api::Error::Unsupported)
+    );
+    assert_eq!(
+        sim.delete(8, KEY, EntryType::Array, identifier("a")),
+        Err(api::Error::Unsupported)
+    );
+    assert_eq!(sim.sent_by(8), sent);
 }
 
 #[test]
@@ -665,46 +670,6 @@ fn put_and_get_across_nodes() {
 }
 
 #[test]
-fn only_the_owner_changes_an_entry() {
-    let mut sim = Sim::new();
-    six(&mut sim);
-    let (owner, other) = (5, 6);
-
-    sim.put(owner, KEY, EntryType::Single, None, b"a").unwrap();
-    assert_eq!(
-        sim.put(other, KEY, EntryType::Single, None, b"b"),
-        Err(api::Error::PermissionDenied)
-    );
-    assert_eq!(
-        sim.delete(other, KEY, EntryType::Single, None),
-        Err(api::Error::PermissionDenied)
-    );
-    assert_eq!(
-        sim.put(
-            other,
-            KEY,
-            EntryType::Array,
-            Some(api::Selector::Index(0)),
-            b"b"
-        ),
-        Err(api::Error::Unsupported)
-    );
-
-    let granted = sim.put(owner, KEY, EntryType::Single, None, b"c").unwrap();
-    // the tombstone expires with the entry (DHT-5)
-    let tombstone = sim.delete(owner, KEY, EntryType::Single, None).unwrap();
-    assert!(Duration::ZERO < tombstone && tombstone <= granted);
-    assert_eq!(sim.values(other, KEY), Err(api::Error::NotFound));
-    // the tombstone keeps the key until it expires (APP-5)
-    assert_eq!(
-        sim.put(other, KEY, EntryType::Single, None, b"d"),
-        Err(api::Error::PermissionDenied)
-    );
-    sim.put(owner, KEY, EntryType::Single, None, b"e").unwrap();
-    assert_eq!(sim.values(other, KEY), Ok(vec![b"e".to_vec()]));
-}
-
-#[test]
 fn calls_take_effect_in_call_order() {
     let mut sim = Sim::new();
     six(&mut sim);
@@ -721,28 +686,6 @@ fn calls_take_effect_in_call_order() {
         assert!(sim.response(request).is_ok());
     }
     assert_eq!(sim.values(1, KEY), Ok(vec![b"3".to_vec()]));
-}
-
-#[test]
-fn owner_relearns_its_revision_after_a_restart() {
-    let mut sim = Sim::new();
-    let config = config3();
-    sim.mesh(&[1, 2, 3, 4, 5], &config);
-    sim.spawn(6, &config);
-    sim.knows(6, &[1, 2, 3, 4, 5]);
-    for id in 1..=5 {
-        sim.knows(id, &[6]);
-    }
-    for value in [b"a", b"b", b"c"] {
-        sim.put(6, KEY, EntryType::Single, None, value).unwrap();
-    }
-
-    // restarted with the same secret but without revisions
-    sim.spawn(6, &config);
-    sim.knows(6, &[1, 2, 3, 4, 5]);
-    sim.put(6, KEY, EntryType::Single, None, b"d").unwrap();
-    assert_eq!(sim.values(1, KEY), Ok(vec![b"d".to_vec()]));
-    sim.delete(6, KEY, EntryType::Single, None).unwrap();
 }
 
 #[test]
@@ -783,8 +726,7 @@ fn dictionaries_and_arrays() {
     assert_eq!(sim.values(reader, 7), Ok(vec![b"x".to_vec()]));
 }
 
-/// Without contacts or kirad, a node is the root of every key for its own operations
-/// (DHT-21).
+/// Without contacts or kirad, a node is the root of every key for its own operations.
 #[test]
 fn isolated_node_is_root_of_every_key() {
     let mut sim = Sim::new();
@@ -810,8 +752,7 @@ fn isolated_node_is_root_of_every_key() {
     assert_eq!(sim.sent(), 0);
 }
 
-/// An entry stored while disconnected reaches its root once the node reconnects
-/// (DHT-13, DHT-21).
+/// An entry stored while disconnected reaches its root once the node reconnects.
 #[test]
 fn entries_stored_while_disconnected_reach_the_root() {
     let mut sim = Sim::new();
@@ -826,252 +767,181 @@ fn entries_stored_while_disconnected_reach_the_root() {
         KiraEvent::Connected(Node {
             id: NodeId::from(9),
             address: address(9),
+            key_ip_prefix: None,
         }),
     );
     // 1 is the root of KEY and appears first
     sim.knows(9, &[1, 2, 3, 4, 5, 6]);
+    sim.wait_churn_delay();
     assert_eq!(sim.values(5, KEY), Ok(vec![b"a".to_vec()]));
     // 1 is among the 3 closest contacts of 9 (1, 3 and 2), so 9 is a replica
     assert_eq!(sim.dump(9)[0].role, api::Role::Replica);
 }
 
-/// The isolated node 128 stores KEY, then learns 1, the closest node to the key, and
-/// 129, 130 and 131, its own 3 closest contacts: it transfers the entry to 1 (DHT-13).
-fn transfer_from_128(sim: &mut Sim, config: &Config) {
-    sim.mesh(&[129, 130, 131], config);
-    sim.spawn(128, config);
-    sim.event(128, KiraEvent::Disconnected);
-    sim.put(128, KEY, EntryType::Single, None, b"a").unwrap();
-    sim.event(
-        128,
-        KiraEvent::Connected(Node {
-            id: NodeId::from(128),
-            address: address(128),
-        }),
+/// The cores are deterministic: the same inputs at the same times give the same
+/// datagrams.
+#[test]
+fn simulations_repeat_exactly() {
+    fn run() -> (Vec<(Ipv6Addr, usize)>, Vec<api::LocalEntry>) {
+        let mut sim = Sim::new();
+        let config = Config {
+            redundancy: 3,
+            restore_interval: Duration::from_secs(60),
+            ..Config::default()
+        };
+        sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+        sim.put_with(6, KEY, EntryType::Single, None, b"v", true)
+            .unwrap();
+        sim.put(5, 7, EntryType::Dictionary, identifier("a"), b"w")
+            .unwrap();
+        sim.spawn(3, &config);
+        sim.knows(3, &[1, 2, 4, 5, 6]);
+        sim.advance(Duration::from_secs(3000));
+        let sent = sim.sent.iter().map(|(a, n)| (*a, *n)).collect();
+        (sent, sim.dump(3))
+    }
+    assert_eq!(run(), run());
+}
+
+// ---------------------------------------------------------------------------
+// Section 9: routing of requests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn publish_is_routed_to_root_and_replicated() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+
+    let sent_by_root = sim.sent_by(1);
+    let response = sim.accept(8, KEY, 1, WirePublishMode::Write(Bytes(b"v".to_vec())));
+    assert_eq!(
+        response,
+        rpc::Response::Published(PublishRsp {
+            created: true,
+            lifetime: Millis(60_000),
+        })
     );
-    sim.knows(128, &[1, 129, 130, 131]);
-}
+    // the response and one direct store to the other replica, no digest round trip
+    assert_eq!(sim.sent_by(1) - sent_by_root, 2);
 
-/// A node that isn't a replica of a key anymore deletes its entry once the closest node
-/// it knows confirmed to hold it, and syncs it nowhere else (DHT-17, DHT-24).
-#[test]
-fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
-    let mut sim = Sim::new();
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(3600),
-        collect_interval: Duration::from_secs(60),
-        ..Config::default()
-    };
-    sim.spawn(1, &config);
-    transfer_from_128(&mut sim, &config);
-    assert!(sim.holds(1, KEY));
-    // 1 confirmed the transfer while 128 still knew only 1; it isn't among the 3 closest
-    // contacts of 128 now, so 128 drains the entry again before it is dislodged
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
-
-    let sent = sim.sent_by(128);
-    sim.advance(Duration::from_secs(10));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
-    sim.advance(Duration::from_secs(290));
-    assert!(!sim.holds(128, KEY));
-    for neighbor in [129, 130, 131] {
-        assert!(!sim.holds(neighbor, KEY));
-    }
-    // the acknowledged digest to 1
-    assert_eq!(sim.sent_by(128) - sent, 1);
-}
-
-/// A node that received an entry without being root or replica of its key, e.g. by a
-/// transfer from a node that didn't know the root, keeps it until the root confirmed to
-/// hold it (DHT-24).
-#[test]
-fn received_entries_of_no_replica_drain_to_the_root() {
-    let mut sim = Sim::new();
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(3600),
-        collect_interval: Duration::from_secs(60),
-        ..Config::default()
-    };
-    // 1 is the root of KEY; 16 knows it, but 17, 18 and 19 are its closest contacts
-    for id in [1, 16, 17, 18, 19, 32] {
-        sim.spawn(id, &config);
-    }
-    sim.knows(16, &[1, 17, 18, 19]);
-    // 1 can't be reached while 16 receives the entry
+    // the root replicated to 2, which answers fetches on the path
+    assert_eq!(value(sim.fetch(2, KEY)), b"v");
     sim.set_down(1, true);
-    sim.event(32, KiraEvent::Disconnected);
-    sim.put(32, KEY, EntryType::Single, None, b"v").unwrap();
-    sim.event(
-        32,
-        KiraEvent::Connected(Node {
-            id: NodeId::from(32),
-            address: address(32),
-        }),
-    );
-    // 32 transfers the entry to 16, which it takes for the new root; 16 drains it on
-    // receipt, it never was root or replica
-    sim.knows(32, &[16]);
-    assert!(sim.holds(16, KEY));
-    assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
-    sim.set_down(1, false);
-    assert!(!sim.holds(1, KEY));
-
-    // instead of forwarding it, 16 drains the entry to 1 a few seconds later, before
-    // any collect, and deletes it with a collect after 1 confirmed to hold it
-    sim.advance(Duration::from_secs(10));
-    assert!(sim.holds(1, KEY));
-    assert_eq!(sim.dump(16)[0].role, api::Role::Dislodged);
-    sim.advance(Duration::from_secs(300));
-    assert!(!sim.holds(16, KEY));
+    assert_eq!(value(sim.fetch(8, KEY)), b"v");
 }
 
-/// A root never deletes an entry it didn't transfer: it drains, restoring it
-/// periodically, until the new root confirms that it holds it or the entry expires
-/// (DHT-24).
 #[test]
-fn entries_drain_until_the_transfer_is_confirmed() {
+fn root_answers_not_found_and_errors() {
     let mut sim = Sim::new();
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(20),
-        collect_interval: Duration::from_secs(60),
-        ..Config::default()
-    };
-    // the DHT module of 1 isn't running: all attempts of the transfer fail
-    transfer_from_128(&mut sim, &config);
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    chain(&mut sim, Config::default());
 
-    // through collects and the fallback syncs to 1, 129 and 130
-    sim.advance(Duration::from_secs(300));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
-    assert!(sim.holds(129, KEY) && sim.holds(130, KEY));
-    // the entry expires after 600 s, which ends the draining
-    sim.advance(Duration::from_secs(400));
-    assert!(!sim.holds(128, KEY));
-}
-
-impl Sim {
-    /// Lets the node `id` sync its draining entry `key` now, like its re-replication
-    /// does after the transfer failed (DHT-24).
-    fn sync_draining(&mut self, id: u128, key: u128) {
-        let dht = self.nodes.get_mut(&address(id)).expect("running");
-        dht.sync_draining(NodeId::from(key));
-        self.take_outputs(address(id));
-    }
-}
-
-/// 128 drains KEY: all attempts of the transfer to 1 failed while 1 was unreachable.
-fn failed_transfer_from_128(sim: &mut Sim) {
-    let config = Config {
-        redundancy: 3,
-        // no re-replication rounds within the test
-        restore_interval: Duration::from_secs(3600),
-        ..Config::default()
-    };
-    sim.spawn(1, &config);
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
+    );
+    sim.accept(8, KEY, 5, WirePublishMode::Write(Bytes(b"v".to_vec())));
+    assert_eq!(
+        sim.accept(8, KEY, 4, WirePublishMode::Refresh),
+        rpc::Response::Error(rpc::RpcError::Outdated { revision: 5 })
+    );
+    assert_eq!(
+        sim.accept(8, KEY, 6, WirePublishMode::Delete),
+        rpc::Response::Published(PublishRsp {
+            created: false,
+            lifetime: Millis(60_000),
+        })
+    );
+    // the tombstone reached the replica, which answers NotFound on the path
     sim.set_down(1, true);
-    transfer_from_128(sim, &config);
-    sim.advance(Duration::from_secs(200));
-    sim.set_down(1, false);
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
-}
-
-/// The new root that lacks a draining entry pulls it and only then acknowledges the
-/// digest, which ends the draining; with the Pull lost, it isn't confirmed (DHT-24).
-#[test]
-fn draining_ends_once_the_new_root_pulled_the_entry() {
-    let mut sim = Sim::new();
-    failed_transfer_from_128(&mut sim);
-    assert!(!sim.holds(1, KEY));
-
-    // the digests leave 128, then 128 is cut off: the Pulls of 1, 129 and 130 get lost
-    sim.sync_draining(128, KEY);
-    sim.set_down(128, true);
-    sim.settle();
-    sim.set_down(128, false);
-    assert!(!sim.holds(1, KEY));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
-
-    sim.sync_draining(128, KEY);
-    sim.settle();
-    assert!(sim.holds(1, KEY));
-    // 1 isn't among the 3 closest contacts of 128
-    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
-}
-
-/// The new root that already holds a draining entry acknowledges the digest right away,
-/// without pulling (DHT-24).
-#[test]
-fn draining_ends_at_once_if_the_new_root_holds_the_entry() {
-    let mut sim = Sim::new();
-    failed_transfer_from_128(&mut sim);
-    // 1 gets the entry by a sync that isn't the transfer
-    let dht = sim.nodes.get_mut(&address(128)).expect("running");
-    dht.sync_acknowledged(address(1), NodeId::from(KEY), SyncReason::Seeding);
-    sim.take_outputs(address(128));
-    sim.settle();
-    assert!(sim.holds(1, KEY));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
-
-    let sent = sim.sent_by(1);
-    sim.sync_draining(128, KEY);
-    sim.settle();
-    // the acknowledgement only
-    assert_eq!(sim.sent_by(1) - sent, 1);
-    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
-}
-
-/// A draining node that becomes root again, as the closer contacts vanished, keeps the
-/// entry as root (DHT-24).
-#[test]
-fn draining_entries_return_to_root() {
-    let mut sim = Sim::new();
-    failed_transfer_from_128(&mut sim);
-    sim.event(128, KiraEvent::Contact(ContactEvent::Invalid(contact(1))));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
-    // a later collect keeps it
-    sim.advance(Duration::from_secs(200));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
-}
-
-/// A dislodged entry may be outdated, so the node forwards Fetches instead of answering
-/// them with it (DHT-6, DHT-17).
-#[test]
-fn dislodged_entries_answer_no_fetches() {
-    let mut sim = Sim::new();
-    let config = config3();
-    sim.mesh(&[1, 2, 3, 129, 130, 131], &config);
-    sim.put(3, KEY, EntryType::Single, None, b"net").unwrap();
-
-    // another owner stores the key while disconnected
-    sim.spawn(128, &config);
-    sim.event(128, KiraEvent::Disconnected);
-    sim.put(128, KEY, EntryType::Single, None, b"own").unwrap();
-
-    sim.event(
-        128,
-        KiraEvent::Connected(Node {
-            id: NodeId::from(128),
-            address: address(128),
-        }),
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
     );
-    // the replicas 1, 2 and 3 reject its sync: the entry has another owner
-    sim.knows(128, &[1, 2, 3, 129, 130, 131]);
-    // 200 reaches the key via 128
-    sim.spawn(200, &config);
-    sim.knows(200, &[128]);
+}
 
-    // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131): it drains the
-    // entry until 1 confirmed to hold the key (DHT-24), then it is dislodged
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
-    assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
-    sim.advance(Duration::from_secs(10));
-    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
-    assert!(sim.holds(128, KEY));
-    assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
-    assert_eq!(sim.values(200, KEY), Ok(vec![b"net".to_vec()]));
+/// A replica on the path answers only if it holds the selected element, a value or a
+/// tombstone: it may lack an element the root holds, so it forwards lookups of missing
+/// elements to the root.
+#[test]
+fn replicas_forward_fetches_of_missing_elements() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+    // the root of both keys is 1, 2 is a replica on the path from 8
+    const ARRAY: u128 = 1;
+    let index = |i| Some(api::Selector::Index(i));
+    sim.put(8, KEY, EntryType::Dictionary, identifier("x"), b"1")
+        .unwrap();
+    sim.put(8, ARRAY, EntryType::Array, index(0), b"1").unwrap();
+
+    let sent_by_root = sim.sent_by(1);
+    assert_eq!(sim.get(8, KEY, identifier("z")), Err(api::Error::NotFound));
+    assert_eq!(sim.get(8, ARRAY, index(5)), Err(api::Error::NotFound));
+    // the root answered both
+    assert_eq!(sim.sent_by(1) - sent_by_root, 2);
+}
+
+/// With key-based routing, the origin sends a Publish to the KeyIP of its key: it reaches
+/// the root without passing the DHT modules in between. A Fetch still goes hop by hop, so
+/// that replicas on the path can answer it.
+#[test]
+fn publish_is_routed_by_key_ip() {
+    let mut sim = Sim::new();
+    sim.key_routing = true;
+    chain(&mut sim, Config::default());
+    let sent = sim.sent_by(2);
+    sim.put(8, KEY, EntryType::Single, None, b"v").unwrap();
+    // 2 forwarded the Stat that learns the revision, but not the Publish
+    assert_eq!(sim.sent_by(2) - sent, 1);
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.values(8, KEY), Ok(vec![b"v".to_vec()]));
+}
+
+/// The node a KeyIP is delivered to forwards a Publish to the NodeIP of a closer contact it
+/// knows, e.g. while kirad's view lags behind: a KeyIP would be delivered to itself again.
+#[test]
+fn key_routed_publish_is_forwarded_by_node_ip() {
+    let mut sim = Sim::new();
+    sim.key_routing = true;
+    chain(&mut sim, Config::default());
+    // key-based routing delivers to 2, which knows 1, the root
+    sim.key_owner = Some(address(2));
+    sim.put(8, KEY, EntryType::Single, None, b"v").unwrap();
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.values(8, KEY), Ok(vec![b"v".to_vec()]));
+}
+
+#[test]
+fn hop_limit_stops_routing() {
+    let mut sim = Sim::new();
+    chain(
+        &mut sim,
+        Config {
+            max_hops: 1,
+            ..Config::default()
+        },
+    );
+
+    // 8 forwards (hop 1), 2 must not forward again
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(rpc::RpcError::HopLimit))
+    );
+    // 2 is one hop closer
+    assert_eq!(
+        sim.fetch(2, KEY),
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
+    );
+}
+
+#[test]
+fn disconnected_node_answers_routed_requests() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+    sim.event(8, KiraEvent::Disconnected);
+    assert_eq!(
+        sim.fetch(8, KEY),
+        Some(rpc::Response::Error(rpc::RpcError::NotFound))
+    );
 }
 
 #[test]
@@ -1084,78 +954,98 @@ fn unreachable_root() {
         sim.put(6, KEY, EntryType::Single, None, b"a"),
         Err(api::Error::Timeout)
     );
-    // a routed request is sent once
-    assert_eq!(sim.now - start, Config::default().rpc_timeout);
+    // a routed request waits 0.5, 1, 2, 4, 8 and 16 s, each jittered by 0.5–1.5×
+    let policy = Config::default().key_routed_retry;
+    let total = policy.first_wait * (2u32.pow(policy.retries + 1) - 1);
+    let took = sim.now - start;
+    assert!(total / 2 <= took && took <= total * 3 / 2, "took {took:?}");
     assert_eq!(
         sim.put(6, KEY, EntryType::Single, None, &[0; 20_000]),
         Err(api::Error::TooLarge)
     );
 }
 
+/// The origin repeats a routed request that got no response: a lost datagram doesn't fail
+/// the operation.
 #[test]
-fn entries_move_to_a_closer_new_node() {
+fn origin_repeats_lost_requests() {
     let mut sim = Sim::new();
-    let config = config3();
-    sim.mesh(&[2, 3, 4, 5, 6], &config);
-    sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
+    six(&mut sim);
+    sim.set_down(1, true);
+    let put = sim.submit(
+        6,
+        Sim::put_request(KEY, EntryType::Single, None, b"a", false),
+    );
+    sim.advance(Config::default().key_routed_retry.first_wait / 4);
+    sim.set_down(1, false);
+    assert!(matches!(sim.response(put), Ok(Answer::Put(_))));
+    assert_eq!(sim.values(6, KEY), Ok(vec![b"a".to_vec()]));
+}
 
-    // 1 is closer than the root 2 and gets the entry from it (DHT-13)
-    sim.spawn(1, &config);
-    sim.knows(1, &[2, 3, 4, 5, 6]);
-    for id in 2..=6 {
-        sim.knows(id, &[1]);
-    }
-    assert!(sim.holds(1, KEY));
-    assert_eq!(sim.dump(1)[0].role, api::Role::Root);
+// ---------------------------------------------------------------------------
+// Section 10: publication by the data owner
+// ---------------------------------------------------------------------------
 
-    // 4 knows 3 nodes closer to the key now, but stays a replica: 1, the closest node
-    // to the key, is among its 3 closest contacts (5, 6 and 1)
-    sim.advance(config.collect_interval * 2);
-    assert_eq!(sim.dump(4)[0].role, api::Role::Replica);
-    assert!(sim.holds(2, KEY) && sim.holds(3, KEY));
-    assert_eq!(sim.values(6, KEY), Ok(vec![b"v".to_vec()]));
+#[test]
+fn only_the_owner_changes_an_entry() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    let (owner, other) = (5, 6);
+
+    sim.put(owner, KEY, EntryType::Single, None, b"a").unwrap();
+    assert_eq!(
+        sim.put(other, KEY, EntryType::Single, None, b"b"),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(
+        sim.delete(other, KEY, EntryType::Single, None),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(
+        sim.put(
+            other,
+            KEY,
+            EntryType::Array,
+            Some(api::Selector::Index(0)),
+            b"b"
+        ),
+        Err(api::Error::Unsupported)
+    );
+
+    let granted = sim.put(owner, KEY, EntryType::Single, None, b"c").unwrap();
+    // the tombstone expires with the entry
+    let tombstone = sim.delete(owner, KEY, EntryType::Single, None).unwrap();
+    assert!(Duration::ZERO < tombstone && tombstone <= granted);
+    assert_eq!(sim.values(other, KEY), Err(api::Error::NotFound));
+    // the tombstone keeps the key until it expires
+    assert_eq!(
+        sim.put(other, KEY, EntryType::Single, None, b"d"),
+        Err(api::Error::PermissionDenied)
+    );
+    sim.put(owner, KEY, EntryType::Single, None, b"e").unwrap();
+    assert_eq!(sim.values(other, KEY), Ok(vec![b"e".to_vec()]));
 }
 
 #[test]
-fn re_replication_repairs_a_replica() {
-    let mut sim = Sim::new();
-    // well below the lifetime of the entry
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(60),
-        ..Config::default()
-    };
-    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
-    sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
-
-    // replica 3 restarts empty; the others keep it as contact, so no seeding
-    sim.spawn(3, &config);
-    sim.knows(3, &[1, 2, 4, 5, 6]);
-    assert!(!sim.holds(3, KEY));
-
-    let sent = sim.sent();
-    sim.advance(config.restore_interval * 2);
-    assert!(sim.holds(3, KEY));
-    // digests suppress each other: far fewer than every replica restoring every round
-    assert!(sim.sent() - sent < 30, "{}", sim.sent() - sent);
-}
-
-#[test]
-fn entries_expire_everywhere() {
+fn owner_relearns_its_revision_after_a_restart() {
     let mut sim = Sim::new();
     let config = config3();
-    sim.mesh(&[1, 2, 3, 4], &config);
-    sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
-
-    // granted 600 s; syncs and reads don't extend it
-    sim.advance(Duration::from_secs(300));
-    assert_eq!(sim.values(4, KEY), Ok(vec![b"v".to_vec()]));
-    sim.advance(Duration::from_secs(301));
-    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
-    sim.advance(config.collect_interval * 2);
-    for id in 1..=4 {
-        assert!(!sim.holds(id, KEY));
+    sim.mesh(&[1, 2, 3, 4, 5], &config);
+    sim.spawn(6, &config);
+    sim.knows(6, &[1, 2, 3, 4, 5]);
+    for id in 1..=5 {
+        sim.knows(id, &[6]);
     }
+    for value in [b"a", b"b", b"c"] {
+        sim.put(6, KEY, EntryType::Single, None, value).unwrap();
+    }
+
+    // restarted with the same secret but without revisions
+    sim.spawn(6, &config);
+    sim.knows(6, &[1, 2, 3, 4, 5]);
+    sim.put(6, KEY, EntryType::Single, None, b"d").unwrap();
+    assert_eq!(sim.values(1, KEY), Ok(vec![b"d".to_vec()]));
+    sim.delete(6, KEY, EntryType::Single, None).unwrap();
 }
 
 #[test]
@@ -1201,6 +1091,37 @@ fn keep_alive_stores_a_lost_entry_again() {
     assert_eq!(sim.values(4, KEY), Ok(vec![b"kept".to_vec()]));
 }
 
+/// A kept-alive delete keeps the element deleted and reserved for its owner beyond the
+/// lifetime of the tombstone, even if the root lost it, and a later put of the owner
+/// writes the value over it.
+#[test]
+fn kept_alive_deletes_keep_the_key_reserved() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    // a delete of a key that doesn't exist creates the tombstone
+    sim.delete_with(6, KEY, EntryType::Single, None, true)
+        .unwrap();
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+
+    // the root and its k closest contacts restart empty
+    for id in [1, 2, 3, 4] {
+        sim.spawn(id, &config);
+        let others: Vec<u128> = (1..=6).filter(|other| *other != id).collect();
+        sim.knows(id, &others);
+    }
+    // beyond the lifetime of the tombstone, the refreshes recreated it
+    sim.advance(Duration::from_secs(900));
+    assert_eq!(
+        sim.put(5, KEY, EntryType::Single, None, b"other"),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+
+    sim.put(6, KEY, EntryType::Single, None, b"mine").unwrap();
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"mine".to_vec()]));
+}
+
 #[test]
 fn keep_alive_stops_when_another_node_owns_the_key() {
     let mut sim = Sim::new();
@@ -1227,8 +1148,50 @@ fn keep_alive_stops_when_another_node_owns_the_key() {
     assert_eq!(sim.values(4, KEY), Ok(vec![b"second".to_vec()]));
 }
 
+// ---------------------------------------------------------------------------
+// Section 12.1: the sync exchange
+// ---------------------------------------------------------------------------
+
+#[test]
+fn syncs_are_chunked() {
+    let unit = |size| WireUnit {
+        digest: WireDigest {
+            key: WireOption(None),
+            revision: 1,
+            exists: true,
+            remaining: Millis(1000),
+            token: Token([0; 32]),
+        },
+        value: WireUnitValue::Bytes(Bytes(vec![0; size])),
+    };
+    assert_eq!(chunks(Vec::new(), unit_size).len(), 0);
+    assert_eq!(chunks(vec![unit(10); 3], unit_size).len(), 1);
+    let sizes: Vec<usize> = chunks(vec![unit(20_000); 5], unit_size)
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(sizes, vec![2, 2, 1]);
+    // every chunk fits into a datagram
+    for chunk in chunks(vec![unit(16 * 1024); 7], unit_size) {
+        let message = rpc::Message::new(
+            1,
+            rpc::Request::Sync(SyncReq {
+                origin: Origin {
+                    id: NodeId::from(1),
+                    address: address(1),
+                },
+                key: NodeId::from(1),
+                entry_type: WireEntryType::Single,
+                acknowledge: true,
+                content: SyncContent::Values(List(chunk)),
+            }),
+        );
+        assert!(message.encode().unwrap().len() <= crate::rpc::MAX_DATAGRAM);
+    }
+}
+
 /// The values of a large Dictionary don't fit into one proactive Sync: they are sent
-/// in chunks, each acknowledged before the next (DHT-13).
+/// in chunks, each acknowledged before the next.
 #[test]
 fn large_seedings_are_sent_in_chunks() {
     let mut sim = Sim::new();
@@ -1252,15 +1215,18 @@ fn large_seedings_are_sent_in_chunks() {
     for id in 2..=5 {
         sim.knows(id, &[1]);
     }
+    let sent_by_others = sim.sent_by(3) + sim.sent_by(4);
+    sim.wait_churn_delay();
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
-    // one acknowledgement per chunk and no Pull; as root, 1 knows no closer node and
-    // doesn't forward the received pairs (DHT-22)
+    // one acknowledgement per chunk and no Pull; as root, 1 replicates the received pairs
+    // once by a digest at its other replicas 3 and 4, which hold them already
     sim.advance(Duration::from_secs(10));
-    assert_eq!(sim.sent_by(1), 4);
+    assert_eq!(sim.sent_by(1), 4 + 2);
+    assert_eq!(sim.sent_by(3) + sim.sent_by(4), sent_by_others);
 }
 
 /// The values of a large Dictionary don't fit into one Pulled response: the receiver of
-/// a digest pulls the remaining pairs again (DHT-15).
+/// a digest pulls the remaining pairs again.
 #[test]
 fn large_digests_are_pulled_in_rounds() {
     let mut sim = Sim::new();
@@ -1293,7 +1259,7 @@ fn large_digests_are_pulled_in_rounds() {
     assert!(!sim.holds(2, KEY));
 
     // the next re-replication of 1, a digest; the ones sent while 2 was down count as
-    // recent syncs (DHT-14)
+    // recent syncs
     let sent = sim.sent_by(2);
     let deadline = sim.now + config.restore_interval * 2;
     while sim
@@ -1308,7 +1274,36 @@ fn large_digests_are_pulled_in_rounds() {
     assert_eq!(sim.sent_by(2) - sent, 4);
 }
 
-/// The seeding (DHT-13) is acknowledged and repeated until the new contact's
+// ---------------------------------------------------------------------------
+// Section 12.2: seeding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn entries_move_to_a_closer_new_node() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[2, 3, 4, 5, 6], &config);
+    sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // 1 is closer than the root 2 and gets the entry from it
+    sim.spawn(1, &config);
+    sim.knows(1, &[2, 3, 4, 5, 6]);
+    for id in 2..=6 {
+        sim.knows(id, &[1]);
+    }
+    sim.wait_churn_delay();
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(1)[0].role, api::Role::Root);
+
+    // 4 knows 3 nodes closer to the key now, but stays a replica: 1, the closest node
+    // to the key, is among its 3 closest contacts (5, 6 and 1)
+    sim.advance(config.collect_interval * 2);
+    assert_eq!(sim.dump(4)[0].role, api::Role::Replica);
+    assert!(sim.holds(2, KEY) && sim.holds(3, KEY));
+    assert_eq!(sim.values(6, KEY), Ok(vec![b"v".to_vec()]));
+}
+
+/// The seeding is acknowledged and repeated until the new contact's
 /// DHT module answers.
 #[test]
 fn seeding_reaches_a_contact_whose_dht_starts_late() {
@@ -1333,37 +1328,237 @@ fn seeding_reaches_a_contact_whose_dht_starts_late() {
     sim.set_down(1, false);
     assert!(!sim.holds(1, KEY));
 
-    sim.advance(config.rpc_timeout * 3);
+    // the retries of the seeding Sync reach it within the next doubled waits
+    sim.advance(Duration::from_secs(10));
     assert!(sim.holds(1, KEY));
 }
 
-/// The cores are deterministic: the same inputs at the same times give the same
-/// datagrams.
+/// Under churn of its closest contacts, the root answers a put and replicates it at once:
+/// the churn delay holds back only messages triggered by contact changes, and a delayed
+/// Replicate would let replicas answer reads with the old value.
 #[test]
-fn simulations_repeat_exactly() {
-    fn run() -> (Vec<(Ipv6Addr, usize)>, Vec<api::LocalEntry>) {
-        let mut sim = Sim::new();
-        let config = Config {
-            redundancy: 3,
-            restore_interval: Duration::from_secs(60),
-            ..Config::default()
-        };
-        sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
-        sim.put_with(6, KEY, EntryType::Single, None, b"v", true)
-            .unwrap();
-        sim.put(5, 7, EntryType::Dictionary, identifier("a"), b"w")
-            .unwrap();
-        sim.spawn(3, &config);
-        sim.knows(3, &[1, 2, 4, 5, 6]);
-        sim.advance(Duration::from_secs(3000));
-        let sent = sim.sent.iter().map(|(a, n)| (*a, *n)).collect();
-        (sent, sim.dump(3))
+fn churn_doesnt_delay_replication() {
+    let mut sim = Sim::new();
+    // 4 observed contacts; no re-replication within the test
+    let config = Config {
+        redundancy: 3,
+        bucket_size: 1,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+
+    // the contact 3 of the root 2 flaps 5 times: 10 changes saturate the signal
+    for _ in 0..5 {
+        sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
+        sim.knows(2, &[3]);
     }
-    assert_eq!(run(), run());
+    let delay = sim.nodes[&address(2)].churn_delay();
+    assert!(delay > Duration::from_secs(3), "{delay:?}");
+
+    let start = sim.now;
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+    assert!(sim.now - start < Duration::from_secs(1));
+    assert!(sim.holds(2, KEY) && sim.holds(3, KEY) && sim.holds(4, KEY));
 }
 
+/// Under churn of its closest contacts, a root delays the seeding at a new
+/// contact instead of dropping it.
+#[test]
+fn churn_delays_seeding() {
+    let mut sim = Sim::new();
+    // 4 observed contacts; no re-replication within the test
+    let config = Config {
+        redundancy: 3,
+        bucket_size: 1,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // the contact 3 of the root 2 flaps 5 times: 10 changes saturate the signal
+    for _ in 0..5 {
+        sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
+        sim.knows(2, &[3]);
+    }
+    let delay = sim.nodes[&address(2)].churn_delay();
+    assert!(delay > Duration::from_secs(3), "{delay:?}");
+
+    sim.spawn(1, &config);
+    sim.knows(1, &[2, 3, 4, 5]);
+    sim.knows(2, &[1]);
+    assert!(!sim.holds(1, KEY));
+    sim.advance(delay + Duration::from_secs(1));
+    assert!(sim.holds(1, KEY));
+}
+
+/// A seeding Sync is retried by the direct retry policy: each attempt waits twice as long
+/// as the one before, from about 0.5 s, and the next one goes out right away.
+#[test]
+fn seeding_backs_off() {
+    let mut sim = Sim::new();
+    // no re-replication within the test
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2, 3, 4, 5]);
+    let sent = sim.sent_by(2);
+    // only the root 2 syncs at the new contact, after the churn delay of its appearance
+    sim.knows(2, &[1]);
+    while sim.sent_by(2) == sent {
+        sim.advance(Duration::from_millis(100));
+    }
+    let start = sim.now;
+    let mut attempts = vec![(sim.sent_by(2) - sent, Duration::ZERO)];
+    for _ in 0..1000 {
+        sim.advance(Duration::from_millis(100));
+        if sim.sent_by(2) - sent > attempts.len() {
+            attempts.push((sim.sent_by(2) - sent, sim.now - start));
+        }
+    }
+    let times: Vec<Duration> = attempts.iter().map(|(_, at)| *at).collect();
+    let policy = config.direct_retry;
+    assert_eq!(attempts.len() as u32, policy.retries + 1, "{times:?}");
+    let step = Duration::from_millis(100);
+    for (i, pair) in times.windows(2).enumerate() {
+        let backoff = policy.first_wait * 2u32.pow(i as u32);
+        let gap = pair[1] - pair[0];
+        // ±50 % jitter and the steps of the clock; no churn delay in the retries
+        assert!(
+            gap + step >= backoff / 2 && gap <= backoff * 3 / 2 + step,
+            "{times:?}"
+        );
+    }
+}
+
+/// A new contact whose DHT module comes up after the first retries of the seeding
+/// still gets the proactive sync from a later retry.
+#[test]
+fn seeding_reaches_a_contact_up_late() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[2, 3, 4, 5], &config);
+    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
+
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2, 3, 4, 5]);
+    for id in 2..=5 {
+        sim.knows(id, &[1]);
+    }
+    // the last retry goes out after at least half of 0.5 + 1 + 2 + 4 + 8 s
+    sim.advance(Duration::from_secs(7));
+    sim.set_down(1, false);
+    assert!(!sim.holds(1, KEY));
+    sim.advance(Duration::from_secs(60));
+    assert!(sim.holds(1, KEY));
+}
+
+/// A root that learns of a closer node seeds it and stays a replica: if the seeding fails,
+/// re-replication gives the entry to the new root.
+#[test]
+fn root_seeding_a_closer_contact_stays_replica() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    sim.spawn(2, &config);
+    sim.put(2, KEY, EntryType::Single, None, b"v").unwrap();
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(1, &[2]);
+    // 1 is closer to the key: 2 seeds it and is a replica
+    sim.knows(2, &[1]);
+    assert_eq!(sim.dump(2)[0].role, api::Role::Replica);
+
+    // all attempts of the seeding fail
+    sim.advance(Duration::from_secs(200));
+    assert!(!sim.holds(1, KEY));
+    sim.set_down(1, false);
+    sim.advance(Duration::from_secs(120));
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(2)[0].role, api::Role::Replica);
+}
+
+/// A replaced contact counts as gone: a node that wasn't root before doesn't seed the
+/// contact replacing a closer one.
+#[test]
+fn replaced_contacts_dont_make_a_replica_seed() {
+    let mut sim = Sim::new();
+    let config = config3();
+    for id in [1, 2, 4] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(2, &[4]);
+    sim.knows(4, &[2]);
+    sim.converge();
+    sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
+    assert_eq!(sim.dump(4)[0].role, api::Role::Replica);
+
+    let sent = sim.sent_by(4);
+    sim.event(
+        4,
+        KiraEvent::Contact(ContactEvent::Replaced {
+            old: contact(2),
+            new: contact(1),
+        }),
+    );
+    sim.settle();
+    assert_eq!(sim.sent_by(4), sent);
+    assert!(!sim.holds(1, KEY));
+}
+
+// ---------------------------------------------------------------------------
+// Section 12.3: forwarding
+// ---------------------------------------------------------------------------
+
 /// An entry a replica received reaches the root the sender doesn't know, although the
-/// syncs of the sender suppress the re-replication of the replica (DHT-22).
+/// syncs of the sender suppress the re-replication of the replica.
+/// A replica forwards values it received by an acknowledged Sync only to its closest
+/// contact, by an acknowledged digest; the root replicates them once at its other
+/// replicas, which pull them and forward nothing.
+#[test]
+fn forwarding_goes_to_the_closest_contact_and_the_root_replicates() {
+    let mut sim = Sim::new();
+    let config = Config::default();
+    // 1 is the root of KEY; the replicas 2 to 6 know each other
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    sim.spawn(8, &config);
+    // isolated, 8 is the root of every key
+    sim.put(8, KEY, EntryType::Single, None, b"8").unwrap();
+
+    // 8 only knows 2 and seeds it, taking it for the root
+    sim.knows(8, &[2]);
+    sim.knows(2, &[8]);
+    sim.wait_for(|sim| sim.holds(2, KEY));
+    let sent_by_2 = sim.sent_by(2);
+    let sent_by_others: usize = (3..=6).map(|id| sim.sent_by(id)).sum();
+    sim.converge();
+
+    // 2: the acknowledged digest to 1 and the Pulled answering 1's Pull
+    assert_eq!(sim.sent_by(2) - sent_by_2, 2);
+    // 3 to 6 each pull once from 1, after its digest, and forward nothing
+    let pulls: usize = (3..=6).map(|id| sim.sent_by(id)).sum::<usize>() - sent_by_others;
+    assert_eq!(pulls, 4);
+    for id in 1..=6 {
+        assert_eq!(sim.values(id, KEY), Ok(vec![b"8".to_vec()]), "{id}");
+    }
+}
+
 #[test]
 fn received_entries_reach_the_root_behind_the_sender() {
     let mut sim = Sim::new();
@@ -1381,8 +1576,7 @@ fn received_entries_reach_the_root_behind_the_sender() {
     // 8 syncs at 2, which knew 1 before it held the entry
     sim.knows(8, &[2]);
     sim.knows(2, &[8]);
-    sim.settle();
-    assert!(sim.holds(2, KEY));
+    sim.wait_for(|sim| sim.holds(2, KEY));
     // 2 forwards it after a jittered delay of about 3 s
     assert!(!sim.holds(1, KEY));
     sim.advance(Duration::from_secs(5));
@@ -1391,164 +1585,7 @@ fn received_entries_reach_the_root_behind_the_sender() {
     assert_eq!(sim.values(1, KEY), Ok(vec![b"8".to_vec()]));
 }
 
-/// Under churn of its closest contacts, a root delays the seeding at a new
-/// contact (DHT-23) instead of dropping it (DHT-13).
-#[test]
-fn churn_delays_seeding() {
-    let mut sim = Sim::new();
-    // 4 observed contacts; no re-replication within the test
-    let config = Config {
-        redundancy: 3,
-        bucket_size: 1,
-        restore_interval: Duration::from_secs(3600),
-        ..Config::default()
-    };
-    sim.mesh(&[2, 3, 4, 5], &config);
-    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
-
-    // the contact 3 of the root 2 flaps 4 times per window, 3 windows long
-    for _ in 0..3 {
-        for _ in 0..4 {
-            sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
-            sim.knows(2, &[3]);
-        }
-        sim.advance(config.churn_window);
-    }
-    let delay = sim.nodes[&address(2)].clone_churn().delay(sim.now);
-    assert!(delay > Duration::from_secs(10), "{delay:?}");
-
-    sim.spawn(1, &config);
-    sim.knows(1, &[2, 3, 4, 5]);
-    sim.knows(2, &[1]);
-    assert!(!sim.holds(1, KEY));
-    sim.advance(delay + Duration::from_secs(1));
-    assert!(sim.holds(1, KEY));
-}
-
-/// A seeding is attempted 5 times, each attempt waiting twice as long as the
-/// one before, from about 3 s (DHT-13).
-#[test]
-fn seeding_backs_off() {
-    let mut sim = Sim::new();
-    // no re-replication within the test
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(3600),
-        ..Config::default()
-    };
-    sim.mesh(&[2, 3, 4, 5], &config);
-    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
-
-    sim.spawn(1, &config);
-    sim.set_down(1, true);
-    sim.knows(1, &[2, 3, 4, 5]);
-    let start = sim.now;
-    let sent = sim.sent_by(2);
-    // only the root 2 syncs at the new contact
-    sim.knows(2, &[1]);
-    let mut attempts = vec![(sim.sent_by(2) - sent, Duration::ZERO)];
-    for _ in 0..300 {
-        sim.advance(Duration::from_millis(500));
-        if sim.sent_by(2) - sent > attempts.len() {
-            attempts.push((sim.sent_by(2) - sent, sim.now - start));
-        }
-    }
-    let times: Vec<Duration> = attempts.iter().map(|(_, at)| *at).collect();
-    assert_eq!(attempts.len(), 5, "{times:?}");
-    for (i, pair) in times.windows(2).enumerate() {
-        let backoff = Duration::from_secs(3) * 2u32.pow(i as u32);
-        let gap = pair[1] - pair[0];
-        // ±50 % jitter, the steps of the clock and a small churn delay
-        assert!(
-            gap >= backoff / 2 && gap <= backoff * 3 / 2 + Duration::from_secs(1),
-            "{times:?}"
-        );
-    }
-}
-
-/// A new contact whose DHT module comes up half a minute late still gets the proactive
-/// sync (DHT-13).
-#[test]
-fn seeding_reaches_a_contact_up_after_half_a_minute() {
-    let mut sim = Sim::new();
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(3600),
-        ..Config::default()
-    };
-    sim.mesh(&[2, 3, 4, 5], &config);
-    sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
-
-    sim.spawn(1, &config);
-    sim.set_down(1, true);
-    sim.knows(1, &[2, 3, 4, 5]);
-    for id in 2..=5 {
-        sim.knows(id, &[1]);
-    }
-    sim.advance(Duration::from_secs(30));
-    sim.set_down(1, false);
-    assert!(!sim.holds(1, KEY));
-    sim.advance(Duration::from_secs(70));
-    assert!(sim.holds(1, KEY));
-}
-
-/// A root that remains a replica after the transfer drains until the new root confirmed
-/// it, then is a replica (DHT-24).
-#[test]
-fn draining_entries_end_as_replica() {
-    let mut sim = Sim::new();
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(3600),
-        ..Config::default()
-    };
-    sim.spawn(2, &config);
-    sim.put(2, KEY, EntryType::Single, None, b"v").unwrap();
-    sim.spawn(1, &config);
-    sim.set_down(1, true);
-    sim.knows(1, &[2]);
-    // 1 is closer to the key: 2 transfers the entry, and stays a replica
-    sim.knows(2, &[1]);
-    assert_eq!(sim.dump(2)[0].role, api::Role::Draining);
-
-    sim.set_down(1, false);
-    sim.advance(Duration::from_secs(10));
-    assert!(sim.holds(1, KEY));
-    assert_eq!(sim.dump(2)[0].role, api::Role::Replica);
-}
-
-/// The late acknowledgement of an earlier transfer doesn't confirm a later one to
-/// another node (DHT-24).
-#[test]
-fn only_the_new_root_confirms_a_transfer() {
-    let mut sim = Sim::new();
-    let config = Config {
-        redundancy: 3,
-        restore_interval: Duration::from_secs(3600),
-        ..Config::default()
-    };
-    sim.spawn(4, &config);
-    sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
-    for id in [1, 2] {
-        sim.spawn(id, &config);
-        sim.set_down(id, true);
-    }
-    // transfer to 2, which then vanishes: 4 is root again
-    sim.knows(4, &[2]);
-    sim.event(4, KiraEvent::Contact(ContactEvent::Invalid(contact(2))));
-    assert_eq!(sim.dump(4)[0].role, api::Role::Root);
-    // transfer to 1
-    sim.knows(4, &[1]);
-    assert_eq!(sim.dump(4)[0].role, api::Role::Draining);
-
-    // 2 comes up and acknowledges the earlier transfer; 1 is still unreachable
-    sim.set_down(2, false);
-    sim.advance(Duration::from_secs(10));
-    assert!(sim.holds(2, KEY));
-    assert_eq!(sim.dump(4)[0].role, api::Role::Draining);
-}
-
-/// The elements of a key received in several datagrams are forwarded at once (DHT-22).
+/// The elements of a key received in several datagrams are forwarded at once.
 #[test]
 fn received_elements_are_forwarded_at_once() {
     let mut sim = Sim::new();
@@ -1577,6 +1614,7 @@ fn received_elements_are_forwarded_at_once() {
         KiraEvent::Connected(Node {
             id: NodeId::from(8),
             address: address(8),
+            key_ip_prefix: None,
         }),
     );
 
@@ -1589,8 +1627,269 @@ fn received_elements_are_forwarded_at_once() {
     assert_eq!(sim.sent_by(2) - sent, 4 + 1 + 4);
 }
 
+// ---------------------------------------------------------------------------
+// Section 12.4: re-replication
+// ---------------------------------------------------------------------------
+
+#[test]
+fn re_replication_repairs_a_replica() {
+    let mut sim = Sim::new();
+    // well below the lifetime of the entry
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // replica 3 restarts empty; the others keep it as contact, so no seeding
+    sim.spawn(3, &config);
+    sim.knows(3, &[1, 2, 4, 5, 6]);
+    assert!(!sim.holds(3, KEY));
+
+    let sent = sim.sent();
+    sim.advance(config.restore_interval * 2);
+    assert!(sim.holds(3, KEY));
+    // digests suppress each other: far fewer than every replica restoring every round
+    assert!(sim.sent() - sent < 30, "{}", sim.sent() - sent);
+}
+
+/// An acknowledged sync counts as the last sync of the entry once it is acknowledged, not
+/// when it is sent: a failed seeding doesn't suppress re-replication.
+#[test]
+fn acknowledged_syncs_suppress_re_replication_once_acknowledged() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    for id in [1, 2, 3] {
+        sim.spawn(id, &config);
+    }
+    // 1 is the root of KEY
+    sim.put(1, KEY, EntryType::Single, None, b"v").unwrap();
+    let synced = |sim: &Sim| {
+        let dht = &sim.nodes[&address(1)];
+        dht.store
+            .synced_within(&NodeId::from(KEY), config.restore_interval, sim.now)
+    };
+    assert!(!synced(&sim));
+
+    // the seeding of 3 fails, within the lifetime of the entry
+    sim.set_down(3, true);
+    sim.knows(1, &[3]);
+    sim.advance(Duration::from_secs(300));
+    assert!(!synced(&sim));
+
+    // the seeding of 2 is acknowledged, after the churn delay
+    sim.knows(1, &[2]);
+    sim.advance(Duration::from_secs(120));
+    assert!(sim.holds(2, KEY));
+    assert!(synced(&sim));
+}
+
+// ---------------------------------------------------------------------------
+// Section 13: draining and handover
+// ---------------------------------------------------------------------------
+
+/// A node that received an entry without being root or replica of its key, e.g. by a
+/// seeding from a node that didn't know the root, keeps it until the root confirmed to
+/// hold it.
+#[test]
+fn received_entries_of_no_replica_drain_to_the_root() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        collect_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    // 1 is the root of KEY; 16 knows it, but 17, 18 and 19 are its closest contacts
+    for id in [1, 16, 17, 18, 19, 32] {
+        sim.spawn(id, &config);
+    }
+    sim.knows(16, &[1, 17, 18, 19]);
+    // 1 can't be reached while 16 receives the entry
+    sim.set_down(1, true);
+    sim.event(32, KiraEvent::Disconnected);
+    sim.put(32, KEY, EntryType::Single, None, b"v").unwrap();
+    sim.event(
+        32,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(32),
+            address: address(32),
+            key_ip_prefix: None,
+        }),
+    );
+    // 32 seeds the entry at 16, which it takes for the new root; 16 drains it on
+    // receipt, it never was root or replica
+    sim.knows(32, &[16]);
+    sim.wait_churn_delay();
+    assert!(sim.holds(16, KEY));
+    assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
+    sim.set_down(1, false);
+    assert!(!sim.holds(1, KEY));
+
+    // instead of forwarding it, 16 drains the entry to 1 a few seconds later, before
+    // any collect, and deletes it with a collect after 1 confirmed to hold it
+    sim.advance(Duration::from_secs(10));
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(16)[0].role, api::Role::Dislodged);
+    sim.advance(Duration::from_secs(300));
+    assert!(!sim.holds(16, KEY));
+}
+
+/// A node that is no replica never deletes an entry the closest node didn't confirm: it
+/// drains, repeating the handover to the closest contact only, until confirmed or until the
+/// entry expires.
+#[test]
+fn draining_entries_are_kept_until_confirmed() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(20),
+        collect_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    // the DHT module of 1 isn't running: no handover is acknowledged
+    rejoin_128(&mut sim, &config);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    // through collects and the fallback rounds, which only reach 1
+    sim.advance(Duration::from_secs(300));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    assert!(!sim.holds(129, KEY) && !sim.holds(130, KEY));
+    // the entry expires after 600 s, which ends the draining
+    sim.advance(Duration::from_secs(400));
+    assert!(!sim.holds(128, KEY));
+}
+
+/// The new root that lacks a draining entry pulls it and only then acknowledges the
+/// digest, which ends the draining; with the Pull lost, it isn't confirmed.
+#[test]
+fn draining_ends_once_the_new_root_pulled_the_entry() {
+    let mut sim = Sim::new();
+    failed_handover_from_128(&mut sim);
+    assert!(!sim.holds(1, KEY));
+
+    // the digests leave 128, then 128 is cut off: the Pulls of 1, 129 and 130 get lost
+    sim.handover(128, KEY);
+    sim.set_down(128, true);
+    sim.settle();
+    sim.set_down(128, false);
+    assert!(!sim.holds(1, KEY));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    sim.handover(128, KEY);
+    sim.settle();
+    assert!(sim.holds(1, KEY));
+    // 1 isn't among the 3 closest contacts of 128
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
+/// The new root that already holds a draining entry acknowledges the digest right away,
+/// without pulling.
+#[test]
+fn draining_ends_at_once_if_the_new_root_holds_the_entry() {
+    let mut sim = Sim::new();
+    failed_handover_from_128(&mut sim);
+    // 1 gets the entry by a sync that isn't the handover
+    let dht = sim.nodes.get_mut(&address(128)).expect("running");
+    dht.sync_acknowledged(address(1), NodeId::from(KEY), SyncReason::Seeding);
+    sim.take_outputs(address(128));
+    sim.settle();
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    let sent = sim.sent_by(1);
+    sim.handover(128, KEY);
+    sim.settle();
+    // the acknowledgement only
+    assert_eq!(sim.sent_by(1) - sent, 1);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
+/// A draining node that becomes root again, as the closer contacts vanished, keeps the
+/// entry as root.
+#[test]
+fn draining_entries_return_to_root() {
+    let mut sim = Sim::new();
+    failed_handover_from_128(&mut sim);
+    sim.event(128, KiraEvent::Contact(ContactEvent::Invalid(contact(1))));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
+    // a later collect keeps it
+    sim.advance(Duration::from_secs(200));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
+}
+
+/// Only the acknowledgement of the latest handover confirms a draining: a late one of an
+/// earlier handover may lack values obtained since.
+#[test]
+fn only_the_latest_handover_confirms() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    rejoin_128(&mut sim, &config);
+    sim.advance(Duration::from_secs(10));
+    let dht = sim.nodes.get_mut(&address(128)).expect("running");
+    let earlier = dht.handovers;
+    dht.handover(NodeId::from(KEY));
+    let latest = dht.handovers;
+    assert_ne!(earlier, latest);
+
+    dht.confirmed(NodeId::from(KEY), address(1), earlier);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    let dht = sim.nodes.get_mut(&address(128)).expect("running");
+    // only the target of the latest handover confirms it
+    dht.confirmed(NodeId::from(KEY), address(129), latest);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    let dht = sim.nodes.get_mut(&address(128)).expect("running");
+    dht.confirmed(NodeId::from(KEY), address(1), latest);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
+/// A root that is no replica anymore after a closer contact appeared hands the entry over
+/// with its values: the new root takes them without pulling.
+#[test]
+fn handover_of_a_former_root_carries_the_values() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        ..Config::default()
+    };
+    sim.mesh(&[129, 130, 131], &config);
+    sim.spawn(128, &config);
+    sim.knows(128, &[129, 130, 131]);
+    sim.put(128, KEY, EntryType::Single, None, b"v").unwrap();
+    assert_eq!(sim.dump(128)[0].role, api::Role::Root);
+
+    // 1 appears while down; it isn't among the 3 closest contacts of 128 (129, 130, 131)
+    sim.spawn(1, &config);
+    sim.set_down(1, true);
+    sim.knows(128, &[1]);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    sim.advance(Duration::from_secs(200));
+    sim.set_down(1, false);
+
+    let sent = sim.sent_by(1);
+    sim.handover(128, KEY);
+    sim.settle();
+    assert!(sim.holds(1, KEY));
+    // the acknowledgement only, no Pull
+    assert_eq!(sim.sent_by(1) - sent, 1);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
 /// A node draining an entry it is no replica of keeps it as replica when it becomes one
-/// again (DHT-24).
+/// again.
 #[test]
 fn dislodged_entries_drain_back_to_replica() {
     let mut sim = Sim::new();
@@ -1606,6 +1905,7 @@ fn dislodged_entries_drain_back_to_replica() {
     }
     sim.knows(1, &[16]);
     sim.knows(16, &[1]);
+    sim.converge();
     sim.put(16, KEY, EntryType::Single, None, b"v").unwrap();
     assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
 
@@ -1629,10 +1929,10 @@ fn dislodged_entries_drain_back_to_replica() {
     assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
 }
 
-/// A dislodged entry that receives values again drains again before it is dislodged,
-/// as they may be newer than what the closest node confirmed (DHT-24).
+/// A dislodged entry that takes newer values drains again before it is dislodged, as they
+/// are newer than what the closest node confirmed; values it holds already change nothing.
 #[test]
-fn dislodged_entries_receiving_values_drain_again() {
+fn dislodged_entries_drain_again_on_newer_values() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
@@ -1641,17 +1941,113 @@ fn dislodged_entries_receiving_values_drain_again() {
         ..Config::default()
     };
     sim.spawn(1, &config);
-    transfer_from_128(&mut sim, &config);
+    rejoin_128(&mut sim, &config);
     sim.advance(Duration::from_secs(10));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
 
-    // 1 syncs the values at 128
+    // 1 syncs the confirmed revision at 128
     sim.knows(1, &[128]);
     let dht = sim.nodes.get_mut(&address(1)).expect("running");
+    dht.handle_timeout(sim.now);
     dht.sync_acknowledged(address(128), NodeId::from(KEY), SyncReason::Seeding);
     sim.take_outputs(address(1));
     sim.settle();
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+
+    // the root replicates a newer revision to 128
+    sim.put(128, KEY, EntryType::Single, None, b"b").unwrap();
+    sim.wait_for(|sim| sim.dump(128)[0].role == api::Role::Draining);
     sim.advance(Duration::from_secs(10));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+}
+
+// ---------------------------------------------------------------------------
+// Section 15: expiry and dislodgement
+// ---------------------------------------------------------------------------
+
+/// A node that isn't a replica of a key anymore deletes its entry once the closest node
+/// it knows confirmed to hold it, and syncs it nowhere else.
+#[test]
+fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
+    let mut sim = Sim::new();
+    let config = Config {
+        redundancy: 3,
+        restore_interval: Duration::from_secs(3600),
+        collect_interval: Duration::from_secs(60),
+        ..Config::default()
+    };
+    sim.spawn(1, &config);
+    rejoin_128(&mut sim, &config);
+    sim.wait_for(|sim| sim.holds(1, KEY));
+    // 1 holds the entry by the seeding while 128 still knew only 1; it isn't among the 3 closest
+    // contacts of 128 now, so 128 drains the entry again before it is dislodged
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+
+    let sent = sim.sent_by(128);
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+    sim.advance(Duration::from_secs(290));
+    assert!(!sim.holds(128, KEY));
+    for neighbor in [129, 130, 131] {
+        assert!(!sim.holds(neighbor, KEY));
+    }
+    // the acknowledged digest to 1
+    assert_eq!(sim.sent_by(128) - sent, 1);
+}
+
+/// A dislodged entry may be outdated, so the node forwards Fetches instead of answering
+/// them with it.
+#[test]
+fn dislodged_entries_answer_no_fetches() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 129, 130, 131], &config);
+    sim.put(3, KEY, EntryType::Single, None, b"net").unwrap();
+
+    // another owner stores the key while disconnected
+    sim.spawn(128, &config);
+    sim.event(128, KiraEvent::Disconnected);
+    sim.put(128, KEY, EntryType::Single, None, b"own").unwrap();
+
+    sim.event(
+        128,
+        KiraEvent::Connected(Node {
+            id: NodeId::from(128),
+            address: address(128),
+            key_ip_prefix: None,
+        }),
+    );
+    // the replicas 1, 2 and 3 reject its sync: the entry has another owner
+    sim.knows(128, &[1, 2, 3, 129, 130, 131]);
+    // 200 reaches the key via 128
+    sim.spawn(200, &config);
+    sim.knows(200, &[128]);
+
+    // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131): it drains the
+    // entry until 1 confirmed to hold the key, then it is dislodged
+    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
+    sim.advance(Duration::from_secs(10));
+    assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
+    assert!(sim.holds(128, KEY));
+    assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
+    assert_eq!(sim.values(200, KEY), Ok(vec![b"net".to_vec()]));
+}
+
+#[test]
+fn entries_expire_everywhere() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4], &config);
+    sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
+
+    // granted 600 s; syncs and reads don't extend it
+    sim.advance(Duration::from_secs(300));
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"v".to_vec()]));
+    sim.advance(Duration::from_secs(301));
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+    sim.advance(config.collect_interval * 2);
+    for id in 1..=4 {
+        assert!(!sim.holds(id, KEY));
+    }
 }

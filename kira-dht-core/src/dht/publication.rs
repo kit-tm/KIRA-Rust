@@ -29,12 +29,11 @@ use crate::{
         WireOption,
     },
     store::{
-        Sender,
-        StoreMode,
-        StoreRequest,
+        Publication,
+        PublishMode,
         Target,
-        Units,
     },
+    units::Units,
 };
 
 impl Dht {
@@ -43,26 +42,36 @@ impl Dht {
         let key = request.key();
 
         // TODO: Figure out if we should answer Publish/Fetch RPCs while not connected to kirad
-        if self.overlay.as_ref().is_none() {
+        if self.overlay.local().is_none() {
             tracing::warn!(?request, "Answering RPC while not connected to kirad");
         }
 
-        // every node on the path answers a Fetch or Stat if it holds a live entry as replica (DHT-6)
-        // a dislodged entry may be outdated, so it isn't used (DHT-17)
+        // every node on the path answers a Fetch or Stat if it holds the selected element,
+        // a value or a tombstone, as replica, otherwise it forwards it; a draining or
+        // dislodged entry may be outdated, so it isn't used
         if let KeyRouted::Fetch(fetch) = &request
-            && self
-                .overlay
-                .as_ref()
-                .is_none_or(|overlay| overlay.is_replica(&key, self.config.redundancy))
-            && self.store.get(&key, self.now).is_some()
+            && self.overlay.is_replica(&key, self.config.redundancy)
+            && self.store.holds(
+                &key,
+                Option::<Selector>::from(fetch.selector.clone()).as_ref(),
+                self.now,
+            )
         {
             return Routed::Answer(self.fetched(fetch));
         }
 
+        // the origin sends a Publish to the KeyIP of its key if this node supports key-based
+        // routing: it reaches the node kirad considers closest without passing the DHT
+        // modules in between. That node decides again on its own view and forwards to the
+        // NodeIP of its next hop: a KeyIP would be delivered to itself again.
+        let key_ip = self.overlay.local().and_then(|node| node.key_ip(&key));
         let next_hop = self
             .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.next_hop(&key).map(|contact| contact.address));
+            .next_hop(&key)
+            .map(|contact| match (&request, key_ip) {
+                (KeyRouted::Publish(publish), Some(key_ip)) if publish.hops == 0 => key_ip,
+                _ => contact.address,
+            });
         match next_hop {
             Some(_) if request.hops() >= self.config.max_hops => {
                 Routed::Answer(rpc::Response::Error(RpcError::HopLimit))
@@ -86,21 +95,21 @@ impl Dht {
     fn publish_at_root(&mut self, request: PublishReq) -> rpc::Response {
         let target = match Target::new(request.entry_type.into(), request.selector.clone().into()) {
             Ok(target) => target,
-            Err(e) => return rpc::Response::Error(e.into()),
+            Err(e) => return rpc::Response::Error(e),
         };
         let units = match &target {
             Target::Pair(id) => Units::Pairs([id.clone()].into()),
             _ => Units::All,
         };
         let refresh = matches!(request.mode, crate::rpc::WirePublishMode::Refresh);
-        let result = self.store.store(
-            StoreRequest {
+        let result = self.store.accept(
+            Publication {
                 key: request.key,
                 target,
                 revision: request.revision,
                 lifetime: request.lifetime.into(),
                 token: request.token,
-                mode: StoreMode::from(request.mode.clone()),
+                mode: PublishMode::from(request.mode.clone()),
             },
             self.config.max_lifetime,
             self.now,
@@ -116,11 +125,11 @@ impl Dht {
                     });
                 }
                 rpc::Response::Published(PublishRsp {
-                    created: matches!(stored, crate::store::Stored::Created(_)),
+                    created: matches!(stored, crate::store::Accepted::Created(_)),
                     lifetime: stored.lifetime().into(),
                 })
             }
-            Err(e) => rpc::Response::Error(e.into()),
+            Err(e) => rpc::Response::Error(e),
         }
     }
 
@@ -162,23 +171,20 @@ impl Dht {
                     })
                 }),
         };
-        result.unwrap_or_else(|e| rpc::Response::Error(e.into()))
+        result.unwrap_or_else(rpc::Response::Error)
     }
 
     /// The *k* closest contacts to `key`, if this node is a replica of `key`.
     fn other_replicas(&self, key: &KeyId) -> Vec<Ipv6Addr> {
-        match &self.overlay {
-            Some(overlay) => overlay
-                .other_replicas(key, self.config.redundancy)
-                .into_iter()
-                .map(|contact| contact.address)
-                .collect(),
-            None => Vec::new(),
-        }
+        self.overlay
+            .other_replicas(key, self.config.redundancy)
+            .into_iter()
+            .map(|contact| contact.address)
+            .collect()
     }
 
     /// Replicates a Write or Delete the root accepted directly to the *k* closest contacts
-    /// to the key, which store it without a digest round trip (DHT-11).
+    /// to the key, which store it without a digest round trip.
     ///
     /// `request` carries the granted lifetime.
     fn replicate(&mut self, request: PublishReq) {
@@ -199,7 +205,7 @@ impl Dht {
     }
 
     /// Syncs the refreshed `units` of `key` at the *k* closest contacts to it with a
-    /// digest: replicas with the current revision only take the new lifetime (DHT-15).
+    /// digest: replicas with the current revision only take the new lifetime.
     fn replicate_refresh(&mut self, key: KeyId, units: Units) {
         let replicas = self.other_replicas(&key);
         if replicas.is_empty() {
@@ -211,10 +217,11 @@ impl Dht {
         }
     }
 
-    /// Applies a Write or Delete replicated by the root (DHT-11).
+    /// Applies a Write or Delete replicated by the root.
     ///
-    /// Authoritative if no valid contact is closer to the key than the sender (DHT-2);
-    /// otherwise, e.g. while the overlay views differ, the rules of the root apply.
+    /// Authoritative if no valid contact is closer to the key than the sender; otherwise,
+    /// e.g. while the overlay views differ, it is merged like a sync with values, so this
+    /// node never extends a lifetime.
     pub(super) fn replicated(&mut self, request: PublishReq) {
         let sender = self.sender(&request.key, &request.origin.id);
         let key = request.key;
@@ -225,27 +232,21 @@ impl Dht {
                 return;
             }
         };
-        let request = StoreRequest {
+        let request = Publication {
             key,
             target,
             revision: request.revision,
             lifetime: request.lifetime.into(),
             token: request.token,
-            mode: StoreMode::from(request.mode),
+            mode: PublishMode::from(request.mode),
         };
-        let result = match sender {
-            Sender::Authoritative => self.store.store_authoritative(request, self.now),
-            Sender::Peer => self
-                .store
-                .store(request, self.config.max_lifetime, self.now)
-                .map(|_| ()),
-        };
-        match result {
-            // a newer revision may reach a dislodged entry: it drains again (DHT-24)
-            Ok(()) => self.obtained_values(key),
-            Err(e) => {
-                tracing::debug!(%key, ?sender, error = ?e, "Replicated store not applied")
-            }
+        let taken = self.store.replicate(&request, sender, self.now).is_some();
+        if !taken {
+            tracing::debug!(%key, "Replicate not taken");
+        }
+        // a newer revision may reach a draining or dislodged entry
+        if taken {
+            self.obtained_values(key);
         }
     }
 }

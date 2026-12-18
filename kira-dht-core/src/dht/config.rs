@@ -1,10 +1,18 @@
-//! Parameters of the DHT module.
+//! Parameters of the DHT module (docs/dht-proto.md, Section 18).
 //!
-//! The parameters may differ between DHT module instances.
+//! The parameters of [Config] may differ between DHT module instances; the constants are
+//! fixed by the protocol.
 
 use std::time::Duration;
 
 use kira_r2kad::domain::bucket::DEFAULT_BUCKET_SIZE;
+
+pub use crate::transport::RetryPolicy;
+
+/// Delay of forwarding received elements and of the first handover, jittered, fixed by the
+/// protocol (Section 18): the elements of a key that arrive in several datagrams are
+/// forwarded at once.
+pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 /// Configuration of the DHT module.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,12 +35,11 @@ pub struct Config {
     ///
     /// The interval is jittered by 0.5–1.5x.
     pub collect_interval: Duration,
-    /// Time to wait for the answer to an RPC.
-    pub rpc_timeout: Duration,
-    /// UDP port of the DHT modules.
-    ///
-    /// The UDP port _must_ be set to the same value on _all_ nodes.
-    pub port: u16,
+    /// Retries of the requests routed by key: Publish and Fetch of the data owner, also
+    /// its refreshes. Not held back by the churn delay.
+    pub key_routed_retry: RetryPolicy,
+    /// Retries of the requests between holders: acknowledged Syncs and Pulls.
+    pub direct_retry: RetryPolicy,
     /// Maximum size of a value in bytes (`TooLarge`).
     ///
     /// Every RPC fits into one UDP datagram over the fast-forwarding tier, so values
@@ -40,24 +47,13 @@ pub struct Config {
     pub max_value_size: usize,
     /// Maximum number of overlay hops of a key-based routed RPC before it's dropped.
     pub max_hops: u8,
-    /// Window the churn of the closest contacts is measured over (DHT-23).
-    ///
-    /// The probing interval of kirad's close contacts.
-    pub churn_window: Duration,
-    /// Weight of a window with more churn than the average (DHT-23).
-    pub churn_alpha_up: f64,
-    /// Weight of a window with less churn than the average (DHT-23).
-    pub churn_alpha_down: f64,
-    /// Maximum delay of seeding and forwarding due to churn (DHT-23).
+    /// Time constant τ of the neighborhood churn signal: a change counts `e^(−age/τ)`.
+    pub neighborhood_churn_time_constant: Duration,
+    /// Delay of the reactive direct messages at full neighborhood churn.
     pub max_churn_delay: Duration,
 }
 
 impl Config {
-    /// UDP port the DHT modules talk to each other on.
-    ///
-    /// kirad uses 19219 for the KIRA protocol.
-    pub const DEFAULT_PORT: u16 = 19220;
-
     /// The default redundancy factor for kirad's bucket size: half a bucket, at least 3.
     pub fn redundancy_for(bucket_size: usize) -> usize {
         (bucket_size / 2).max(3)
@@ -75,14 +71,12 @@ impl Default for Config {
             keepalive_interval: Duration::from_secs(60 * 60),
             restore_interval: Duration::from_secs(5 * 60),
             collect_interval: Duration::from_secs(60),
-            rpc_timeout: Duration::from_secs(5),
-            port: Self::DEFAULT_PORT,
+            key_routed_retry: RetryPolicy::DEFAULT,
+            direct_retry: RetryPolicy::DEFAULT,
             max_value_size: 16 * 1024,
             max_hops: 64,
-            churn_window: Duration::from_secs(10),
-            churn_alpha_up: 0.35,
-            churn_alpha_down: 0.09,
-            max_churn_delay: Duration::from_secs(60),
+            neighborhood_churn_time_constant: Duration::from_secs(2),
+            max_churn_delay: Duration::from_secs(4),
         }
     }
 }

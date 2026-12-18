@@ -1,14 +1,9 @@
-//! Synchronization between holders (docs/dht-proto.md, Section 12.1): sending a Sync,
-//! merging a received one, pulling the values it lacks, acknowledging it, and repeating
-//! an acknowledged Sync with backoff until it is acknowledged.
+//! The sync exchange between holders (docs/dht-proto.md, Section 12.1): sending a Sync,
+//! merging a received one, pulling the values it lacks and acknowledging it.
 
 use std::{
-    collections::{
-        BTreeSet,
-        VecDeque,
-    },
+    collections::BTreeSet,
     net::Ipv6Addr,
-    time::Duration,
 };
 
 use super::{
@@ -33,68 +28,20 @@ use crate::{
         wire_digests,
         wire_units,
     },
-    store::{
+    transport::RpcFailure,
+    units::{
         SyncEntry,
         Units,
     },
-    transport::RpcFailure,
-    util::jitter,
 };
-
-/// Attempts of a Pull without a response.
-const PULL_ATTEMPTS: usize = 3;
-
-/// Attempts of a seeding or transfer without an acknowledgement (DHT-13).
-const SEEDING_ATTEMPTS: u32 = 5;
-
-/// Attempts of the acknowledged fallback sync of a draining entry (DHT-24); the next
-/// re-replication round tries again.
-const FALLBACK_ATTEMPTS: u32 = 3;
-
-/// How long the first attempt of an acknowledged sync waits for its acknowledgement;
-/// doubled for each further attempt (DHT-13).
-const ACK_WAIT: Duration = Duration::from_secs(3);
 
 /// Budget for the units of one Sync or Pulled datagram, below
 /// [MAX_DATAGRAM](crate::rpc::MAX_DATAGRAM).
 const SYNC_BUDGET: usize = 48 * 1024;
 
-/// Why this node sends an acknowledged sync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SyncReason {
-    /// The values for a contact that appeared among the replicas (DHT-13).
-    Seeding,
-    /// The values for a closer contact that appeared, the new root: the transfer of a
-    /// draining entry (DHT-24).
-    Transfer,
-    /// A digest for the closest contact, whose acknowledgement confirms a draining entry
-    /// whose transfer failed or that drains as no replica (DHT-24).
-    Fallback,
-}
-
-impl SyncReason {
-    /// What the sync carries.
-    fn form(self) -> Form {
-        match self {
-            // the contact is expected to lack the entry
-            Self::Seeding | Self::Transfer => Form::Values,
-            Self::Fallback => Form::Digest,
-        }
-    }
-
-    /// Attempts of each Sync without an acknowledgement.
-    fn attempts(self) -> u32 {
-        match self {
-            // the contact's DHT module may not be up yet
-            Self::Seeding | Self::Transfer => SEEDING_ATTEMPTS,
-            Self::Fallback => FALLBACK_ATTEMPTS,
-        }
-    }
-}
-
 /// What a Sync carries of the units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
+pub(super) enum Form {
     /// Their metadata; the receiver pulls the values it lacks.
     Digest,
     /// Their values.
@@ -108,54 +55,38 @@ pub(super) struct Acknowledge {
     pub(super) nonce: u64,
 }
 
-/// One attempt of an acknowledged sync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Attempt {
-    to: Ipv6Addr,
-    key: KeyId,
-    reason: SyncReason,
-    /// Counted from 0.
-    number: u32,
-}
-
-/// The pending part of an acknowledged sync: the Sync of the current attempt and the
-/// ones that follow it, one per datagram.
-#[derive(Debug)]
-pub(super) struct AckedSync {
-    attempt: Attempt,
-    current: rpc::Request,
-    remaining: VecDeque<rpc::Request>,
-}
-
 impl Dht {
-    /// Merges a received Sync and pulls the values this node needs from its sender
-    /// (DHT-15).
+    /// Merges a received Sync and pulls the values this node needs from its sender.
     ///
     /// A Sync asking for an acknowledgement is acknowledged once this node holds the units
     /// it takes: right away, or after pulling the values it lacks.
     pub(super) fn synced(&mut self, request: SyncReq, acknowledge: Option<Acknowledge>) {
         let sender = self.sender(&request.key, &request.origin.id);
-        let values = match &request.content {
-            SyncContent::Digest(_) => None,
-            SyncContent::Values(units) => Some(units_of(&units.0)),
-        };
-        let needed = received_entry(request.entry_type, request.content)
-            .and_then(|entry| self.store.merge(request.key, entry, sender, self.now));
-        match (needed, acknowledge) {
+        let outcome = received_entry(request.entry_type, request.content)
+            .map(|entry| self.store.merge(request.key, entry, sender, self.now))
+            .unwrap_or_default();
+        match (outcome.needed, acknowledge) {
             (Some(needed), _) => self.pull(request.origin, request.key, needed, acknowledge),
             (None, Some(acknowledge)) => self.acknowledge(acknowledge),
             (None, None) => {}
         }
-        if let Some(units) = values {
-            self.obtained(request.origin, request.key, &units);
+        if let Some(units) = outcome.taken {
+            self.obtained(request.origin, request.key, &units, request.acknowledge);
         }
     }
 
-    /// This node obtained the values of `units` of `key` from `from`: a dislodged entry
-    /// drains again, and a replica forwards them (DHT-22, DHT-24).
-    fn obtained(&mut self, from: Origin, key: KeyId, units: &Units) {
+    /// This node took the values of `units` of `key` from `from`: a dislodged entry drains
+    /// again, a draining one restarts its handover, and a replica forwards them if they
+    /// came by an `acknowledged` Sync: a seeding, handover or forward, whose sender took
+    /// this node for the root.
+    ///
+    /// Values it already held end the chain of syncs here, and so do values of one-way
+    /// syncs: their senders aren't looking for the root.
+    fn obtained(&mut self, from: Origin, key: KeyId, units: &Units, acknowledged: bool) {
         self.obtained_values(key);
-        self.forward_received(from, key, units);
+        if acknowledged {
+            self.forward_received(from, key, units);
+        }
     }
 
     /// Answers a Pull with the needed units of the entry, as many as fit into one
@@ -190,95 +121,6 @@ impl Dht {
         }
     }
 
-    /// Sends `key` to `to` for `reason` and waits for each Sync to be acknowledged,
-    /// repeating it with backoff.
-    pub(super) fn sync_acknowledged(&mut self, to: Ipv6Addr, key: KeyId, reason: SyncReason) {
-        let mut syncs: VecDeque<rpc::Request> =
-            self.syncs(key, &Units::All, reason.form(), true).into();
-        let attempt = Attempt {
-            to,
-            key,
-            reason,
-            number: 0,
-        };
-        match syncs.pop_front() {
-            Some(current) => self.send_attempt(AckedSync {
-                attempt,
-                current,
-                remaining: syncs,
-            }),
-            None => self.sync_failed(attempt),
-        }
-    }
-
-    /// Sends one attempt of the current Sync of `sync`.
-    ///
-    /// The attempt waits `jitter(ACK_WAIT × 2^attempt)` plus the churn delay (DHT-23)
-    /// for the acknowledgement.
-    fn send_attempt(&mut self, sync: AckedSync) {
-        let attempt = sync.attempt;
-        let backoff = ACK_WAIT * 2u32.saturating_pow(attempt.number);
-        let wait = jitter(&mut self.rng, backoff) + self.churn.delay(self.now);
-        let request = sync.current.clone();
-        if let Err(e) =
-            self.transport
-                .request_within(attempt.to, request, wait, Purpose::Sync(sync), self.now)
-        {
-            tracing::debug!(to = %attempt.to, key = %attempt.key, error = %e, "Sync failed");
-            self.sync_failed(attempt);
-        }
-    }
-
-    /// The acknowledgement of an attempt arrived, or none in time.
-    pub(super) fn sync_attempt_done(
-        &mut self,
-        mut sync: AckedSync,
-        result: Result<rpc::Response, RpcFailure>,
-    ) {
-        let Attempt {
-            to,
-            key,
-            reason,
-            number,
-        } = sync.attempt;
-        match result {
-            Ok(rpc::Response::SyncAck) => match sync.remaining.pop_front() {
-                Some(next) => self.send_attempt(AckedSync {
-                    attempt: Attempt {
-                        number: 0,
-                        ..sync.attempt
-                    },
-                    current: next,
-                    remaining: sync.remaining,
-                }),
-                None => match reason {
-                    SyncReason::Seeding => {}
-                    SyncReason::Transfer | SyncReason::Fallback => self.confirmed(key, to),
-                },
-            },
-            Err(RpcFailure::Timeout) if number + 1 < reason.attempts() => {
-                sync.attempt.number += 1;
-                self.send_attempt(sync);
-            }
-            Ok(other) => {
-                tracing::debug!(%to, %key, ?other, "Unexpected response to a sync");
-                self.sync_failed(sync.attempt);
-            }
-            Err(e) => {
-                tracing::debug!(%to, %key, attempts = number + 1, error = %e, "Sync failed");
-                self.sync_failed(sync.attempt);
-            }
-        }
-    }
-
-    /// An acknowledged sync failed for good: a transfer falls back to re-replication
-    /// (DHT-24).
-    fn sync_failed(&mut self, attempt: Attempt) {
-        if attempt.reason == SyncReason::Transfer {
-            self.transfer_failed(attempt.key, attempt.to);
-        }
-    }
-
     /// Sends the acknowledgement a Sync asked for.
     fn acknowledge(&mut self, acknowledge: Acknowledge) {
         self.respond_to(acknowledge.to, acknowledge.nonce, rpc::Response::SyncAck);
@@ -287,7 +129,13 @@ impl Dht {
     /// The Syncs carrying the `units` of `key` in `form`, one per datagram.
     ///
     /// Empty without kirad or without a live entry.
-    fn syncs(&self, key: KeyId, units: &Units, form: Form, acknowledge: bool) -> Vec<rpc::Request> {
+    pub(super) fn syncs(
+        &self,
+        key: KeyId,
+        units: &Units,
+        form: Form,
+        acknowledge: bool,
+    ) -> Vec<rpc::Request> {
         let Some(origin) = self.origin() else {
             return Vec::new();
         };
@@ -320,7 +168,7 @@ impl Dht {
     }
 
     /// Pulls the `needed` units of `key` from `from`, the sender of a Sync, and merges
-    /// them (DHT-15).
+    /// them.
     ///
     /// A response holds as many units as fit into one datagram, so the remaining pairs are
     /// pulled again as long as some arrive ([Dht::pull_done]).
@@ -339,10 +187,7 @@ impl Dht {
             needed,
             acknowledge,
         };
-        if let Err(e) =
-            self.transport
-                .request(from.address, request, PULL_ATTEMPTS, purpose, self.now)
-        {
+        if let Err(e) = self.request_direct(from.address, request, purpose) {
             tracing::debug!(to = %from.address, %key, error = %e, "Pull failed");
         }
     }
@@ -378,13 +223,9 @@ impl Dht {
             SyncEntry::Single(_) | SyncEntry::Array(_) => BTreeSet::new(),
         };
         let sender = self.sender(&key, &from.id);
-        self.store.merge(key, entry, sender, self.now);
-        let units = if received.is_empty() {
-            Units::All
-        } else {
-            Units::Pairs(received.clone())
-        };
-        self.obtained(from, key, &units);
+        if let Some(units) = self.store.merge(key, entry, sender, self.now).taken {
+            self.obtained(from, key, &units, acknowledge.is_some());
+        }
         let complete = match needed {
             Units::Pairs(ids) if !received.is_empty() => {
                 let remaining: BTreeSet<String> = ids.difference(&received).cloned().collect();
@@ -402,19 +243,6 @@ impl Dht {
         if complete && let Some(acknowledge) = acknowledge {
             self.acknowledge(acknowledge);
         }
-    }
-}
-
-/// The units of the wire `units`: their pairs, or all units of a Single or Array entry.
-fn units_of(units: &[WireUnit]) -> Units {
-    let pairs: BTreeSet<String> = units
-        .iter()
-        .filter_map(|unit| unit.digest.key.0.as_ref().map(|id| id.0.clone()))
-        .collect();
-    if pairs.is_empty() {
-        Units::All
-    } else {
-        Units::Pairs(pairs)
     }
 }
 

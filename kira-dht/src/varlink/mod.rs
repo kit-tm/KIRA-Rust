@@ -1,10 +1,9 @@
 //! [Varlink](https://varlink.org) service `edu.kit.tm.telematics.kira.dht` exposing the
-//! [application interface](kira_dht_core::api) of the DHT to locally running applications (APP-8).
+//! [application interface](kira_dht_core::api) of the DHT to locally running applications.
 //!
 //! See `edu.kit.tm.telematics.kira.dht.varlink` for the definition of the interface.
 //! The service validates and converts the arguments and forwards each call as a
-//! [Request] to the [driver](crate::driver) of the DHT core. Operations the core doesn't implement fail with
-//! `org.varlink.service.MethodNotImplemented`.
+//! [Request] to the [driver](crate::driver) of the DHT core.
 //!
 //! The service runs on the calling task; all connections are served concurrently.
 //! As the server of [zlink] isn't `Send`, run it on a current-thread runtime or a
@@ -21,7 +20,6 @@
 //! ```
 
 use std::{
-    borrow::Cow,
     io,
     str::FromStr,
     time::Duration,
@@ -43,7 +41,14 @@ use serde::{
     Serialize,
 };
 use tokio::sync::oneshot;
-use zlink::introspect;
+use zlink::{
+    Connection,
+    introspect,
+    tokio::unix::{
+        Listener,
+        Stream,
+    },
+};
 
 use crate::{
     driver::{
@@ -63,7 +68,7 @@ pub const DEFAULT_ADDRESS: &str = "unix:/run/edu.kit.tm.telematics.kira.dht";
 // Types of the interface (see `edu.kit.tm.telematics.kira.dht.varlink`)
 // ---------------------------------------------------------------------------
 
-/// Identifies an entry (APP-DM-4). Exactly one field must be set.
+/// Identifies an entry. Exactly one field must be set.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct Key {
     /// Application key, mapped to a key ID by SHAKE-256 (ADR-0004).
@@ -92,7 +97,7 @@ impl Key {
     }
 }
 
-/// Type of an entry (APP-DM-1 to APP-DM-3).
+/// Type of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[serde(rename_all = "lowercase")]
 #[zlink(rename_all = "lowercase")]
@@ -123,7 +128,7 @@ impl From<api::EntryType> for EntryType {
     }
 }
 
-/// Selects an element of an entry (APP-DM-5). At most one field may be set.
+/// Selects an element of an entry. At most one field may be set.
 /// Single entries take no selector.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct Selector {
@@ -180,7 +185,7 @@ pub struct Element {
     pub lifetime_secs: u64,
 }
 
-/// Metadata of an element of a dictionary.
+/// Metadata of an element of an array or dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct ElementStat {
     /// False if the element has been deleted.
@@ -199,7 +204,6 @@ pub enum Role {
     Replica,
     Draining,
     Dislodged,
-    Cache,
 }
 
 /// An element of an entry stored locally.
@@ -218,7 +222,7 @@ pub struct LocalElement {
     pub size: u64,
 }
 
-/// An entry stored locally on this node (APP-7).
+/// An entry stored locally on this node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct LocalEntry {
     /// Key ID as hexadecimal string.
@@ -235,6 +239,13 @@ pub struct LocalEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 #[allow(missing_docs)]
 pub struct PutReply {
+    pub lifetime_secs: u64,
+}
+
+/// Reply of `Delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct DeleteReply {
     pub lifetime_secs: u64,
 }
 
@@ -264,7 +275,7 @@ pub struct DumpLocalReply {
     pub entries: Vec<LocalEntry>,
 }
 
-/// Errors of the interface (APP-OP-10).
+/// Errors of the interface.
 #[derive(Debug, Clone, PartialEq, Eq, zlink::ReplyError, introspect::ReplyError)]
 #[zlink(interface = "edu.kit.tm.telematics.kira.dht")]
 pub enum DhtError {
@@ -285,37 +296,17 @@ pub enum DhtError {
     Timeout,
 }
 
-/// Error reply of the service: an error of the interface, or of `org.varlink.service`
-/// for operations that are not implemented.
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum ServiceError {
-    Dht(DhtError),
-    Varlink(zlink::varlink_service::Error<'static>),
-}
-
-/// Only the errors of the interface are part of its description.
-impl introspect::ReplyError for ServiceError {
-    const VARIANTS: &'static [&'static zlink::idl::Error<'static>] =
-        <DhtError as introspect::ReplyError>::VARIANTS;
-}
-
-impl ServiceError {
-    fn new(method: &str, error: api::Error) -> Self {
-        Self::Dht(match error {
-            api::Error::NotFound => DhtError::NotFound,
-            api::Error::PermissionDenied => DhtError::PermissionDenied,
-            api::Error::Conflict => DhtError::Conflict,
-            api::Error::Unsupported => DhtError::Unsupported,
-            api::Error::TooLarge => DhtError::TooLarge,
-            api::Error::InvalidArgument { argument } => DhtError::InvalidArgument { argument },
-            api::Error::Timeout => DhtError::Timeout,
-            api::Error::NotImplemented => {
-                return Self::Varlink(zlink::varlink_service::Error::MethodNotImplemented {
-                    method: Cow::Owned(format!("{INTERFACE}.{method}")),
-                });
-            }
-        })
+impl From<api::Error> for DhtError {
+    fn from(error: api::Error) -> Self {
+        match error {
+            api::Error::NotFound => Self::NotFound,
+            api::Error::PermissionDenied => Self::PermissionDenied,
+            api::Error::Conflict => Self::Conflict,
+            api::Error::Unsupported => Self::Unsupported,
+            api::Error::TooLarge => Self::TooLarge,
+            api::Error::InvalidArgument { argument } => Self::InvalidArgument { argument },
+            api::Error::Timeout => Self::Timeout,
+        }
     }
 }
 
@@ -329,7 +320,7 @@ impl ServiceError {
 /// Each method returns the error of the connection, or the reply of the service.
 #[zlink::proxy("edu.kit.tm.telematics.kira.dht")]
 pub trait DhtProxy {
-    /// Stores a value (APP-OP-1), see `Put` of the interface.
+    /// Stores a value, see `Put` of the interface.
     async fn put(
         &mut self,
         key: &Key,
@@ -339,28 +330,30 @@ pub trait DhtProxy {
         lifetime_secs: Option<u64>,
         keep_alive: Option<bool>,
     ) -> zlink::Result<Result<PutReply, DhtError>>;
-    /// Fetches the value of an entry (APP-OP-2), see `Get` of the interface.
+    /// Fetches the value of an entry, see `Get` of the interface.
     async fn get(
         &mut self,
         key: &Key,
         entry_type: Option<EntryType>,
         selector: Option<&Selector>,
     ) -> zlink::Result<Result<GetReply, DhtError>>;
-    /// Fetches the metadata of an entry (APP-OP-3), see `Stat` of the interface.
+    /// Fetches the metadata of an entry, see `Stat` of the interface.
     async fn stat(
         &mut self,
         key: &Key,
         entry_type: Option<EntryType>,
         selector: Option<&Selector>,
     ) -> zlink::Result<Result<StatReply, DhtError>>;
-    /// Deletes an entry or an element of it (APP-OP-4), see `Delete` of the interface.
+    /// Deletes an entry or an element of it, see `Delete` of the interface.
     async fn delete(
         &mut self,
         key: &Key,
         entry_type: EntryType,
         selector: Option<&Selector>,
-    ) -> zlink::Result<Result<(), DhtError>>;
-    /// The entries stored locally (APP-7), see `DumpLocal` of the interface.
+        lifetime_secs: Option<u64>,
+        keep_alive: Option<bool>,
+    ) -> zlink::Result<Result<DeleteReply, DhtError>>;
+    /// The entries stored locally, see `DumpLocal` of the interface.
     async fn dump_local(&mut self) -> zlink::Result<Result<DumpLocalReply, DhtError>>;
 }
 
@@ -389,14 +382,17 @@ pub fn bind(address: &str) -> io::Result<zlink::tokio::unix::Listener> {
 
 /// Serves the interface on `listener`, forwarding calls to the DHT core via `requests`.
 ///
+/// Each connection gets a service of its own: a call waiting for the DHT core, e.g. a
+/// `Put` repeated at the origin, holds up only the later calls of its connection, whose
+/// replies varlink orders by call.
+///
 /// Runs until the listener fails. The returned future isn't `Send`.
-pub async fn serve(
-    listener: zlink::tokio::unix::Listener,
-    requests: CallSender,
-) -> zlink::Result<()> {
-    zlink::Server::new(listener, service::DhtVarlinkService::new(requests))
-        .run()
-        .await
+pub async fn serve(listener: Listener, requests: CallSender) -> zlink::Result<()> {
+    zlink::MultiServer::new(listener, |_: &mut Connection<Stream>| {
+        service::DhtVarlinkService::new(requests.clone())
+    })
+    .run()
+    .await
 }
 
 fn secs(duration: Duration) -> u64 {
@@ -420,7 +416,6 @@ fn local_entry(entry: api::LocalEntry) -> LocalEntry {
             api::Role::Replica => Role::Replica,
             api::Role::Draining => Role::Draining,
             api::Role::Dislodged => Role::Dislodged,
-            api::Role::Cache => Role::Cache,
         },
         elements: entry
             .elements
@@ -465,7 +460,7 @@ mod service {
 
     impl DhtVarlink {
         /// Sends a request to the DHT core and waits for its answer.
-        async fn request(&self, method: &str, request: Request) -> Result<Answer, ServiceError> {
+        async fn request(&self, method: &str, request: Request) -> Result<Answer, DhtError> {
             let (responder, response) = oneshot::channel();
             if self
                 .requests
@@ -474,20 +469,20 @@ mod service {
                 .is_err()
             {
                 tracing::error!(method, "DHT core stopped");
-                return Err(ServiceError::Dht(DhtError::Timeout));
+                return Err(DhtError::Timeout);
             }
             match response.await {
-                Ok(result) => result.map_err(|e| ServiceError::new(method, e)),
+                Ok(result) => result.map_err(DhtError::from),
                 // the core dropped the request
-                Err(_) => Err(ServiceError::Dht(DhtError::Timeout)),
+                Err(_) => Err(DhtError::Timeout),
             }
         }
     }
 
     /// The core answered with the [Answer] of another request.
-    fn mismatch(method: &str, answer: &Answer) -> ServiceError {
+    fn mismatch(method: &str, answer: &Answer) -> DhtError {
         tracing::error!(method, ?answer, "Answer doesn't fit the request");
-        ServiceError::Dht(DhtError::Timeout)
+        DhtError::Timeout
     }
 
     #[zlink::interface(
@@ -495,10 +490,10 @@ mod service {
         types = [Key, EntryType, Selector, Element, ElementStat, Role, LocalElement, LocalEntry]
     )]
     impl DhtVarlink {
-        /// Stores a value (APP-OP-1). Creates the entry or element, or overwrites it.
+        /// Stores a value. Creates the entry or element, or overwrites it.
         /// Only the data owner may update an existing entry.
         /// `lifetime_secs` is the requested lifetime; null requests the default lifetime.
-        /// With `keep_alive`, this node refreshes the entry before it expires (APP-3).
+        /// With `keep_alive`, this node refreshes the entry before it expires.
         /// Returns the granted lifetime, which may be shorter than requested.
         async fn put(
             &self,
@@ -508,11 +503,10 @@ mod service {
             value: String,
             lifetime_secs: Option<u64>,
             keep_alive: Option<bool>,
-        ) -> Result<PutReply, ServiceError> {
+        ) -> Result<PutReply, DhtError> {
             let put = (|| {
                 let entry_type = entry_type.into();
                 let selector = Selector::parse(selector)?;
-                api::Selector::check(entry_type, selector.as_ref(), true)?;
                 let lifetime = match lifetime_secs {
                     Some(0) => return Err(api::Error::invalid_argument("lifetime_secs")),
                     lifetime => lifetime.map(Duration::from_secs),
@@ -528,7 +522,7 @@ mod service {
                     keep_alive: keep_alive.unwrap_or(false),
                 })
             })()
-            .map_err(|e| ServiceError::new("Put", e))?;
+            .map_err(DhtError::from)?;
 
             let granted = match self.request("Put", Request::Put(put)).await? {
                 Answer::Put(granted) => granted,
@@ -539,7 +533,7 @@ mod service {
             })
         }
 
-        /// Fetches the value of an entry (APP-OP-2).
+        /// Fetches the value of an entry.
         /// Without a selector, all elements of an array or dictionary are returned.
         /// If `entry_type` is given, it must match the type of the entry.
         async fn get(
@@ -547,9 +541,9 @@ mod service {
             key: Key,
             entry_type: Option<EntryType>,
             selector: Option<Selector>,
-        ) -> Result<GetReply, ServiceError> {
+        ) -> Result<GetReply, DhtError> {
             let (key, entry_type, selector) =
-                lookup_args(key, entry_type, selector).map_err(|e| ServiceError::new("Get", e))?;
+                lookup_args(key, entry_type, selector).map_err(DhtError::from)?;
             let get = api::Get {
                 key,
                 entry_type,
@@ -565,18 +559,18 @@ mod service {
             })
         }
 
-        /// Fetches the metadata of an entry (APP-OP-3).
+        /// Fetches the metadata of an entry.
         /// `owned` is set if this node is the data owner.
-        /// `element` is only set for dictionaries with a selector.
+        /// `element` is only set with a selector: the metadata of the selected element.
         /// If `entry_type` is given, it must match the type of the entry.
         async fn stat(
             &self,
             key: Key,
             entry_type: Option<EntryType>,
             selector: Option<Selector>,
-        ) -> Result<StatReply, ServiceError> {
+        ) -> Result<StatReply, DhtError> {
             let (key, entry_type, selector) =
-                lookup_args(key, entry_type, selector).map_err(|e| ServiceError::new("Stat", e))?;
+                lookup_args(key, entry_type, selector).map_err(DhtError::from)?;
             let stat = api::Stat {
                 key,
                 entry_type,
@@ -598,34 +592,48 @@ mod service {
             })
         }
 
-        /// Deletes an entry, or an element of it with a selector (APP-OP-4).
+        /// Deletes an entry, or an element of it with a selector: replaces it by a
+        /// tombstone, which keeps it deleted and reserved for this node until it expires.
         /// Only the data owner may delete an entry.
+        /// Deleting an element that doesn't exist creates its tombstone.
+        /// `lifetime_secs` is the requested lifetime of a new tombstone; null requests the
+        /// default lifetime.
+        /// With `keep_alive`, this node refreshes the tombstone before it expires.
+        /// Returns the remaining lifetime of the tombstone.
         async fn delete(
             &self,
             key: Key,
             entry_type: EntryType,
             selector: Option<Selector>,
-        ) -> Result<(), ServiceError> {
+            lifetime_secs: Option<u64>,
+            keep_alive: Option<bool>,
+        ) -> Result<DeleteReply, DhtError> {
             let delete = (|| {
                 let entry_type = api::EntryType::from(entry_type);
                 let selector = Selector::parse(selector)?;
-                api::Selector::check(entry_type, selector.as_ref(), false)?;
+                let lifetime = match lifetime_secs {
+                    Some(0) => return Err(api::Error::invalid_argument("lifetime_secs")),
+                    lifetime => lifetime.map(Duration::from_secs),
+                };
                 Ok(api::Delete {
                     key: key.key_id()?,
                     entry_type,
                     selector,
+                    lifetime,
+                    keep_alive: keep_alive.unwrap_or(false),
                 })
             })()
-            .map_err(|e| ServiceError::new("Delete", e))?;
-            // the interface doesn't return the lifetime of the tombstone (APP-OP-4)
+            .map_err(DhtError::from)?;
             match self.request("Delete", Request::Delete(delete)).await? {
-                Answer::Delete(_) => Ok(()),
+                Answer::Delete(remaining) => Ok(DeleteReply {
+                    lifetime_secs: secs(remaining),
+                }),
                 other => Err(mismatch("Delete", &other)),
             }
         }
 
-        /// The entries stored locally on this node for diagnostics (APP-7).
-        async fn dump_local(&self) -> Result<DumpLocalReply, ServiceError> {
+        /// The entries stored locally on this node for diagnostics.
+        async fn dump_local(&self) -> Result<DumpLocalReply, DhtError> {
             let entries = match self.request("DumpLocal", Request::DumpLocal).await? {
                 Answer::DumpLocal(entries) => entries,
                 other => return Err(mismatch("DumpLocal", &other)),
@@ -644,9 +652,6 @@ mod service {
     ) -> Result<(KeyId, Option<api::EntryType>, Option<api::Selector>), api::Error> {
         let entry_type = entry_type.map(api::EntryType::from);
         let selector = Selector::parse(selector)?;
-        if let Some(entry_type) = entry_type {
-            api::Selector::check(entry_type, selector.as_ref(), false)?;
-        }
         Ok((key.key_id()?, entry_type, selector))
     }
 }
@@ -677,8 +682,8 @@ mod tests {
     #[tokio::test]
     async fn interface_description_matches_idl() {
         let local = LocalSet::new();
-        let (sender, receiver) = crate::driver::channel();
-        local.spawn_local(crate::driver::unimplemented(receiver));
+        // the description needs no DHT core
+        let (sender, _receiver) = crate::driver::channel();
         let address = serve_test(&local, "idl", sender);
         local
             .run_until(async {
@@ -744,7 +749,7 @@ mod tests {
                         })),
                         _ => Err(api::Error::NotFound),
                     },
-                    Request::Delete(_) => Err(api::Error::NotImplemented),
+                    Request::Delete(_) => Ok(Answer::Delete(Duration::from_secs(60))),
                     Request::Stat(_) | Request::DumpLocal => unreachable!(),
                 };
                 responder.send(response).unwrap();
@@ -827,18 +832,6 @@ mod tests {
                         .unwrap(),
                     invalid("lifetime_secs")
                 );
-                assert_eq!(
-                    conn.put(&key, EntryType::Single, Some(&identifier), "", None, None)
-                        .await
-                        .unwrap(),
-                    invalid("selector")
-                );
-                assert_eq!(
-                    conn.put(&key, EntryType::Array, Some(&identifier), "", None, None)
-                        .await
-                        .unwrap(),
-                    Err(DhtError::Unsupported)
-                );
                 let invalid_id = Key {
                     name: None,
                     id: Some("no-hex".to_string()),
@@ -848,20 +841,53 @@ mod tests {
                     invalid("key.id")
                 );
 
-                // not implemented by the core
-                let error = conn
-                    .delete(&key, EntryType::Single, None)
+                // the remaining lifetime of the tombstone
+                let delete = conn
+                    .delete(&key, EntryType::Single, None, None, None)
                     .await
-                    .unwrap_err();
-                let zlink::Error::VarlinkService(error) = error else {
-                    panic!("expected an org.varlink.service error: {error:?}");
-                };
-                assert_eq!(
-                    error.inner(),
-                    &zlink::varlink_service::Error::MethodNotImplemented {
-                        method: "edu.kit.tm.telematics.kira.dht.Delete".into(),
-                    }
+                    .unwrap();
+                assert_eq!(delete, Ok(DeleteReply { lifetime_secs: 60 }));
+            })
+            .await;
+    }
+
+    /// A call waiting for the DHT core doesn't hold up the calls of other connections.
+    #[tokio::test]
+    async fn connections_are_served_independently() {
+        let local = LocalSet::new();
+        let (sender, mut receiver) = crate::driver::channel();
+        let (release, released) = oneshot::channel::<()>();
+        // fake core: answers the first call only once released
+        local.spawn_local(async move {
+            let Call { responder, .. } = receiver.recv().await.unwrap();
+            released.await.unwrap();
+            responder
+                .send(Ok(Answer::Put(Duration::from_secs(60))))
+                .unwrap();
+        });
+        let address = serve_test(&local, "independent", sender);
+
+        local
+            .run_until(async {
+                let mut waiting = connect(&address);
+                let put = tokio::task::spawn_local(async move {
+                    waiting
+                        .put(&Key::name("slow"), EntryType::Single, None, "", None, None)
+                        .await
+                        .unwrap()
+                });
+                tokio::task::yield_now().await;
+
+                let mut other = connect(&address);
+                let info = tokio::time::timeout(Duration::from_secs(1), other.get_info()).await;
+                assert!(
+                    matches!(info, Ok(Ok(Ok(_)))),
+                    "GetInfo waited for the pending put: {info:?}"
                 );
+                assert!(!put.is_finished());
+
+                release.send(()).unwrap();
+                assert_eq!(put.await.unwrap(), Ok(PutReply { lifetime_secs: 60 }));
             })
             .await;
     }

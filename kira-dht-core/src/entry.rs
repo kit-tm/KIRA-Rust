@@ -47,7 +47,7 @@ pub struct Entry {
     pub elements: Vec<Element>,
 }
 
-/// Metadata of an element of a dictionary.
+/// Metadata of an element of an Array or Dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElementStat {
     /// False if the element has been deleted.

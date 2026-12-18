@@ -16,8 +16,8 @@ pub struct RequestId(pub u64);
 
 /// An application operation handed to the [DHT core](crate::Dht).
 ///
-/// Front ends validate the arguments before (e.g. with [Selector::check]).
-/// The core answers with the [Answer](crate::api::Answer) of the same variant.
+/// The core checks the arguments against the entry type ([Selector::check]) and answers
+/// with the [Answer](crate::api::Answer) of the same variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Store data at the DHT.
@@ -86,6 +86,11 @@ pub struct Delete {
     pub entry_type: EntryType,
     /// The element, or the whole entry.
     pub selector: Option<Selector>,
+    /// Requested lifetime of the tombstone of an element that doesn't exist; the default
+    /// lifetime if [`None`].
+    pub lifetime: Option<Duration>,
+    /// Refresh the tombstone before it expires, keeping the element deleted.
+    pub keep_alive: bool,
 }
 
 /// Arguments of a request to query the metadata of a value in the DHT.
@@ -95,6 +100,6 @@ pub struct Stat {
     pub key: KeyId,
     /// Expected type of the entry, if known.
     pub entry_type: Option<EntryType>,
-    /// The element of a dictionary.
+    /// The element of an Array or Dictionary to describe instead of the entry.
     pub selector: Option<Selector>,
 }

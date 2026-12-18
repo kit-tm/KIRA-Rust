@@ -5,6 +5,17 @@
 //! notifications of kirad, and hands them to the core with the current time. It sends the
 //! core's datagrams, answers the calls, and calls the core again when its next timeout
 //! is due.
+//!
+//! [run] is the only loop of the daemon: it waits for whichever comes first, a call, a
+//! datagram, a notification of kirad or the core's next timeout, and drains the core's
+//! outputs after each. It numbers the calls and keeps their responders by
+//! [RequestId] until the core answers; a caller that
+//! stopped waiting only has its answer discarded. The loop ends when every
+//! [CallSender] is dropped.
+//!
+//! The current time is tokio's, so a paused tokio clock drives the core as well.
+//! [UdpLink] sends through the non-blocking std socket: tokio's `try_send_to` drops the
+//! first datagrams until its reactor has seen the socket writable.
 
 use std::{
     collections::HashMap,
@@ -20,7 +31,6 @@ use kira_dht_core::{
     Dht,
     MAX_DATAGRAM,
     api::{
-        Error,
         Request,
         RequestId,
         Response,
@@ -61,17 +71,10 @@ pub fn channel() -> (CallSender, CallReceiver) {
     mpsc::channel(CALL_BUFFER)
 }
 
-/// Stand-in for the DHT: answers every call with [Error::NotImplemented].
+/// UDP port the DHT modules talk to each other on; the same on all nodes.
 ///
-/// For testing front ends without the DHT core.
-///
-/// Returns once all senders are dropped.
-pub async fn unimplemented(mut calls: CallReceiver) {
-    while let Some(call) = calls.recv().await {
-        // a dropped responder means the caller doesn't wait for the answer anymore
-        drop(call.responder.send(Err(Error::NotImplemented)));
-    }
-}
+/// kirad uses 19219 for the KIRA protocol.
+pub const DEFAULT_PORT: u16 = 19220;
 
 /// UDP socket for the datagrams between DHT modules.
 ///
@@ -241,7 +244,7 @@ mod tests {
         response.await.unwrap()
     }
 
-    /// A node without contacts stores its entries itself (DHT-21).
+    /// A node without contacts stores its entries itself.
     #[tokio::test]
     async fn drives_the_core() {
         let link = UdpLink::bind(0).unwrap();
@@ -252,6 +255,7 @@ mod tests {
         kira.send(KiraEvent::Connected(Node {
             id: NodeId::from(1),
             address: Ipv6Addr::LOCALHOST,
+            key_ip_prefix: None,
         }))
         .unwrap();
 

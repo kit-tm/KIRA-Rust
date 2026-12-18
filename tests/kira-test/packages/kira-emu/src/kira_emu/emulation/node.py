@@ -481,8 +481,9 @@ class KIRANodeDht(VarlinkService):
 
     INTERFACE = "edu.kit.tm.telematics.kira.dht"
     ADDRESS = "unix:@edu.kit.tm.telematics.kira.dht"
-    # Fetches may wait for several timeouts of the DHT modules in a row
-    TIMEOUT = 30.0
+    # A routed request of the DHT is tried 3 times before it times out, about 30 s,
+    # and a put may need 3 of them: a Stat for the revision, the write and its retry
+    TIMEOUT = 90.0
     # Answering `is_up` takes no time of the DHT
     UP_TIMEOUT = 1.0
 

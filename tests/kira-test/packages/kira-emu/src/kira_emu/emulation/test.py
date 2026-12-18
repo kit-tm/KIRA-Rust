@@ -28,7 +28,7 @@ from kira_common.domain import (
 )
 from networkx import Graph
 
-from kira_emu import netns
+from kira_emu import netns, requirements
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.cluster import Cluster
 from kira_emu.emulation.link import ForeignLink, KIRALink, VxlanLink
@@ -178,6 +178,10 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             interfaces[nx].append(if_x)
             interfaces[ny].append(if_y)
             self.topology.links[x, y] = KIRALink(nx, ny, veth)
+        for problem in requirements.neighbor_limits(
+            len(nodes), sum(len(ends) for ends in interfaces.values())
+        ):
+            logger.warning(problem)
         netns.connect(veths)
 
         # kirad gets its link-local addresses with the links and assigns its NodeIP

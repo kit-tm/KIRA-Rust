@@ -1,4 +1,19 @@
 //! Sending RPCs and matching their responses.
+//!
+//! [Transport] is generic over a *purpose*, which the caller stores with each request
+//! and gets back with its response or failure: this is how the core continues after an
+//! RPC without futures.
+//!
+//! * [Transport::request] sends a request under a fresh nonce and keeps it pending
+//!   until a response with that nonce arrives or the wait of its [RetryPolicy] passes.
+//!   Then the next attempt is sent at once under a new nonce, so a late response to an
+//!   earlier attempt can't complete it; the waits double from attempt to attempt.
+//! * [Transport::notify] sends a request that isn't answered: one-way Syncs and
+//!   Replicates.
+//! * [Transport::respond] answers a request under its nonce; [Transport::forward] passes
+//!   one on towards its key under its nonce, so the response goes straight to the origin.
+//! * [Transport::receive] hands requests to the caller and matches responses to pending
+//!   RPCs; it drops malformed datagrams, unknown nonces, late responses and duplicates.
 
 use std::{
     collections::{
@@ -14,6 +29,7 @@ use std::{
 
 use derive_more::Display;
 use rand::{
+    Rng,
     RngExt as _,
     SeedableRng as _,
     rngs::StdRng,
@@ -37,31 +53,27 @@ use crate::{
 /// It keeps the requests waiting for a response by nonce. Incoming datagrams
 /// are handed to [Transport::receive], which returns either a request for the
 /// [DHT core](crate::dht::Dht) or the response together with the purpose of its pending request.
-/// A request without a response in time is sent again with a new nonce after a jittered
-/// pause, or given up ([Transport::handle_timeout]).
+/// A request without a response in time is sent again with a new nonce, or given up
+/// ([Transport::handle_timeout]).
 ///
-/// The time is provided by the caller. The nonces and pauses come from a seeded RNG.
+/// The time is provided by the caller. The nonces and the jitter of the waits come from a
+/// seeded RNG.
 /// `P` tells the caller what a response or failure belongs to.
 #[derive(Debug)]
 pub struct Transport<P> {
-    timeout: Duration,
     rng: StdRng,
     /// Requests waiting for a response, by nonce.
     pending: BTreeMap<u64, Pending<P>>,
-    /// Requests that timed out and are sent again at their deadline.
-    retrying: Vec<Pending<P>>,
     /// Datagrams to send.
     outbox: VecDeque<(Ipv6Addr, Vec<u8>)>,
 }
 
 impl<P> Transport<P> {
-    /// A transport waiting `timeout` for responses, drawing nonces from `seed`.
-    pub fn new(timeout: Duration, seed: u64) -> Self {
+    /// A transport drawing nonces and jitter from `seed`.
+    pub fn new(seed: u64) -> Self {
         Self {
-            timeout,
             rng: StdRng::seed_from_u64(seed),
             pending: BTreeMap::new(),
-            retrying: Vec::new(),
             outbox: VecDeque::new(),
         }
     }
@@ -105,10 +117,10 @@ impl<P> Transport<P> {
         self.send(to, &Message::new(nonce, request))
     }
 
-    /// Sends a request and waits for its response.
+    /// Sends a request and waits for its response, retrying by `policy`.
     ///
-    /// Without a response in time, the request is sent again up to `attempts`
-    /// times in total. Its response is returned by [Transport::receive] with
+    /// Without a response in time, the request is sent again under a new nonce, up to
+    /// `policy.retries` times. Its response is returned by [Transport::receive] with
     /// `purpose`, its final timeout by [Transport::handle_timeout].
     ///
     /// Fails right away if the request can't be encoded.
@@ -116,7 +128,7 @@ impl<P> Transport<P> {
         &mut self,
         to: Ipv6Addr,
         request: Request,
-        attempts: usize,
+        policy: RetryPolicy,
         purpose: P,
         now: Instant,
     ) -> Result<(), RpcFailure> {
@@ -124,36 +136,8 @@ impl<P> Transport<P> {
             Pending {
                 to,
                 request,
-                retries: attempts.saturating_sub(1),
-                timeout: self.timeout,
-                deadline: now,
-                purpose,
-            },
-            now,
-        )
-        .map_err(|(_, e)| e)
-    }
-
-    /// Sends a request once and waits `wait` for its response.
-    ///
-    /// Its response is returned by [Transport::receive] with `purpose`, its timeout by
-    /// [Transport::handle_timeout]. The caller decides about further attempts.
-    ///
-    /// Fails right away if the request can't be encoded.
-    pub fn request_within(
-        &mut self,
-        to: Ipv6Addr,
-        request: Request,
-        wait: Duration,
-        purpose: P,
-        now: Instant,
-    ) -> Result<(), RpcFailure> {
-        self.dispatch(
-            Pending {
-                to,
-                request,
-                retries: 0,
-                timeout: wait,
+                policy,
+                attempt: 0,
                 deadline: now,
                 purpose,
             },
@@ -174,7 +158,7 @@ impl<P> Transport<P> {
         if let Err(e) = self.send(pending.to, &message) {
             return Err((pending.purpose, e));
         }
-        pending.deadline = now + pending.timeout;
+        pending.deadline = now + pending.policy.wait(pending.attempt, &mut self.rng);
         self.pending.insert(nonce, pending);
         Ok(())
     }
@@ -204,21 +188,10 @@ impl<P> Transport<P> {
         }
     }
 
-    /// Sends the requests due again and returns the purposes of the requests that got no
-    /// response after their last attempt.
+    /// Sends the requests without a response in time again and returns the purposes of
+    /// the requests that got no response after their last attempt.
     pub fn handle_timeout(&mut self, now: Instant) -> Vec<(P, RpcFailure)> {
         let mut failed = Vec::new();
-
-        let (due, waiting) = std::mem::take(&mut self.retrying)
-            .into_iter()
-            .partition(|pending| pending.deadline <= now);
-        self.retrying = waiting;
-        for pending in due {
-            if let Err(failure) = self.dispatch(pending, now) {
-                failed.push(failure);
-            }
-        }
-
         let expired: Vec<u64> = self
             .pending
             .iter()
@@ -227,26 +200,23 @@ impl<P> Transport<P> {
             .collect();
         for nonce in expired {
             let mut pending = self.pending.remove(&nonce).expect("just found");
-            if pending.retries == 0 {
+            if pending.attempt >= pending.policy.retries {
                 failed.push((pending.purpose, RpcFailure::Timeout));
                 continue;
             }
             // Datagrams may get lost on the way, and a new contact may be valid before its
             // DHT module or its path is up, e.g. right after it (re)started.
-            pending.retries -= 1;
-            pending.deadline = now + jitter(&mut self.rng, self.timeout);
-            self.retrying.push(pending);
+            pending.attempt += 1;
+            if let Err(failure) = self.dispatch(pending, now) {
+                failed.push(failure);
+            }
         }
         failed
     }
 
     /// Next time [Transport::handle_timeout] has to be called.
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.pending
-            .values()
-            .chain(&self.retrying)
-            .map(|pending| pending.deadline)
-            .min()
+        self.pending.values().map(|pending| pending.deadline).min()
     }
 
     /// The next datagram to send.
@@ -255,24 +225,51 @@ impl<P> Transport<P> {
     }
 }
 
-/// A request waiting for its response or to be sent again.
+/// A request waiting for its response.
 #[derive(Debug)]
 struct Pending<P> {
     to: Ipv6Addr,
     request: Request,
-    /// Attempts left after the current one.
-    retries: usize,
-    /// How long each attempt waits for the response.
-    timeout: Duration,
-    /// When the request times out, or when it is sent again.
+    policy: RetryPolicy,
+    /// The current attempt, counted from 0.
+    attempt: u32,
+    /// When the current attempt times out.
     deadline: Instant,
     purpose: P,
+}
+
+/// How a request is repeated without a response: attempt *i* (from 0) waits
+/// `first_wait × 2^i`, jittered by 0.5–1.5×, and the next attempt is sent at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// How long the first attempt waits for the response.
+    pub first_wait: Duration,
+    /// Attempts after the first one.
+    pub retries: u32,
+}
+
+impl RetryPolicy {
+    /// The default of both policies: 0.5 s, then 1, 2, 4, 8 and 16 s.
+    pub const DEFAULT: Self = Self {
+        first_wait: Duration::from_millis(500),
+        retries: 5,
+    };
+
+    /// The jittered wait of `attempt`.
+    pub fn wait(&self, attempt: u32, rng: &mut (impl Rng + ?Sized)) -> Duration {
+        jitter(rng, self.first_wait * 2u32.saturating_pow(attempt))
+    }
+
+    /// The longest unjittered wait, that of the last attempt.
+    pub fn last_wait(&self) -> Duration {
+        self.first_wait * 2u32.saturating_pow(self.retries)
+    }
 }
 
 /// Why an RPC got no response.
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq)]
 pub enum RpcFailure {
-    /// No response within the RPC timeout.
+    /// No response after the last retry.
     #[display("no response in time")]
     Timeout,
     /// The request can't be encoded, e.g. a value too large for a datagram.
@@ -296,11 +293,14 @@ mod tests {
 
     const A: Ipv6Addr = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1);
     const B: Ipv6Addr = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 2);
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    const ONCE: RetryPolicy = RetryPolicy {
+        first_wait: Duration::from_secs(5),
+        retries: 0,
+    };
 
-    /// Number of requests waiting for a response or to be sent again.
+    /// Number of requests waiting for a response.
     pub fn pending<P>(t: &Transport<P>) -> usize {
-        t.pending.len() + t.retrying.len()
+        t.pending.len()
     }
 
     fn sync(units: Vec<crate::rpc::WireUnit>) -> Request {
@@ -329,10 +329,10 @@ mod tests {
     #[test]
     fn matches_responses_by_nonce() {
         let now = Instant::now();
-        let mut a = Transport::new(TIMEOUT, 1);
-        let mut b = Transport::<()>::new(TIMEOUT, 2);
+        let mut a = Transport::new(1);
+        let mut b = Transport::<()>::new(2);
 
-        a.request(B, request(), 1, "sync", now).unwrap();
+        a.request(B, request(), ONCE, "sync", now).unwrap();
         let [(to, request)] = sent(&mut a).try_into().unwrap();
         assert_eq!(to, B);
         let Some(Received::Request(nonce, _)) = b.receive(&request.encode().unwrap()) else {
@@ -353,60 +353,53 @@ mod tests {
     }
 
     #[test]
-    fn retries_with_new_nonces_and_times_out() {
+    fn retries_at_once_with_doubling_waits_and_new_nonces() {
         let start = Instant::now();
-        let mut transport = Transport::new(TIMEOUT, 1);
-        transport.request(B, request(), 3, "sync", start).unwrap();
+        let policy = RetryPolicy {
+            first_wait: Duration::from_secs(1),
+            retries: 3,
+        };
+        let mut transport = Transport::new(1);
+        transport
+            .request(B, request(), policy, "sync", start)
+            .unwrap();
         let mut nonces = vec![sent(&mut transport)[0].1.nonce];
 
-        let (now, failed) = loop {
+        let mut sent_at = start;
+        let failed = loop {
             let now = transport.poll_timeout().expect("waiting");
+            let attempt = nonces.len() as u32 - 1;
+            // each attempt waits 0.5–1.5 × first_wait × 2^attempt
+            let wait = policy.first_wait * 2u32.pow(attempt);
+            assert!(now - sent_at >= wait / 2 && now - sent_at <= wait * 3 / 2);
             let failed = transport.handle_timeout(now);
-            nonces.extend(
-                sent(&mut transport)
-                    .iter()
-                    .map(|(_, message)| message.nonce),
-            );
+            let resent = sent(&mut transport);
             if !failed.is_empty() {
-                break (now, failed);
+                assert!(resent.is_empty());
+                break failed;
             }
+            // the next attempt goes out right away
+            let [(_, message)] = resent.try_into().unwrap();
+            nonces.push(message.nonce);
+            sent_at = now;
         };
         assert_eq!(failed, vec![("sync", RpcFailure::Timeout)]);
-        assert_eq!(nonces.len(), 3);
+        assert_eq!(nonces.len(), 4);
+        nonces.sort_unstable();
         nonces.dedup();
-        assert_eq!(nonces.len(), 3);
-        // three timeouts and two pauses of 0.5–1.5 timeouts
-        assert!(now - start >= TIMEOUT * 4 && now - start <= TIMEOUT * 6);
+        assert_eq!(nonces.len(), 4);
         assert_eq!(pending(&transport), 0);
-        assert_eq!(transport.poll_timeout(), None);
-    }
-
-    #[test]
-    fn request_within_waits_its_own_time_once() {
-        let start = Instant::now();
-        let mut transport = Transport::new(TIMEOUT, 1);
-        let wait = Duration::from_secs(3);
-        transport
-            .request_within(B, request(), wait, "sync", start)
-            .unwrap();
-        assert_eq!(sent(&mut transport).len(), 1);
-        assert_eq!(transport.poll_timeout(), Some(start + wait));
-        assert_eq!(
-            transport.handle_timeout(start + wait),
-            vec![("sync", RpcFailure::Timeout)]
-        );
-        assert!(sent(&mut transport).is_empty());
         assert_eq!(transport.poll_timeout(), None);
     }
 
     #[test]
     fn late_responses_are_dropped() {
         let now = Instant::now();
-        let mut transport = Transport::new(TIMEOUT, 1);
-        transport.request(B, request(), 1, "sync", now).unwrap();
+        let mut transport = Transport::new(1);
+        transport.request(B, request(), ONCE, "sync", now).unwrap();
         let nonce = sent(&mut transport)[0].1.nonce;
         assert_eq!(
-            transport.handle_timeout(now + TIMEOUT),
+            transport.handle_timeout(now + ONCE.first_wait * 3 / 2),
             vec![("sync", RpcFailure::Timeout)]
         );
         let response = Message::new(nonce, Response::SyncAck);
@@ -415,7 +408,7 @@ mod tests {
 
     #[test]
     fn refuses_oversized_messages() {
-        let mut transport = Transport::<&str>::new(TIMEOUT, 1);
+        let mut transport = Transport::<&str>::new(1);
         let unit = crate::rpc::WireUnit {
             digest: crate::rpc::WireDigest {
                 key: crate::rpc::WireOption(None),
@@ -429,7 +422,7 @@ mod tests {
         let body = sync(vec![unit.clone(), unit]);
         assert_eq!(transport.notify(B, body.clone()), Err(RpcFailure::TooLarge));
         assert_eq!(
-            transport.request(B, body, 3, "sync", Instant::now()),
+            transport.request(B, body, RetryPolicy::DEFAULT, "sync", Instant::now()),
             Err(RpcFailure::TooLarge)
         );
         assert_eq!(transport.poll_datagram(), None);

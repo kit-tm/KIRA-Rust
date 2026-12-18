@@ -29,6 +29,7 @@ use kira_dht_core::{
     dht::{
         Config,
         KiraEvent,
+        RetryPolicy,
     },
 };
 use kira_northbound::client::{
@@ -53,7 +54,7 @@ struct Args {
     varlink: String,
 
     /// UDP port of the DHT modules; must be the same on all nodes.
-    #[arg(long, env = "KIRA_DHT_PORT", default_value_t = Config::DEFAULT_PORT)]
+    #[arg(long, env = "KIRA_DHT_PORT", default_value_t = driver::DEFAULT_PORT)]
     port: u16,
 
     /// File holding the secret the ownership tokens are derived from; created if missing.
@@ -93,9 +94,23 @@ struct Args {
     #[arg(long, env = "KIRA_DHT_COLLECT_INTERVAL", default_value_t = Config::default().collect_interval.as_secs())]
     collect_interval: u64,
 
-    /// Time to wait for the response of another DHT module, in milliseconds.
-    #[arg(long, env = "KIRA_DHT_RPC_TIMEOUT", default_value_t = Config::default().rpc_timeout.as_millis() as u64)]
-    rpc_timeout: u64,
+    /// Wait for the response to the first attempt of a Publish or Fetch routed by key, in
+    /// milliseconds; doubled with each retry.
+    #[arg(long, env = "KIRA_DHT_KEY_ROUTED_FIRST_WAIT", default_value_t = Config::default().key_routed_retry.first_wait.as_millis() as u64)]
+    key_routed_first_wait_ms: u64,
+
+    /// Retries of a Publish or Fetch routed by key without a response.
+    #[arg(long, env = "KIRA_DHT_KEY_ROUTED_RETRIES", default_value_t = Config::default().key_routed_retry.retries)]
+    key_routed_retries: u32,
+
+    /// Wait for the response to the first attempt of a Sync or Pull to another holder, in
+    /// milliseconds; doubled with each retry.
+    #[arg(long, env = "KIRA_DHT_DIRECT_FIRST_WAIT", default_value_t = Config::default().direct_retry.first_wait.as_millis() as u64)]
+    direct_first_wait_ms: u64,
+
+    /// Retries of a Sync or Pull to another holder without a response.
+    #[arg(long, env = "KIRA_DHT_DIRECT_RETRIES", default_value_t = Config::default().direct_retry.retries)]
+    direct_retries: u32,
 }
 
 impl Args {
@@ -111,8 +126,14 @@ impl Args {
             keepalive_interval: Duration::from_secs(self.keepalive_interval),
             restore_interval: Duration::from_secs(self.restore_interval),
             collect_interval: Duration::from_secs(self.collect_interval),
-            rpc_timeout: Duration::from_millis(self.rpc_timeout),
-            port: self.port,
+            key_routed_retry: RetryPolicy {
+                first_wait: Duration::from_millis(self.key_routed_first_wait_ms),
+                retries: self.key_routed_retries,
+            },
+            direct_retry: RetryPolicy {
+                first_wait: Duration::from_millis(self.direct_first_wait_ms),
+                retries: self.direct_retries,
+            },
             ..Config::default()
         }
     }
@@ -169,15 +190,15 @@ async fn main() -> ExitCode {
             secret::random()
         }
     };
-    let link = match UdpLink::bind(config.port) {
+    let link = match UdpLink::bind(args.port) {
         Ok(link) => link,
         Err(e) => {
-            tracing::error!(error = %e, port = config.port, "Binding the DHT port failed");
+            tracing::error!(error = %e, port = args.port, "Binding the DHT port failed");
             return ExitCode::FAILURE;
         }
     };
     tracing::info!(
-        port = config.port,
+        port = args.port,
         k = config.redundancy,
         "Talking to other DHT modules"
     );
@@ -232,8 +253,8 @@ async fn follow_kirad(address: &str, core: mpsc::UnboundedSender<KiraEvent>) {
 }
 
 /// Connects to kirad: this node and a client for monitoring the contacts.
-async fn connect_kirad(address: &str) -> Result<(kira::Node, KiraClient), kira::ClientError> {
-    let node = KiraClient::connect(address)?.node().await?;
+async fn connect_kirad(address: &str) -> Result<(kira::NodeInfo, KiraClient), kira::ClientError> {
+    let node = KiraClient::connect(address)?.node_info().await?;
     Ok((node, KiraClient::connect(address)?))
 }
 
@@ -250,11 +271,13 @@ async fn watch_overlay(
     Ok(())
 }
 
-/// This node in the types of the DHT core.
-fn node(node: kira::Node) -> dht::Node {
+/// This node in the types of the DHT core, with the KeyIP prefix if its forwarding tier
+/// routes KeyIPs.
+fn node(node: kira::NodeInfo) -> dht::Node {
     dht::Node {
         id: node.id,
         address: node.address,
+        key_ip_prefix: node.key_routing.then_some(node.key_ip_prefix),
     }
 }
 
