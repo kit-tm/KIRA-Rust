@@ -125,11 +125,7 @@ impl Dht {
     /// Each re-replication round sends it again, regardless of suppression, to the then
     /// closest contact: this node is no replica and doesn't know the replicas well.
     pub(super) fn handover(&mut self, key: KeyId) {
-        let Some(target) = self
-            .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.closest(&key, 1).first().map(|c| c.address))
-        else {
+        let Some(target) = self.overlay.closest(&key, 1).first().map(|c| c.address) else {
             return;
         };
         let generation = self.next_generation();
@@ -195,7 +191,7 @@ impl Dht {
         self.store
             .entries(self.now)
             .map(|(key, _)| *key)
-            .filter(|key| self.overlay.as_ref().is_none_or(|o| o.is_root(key)))
+            .filter(|key| self.overlay.is_root(key))
             .collect()
     }
 
@@ -208,14 +204,10 @@ impl Dht {
     ///   closer node confirmed it, whatever its state was before, also one it just
     ///   received: ROOT or REPLICA → DRAINING.
     pub(super) fn reestablish(&mut self, was_root: &BTreeSet<KeyId>) {
-        let (store, overlay, now) = (&self.store, self.overlay.as_ref(), self.now);
+        let (store, overlay, now) = (&self.store, &self.overlay, self.now);
         let k = self.config.redundancy;
         self.holding.retain(|key, _| {
-            overlay.is_some_and(|overlay| {
-                store.get(key, now).is_some()
-                    && !overlay.is_root(key)
-                    && !overlay.is_replica(key, k)
-            })
+            store.get(key, now).is_some() && !overlay.is_root(key) && !overlay.is_replica(key, k)
         });
         let undrained: Vec<KeyId> = self
             .store
@@ -230,9 +222,7 @@ impl Dht {
 
     /// Whether this node is neither root nor replica of `key`; never without kirad.
     fn is_no_replica(&self, key: &KeyId) -> bool {
-        self.overlay.as_ref().is_some_and(|overlay| {
-            !overlay.is_root(key) && !overlay.is_replica(key, self.config.redundancy)
-        })
+        !self.overlay.is_root(key) && !self.overlay.is_replica(key, self.config.redundancy)
     }
 
     /// H1: every entry this node is neither root nor replica of drains or was confirmed.
@@ -244,17 +234,13 @@ impl Dht {
 
     /// The holding state of the held entry `key`, for diagnostics.
     pub(super) fn role(&self, key: &KeyId) -> Role {
-        match (&self.overlay, self.holding.get(key)) {
-            // without kirad, this node is the root of every key
-            (None, _) => Role::Root,
-            (Some(overlay), _) if overlay.is_root(key) => Role::Root,
-            (_, Some(Holding::Draining(_))) => Role::Draining,
-            (_, Some(Holding::Dislodged(_))) => Role::Dislodged,
-            (Some(overlay), None) if overlay.is_replica(key, self.config.redundancy) => {
-                Role::Replica
-            }
+        match self.holding.get(key) {
+            _ if self.overlay.is_root(key) => Role::Root,
+            Some(Holding::Draining(_)) => Role::Draining,
+            Some(Holding::Dislodged(_)) => Role::Dislodged,
+            None if self.overlay.is_replica(key, self.config.redundancy) => Role::Replica,
             // H1 is established after every event
-            _ => Role::Draining,
+            None => Role::Draining,
         }
     }
 }

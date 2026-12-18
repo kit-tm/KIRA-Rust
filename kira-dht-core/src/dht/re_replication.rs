@@ -27,10 +27,7 @@ impl Dht {
         let interval = self.config.restore_interval;
         let k = self.config.redundancy;
         let syncs: Vec<(KeyId, Vec<Ipv6Addr>)> = {
-            let Some(overlay) = self.overlay.as_ref() else {
-                return;
-            };
-            let store = &self.store;
+            let (store, overlay) = (&self.store, &self.overlay);
             store
                 .entries(now)
                 .filter(|(key, _)| !fallbacks.contains(key))

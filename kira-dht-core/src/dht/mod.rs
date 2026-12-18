@@ -210,8 +210,8 @@ pub struct Dht {
     now: Instant,
     transport: Transport<Purpose>,
     store: Store,
-    /// [`None`] while not connected to kirad.
-    overlay: Option<Overlay>,
+    /// Empty while not connected to kirad: this node is then root of every key.
+    overlay: Overlay,
     /// The entries this node owns.
     owned: owner::Owned,
     /// Application operations per key.
@@ -302,7 +302,7 @@ impl Dht {
         Self {
             transport,
             store: Store::new(config.max_value_size),
-            overlay: None,
+            overlay: Overlay::disconnected(),
             owned: owner::Owned::default(),
             operations: owner::Operations::default(),
             responses: VecDeque::new(),
@@ -406,9 +406,9 @@ impl Dht {
     ///
     /// [`None`] while not connected to kirad.
     fn origin(&self) -> Option<Origin> {
-        self.overlay.as_ref().map(|overlay| Origin {
-            id: overlay.local().id,
-            address: overlay.local().address,
+        self.overlay.local().map(|node| Origin {
+            id: node.id,
+            address: node.address,
         })
     }
 
@@ -421,21 +421,19 @@ impl Dht {
         let appeared = match event {
             KiraEvent::Connected(node) => {
                 tracing::info!(node_id = %node.id, "Joined the overlay");
-                self.overlay = Some(Overlay::new(node));
+                self.overlay = Overlay::new(node);
                 None
             }
             KiraEvent::Disconnected => {
                 tracing::info!("Left the overlay");
-                self.overlay = None;
+                self.overlay = Overlay::disconnected();
                 None
             }
             KiraEvent::Contact(event) => {
                 if self.is_inner_change(&event) {
                     self.churn.record(self.now);
                 }
-                self.overlay
-                    .as_mut()
-                    .and_then(|overlay| overlay.apply(event).cloned())
+                self.overlay.apply(event).cloned()
             }
         };
         if let Some(contact) = appeared {
@@ -473,10 +471,10 @@ impl Dht {
     ///
     /// Notifications of contacts that stay valid or invalid change nothing.
     fn is_inner_change(&self, event: &ContactEvent) -> bool {
-        let Some(overlay) = &self.overlay else {
+        let overlay = &self.overlay;
+        let Some(local) = overlay.local().map(|node| node.id) else {
             return false;
         };
-        let local = overlay.local().id;
         let inner = |id: &NodeId| {
             id != &local
                 && overlay.closer_than(&local, id) < churn::Churn::observed(self.config.bucket_size)
@@ -561,11 +559,7 @@ impl Dht {
 
     /// Who `sender` is for `key` from this node's view.
     fn sender(&self, key: &KeyId, sender: &NodeId) -> Sender {
-        if self
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.is_authoritative(key, sender))
-        {
+        if self.overlay.is_authoritative(key, sender) {
             Sender::Authoritative
         } else {
             Sender::Peer

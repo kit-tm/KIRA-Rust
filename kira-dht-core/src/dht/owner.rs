@@ -291,8 +291,8 @@ impl Dht {
     /// answers its operations itself. Once contacts appear, seeding
     /// moves the entries to their roots.
     fn routed(&mut self, request: KeyRouted) -> Routed {
-        // `route` would drop the request without kirad
-        if self.overlay.is_none() {
+        // `route` warns about RPCs it answers without kirad
+        if self.overlay.local().is_none() {
             Routed::Answer(self.answer_at_root(request))
         } else {
             self.route(request)

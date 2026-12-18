@@ -43,7 +43,7 @@ impl Dht {
         let key = request.key();
 
         // TODO: Figure out if we should answer Publish/Fetch RPCs while not connected to kirad
-        if self.overlay.as_ref().is_none() {
+        if self.overlay.local().is_none() {
             tracing::warn!(?request, "Answering RPC while not connected to kirad");
         }
 
@@ -51,10 +51,7 @@ impl Dht {
         // a value or a tombstone, as replica, otherwise it forwards it; a draining or
         // dislodged entry may be outdated, so it isn't used
         if let KeyRouted::Fetch(fetch) = &request
-            && self
-                .overlay
-                .as_ref()
-                .is_none_or(|overlay| overlay.is_replica(&key, self.config.redundancy))
+            && self.overlay.is_replica(&key, self.config.redundancy)
             && self.store.holds(
                 &key,
                 Option::<Selector>::from(fetch.selector.clone()).as_ref(),
@@ -68,14 +65,14 @@ impl Dht {
         // routing: it reaches the node kirad considers closest without passing the DHT
         // modules in between. That node decides again on its own view and forwards to the
         // NodeIP of its next hop: a KeyIP would be delivered to itself again.
-        let next_hop = self.overlay.as_ref().and_then(|overlay| {
-            let contact = overlay.next_hop(&key)?;
-            let key_ip = overlay.local().key_ip(&key);
-            Some(match (&request, key_ip) {
+        let key_ip = self.overlay.local().and_then(|node| node.key_ip(&key));
+        let next_hop = self
+            .overlay
+            .next_hop(&key)
+            .map(|contact| match (&request, key_ip) {
                 (KeyRouted::Publish(publish), Some(key_ip)) if publish.hops == 0 => key_ip,
                 _ => contact.address,
-            })
-        });
+            });
         match next_hop {
             Some(_) if request.hops() >= self.config.max_hops => {
                 Routed::Answer(rpc::Response::Error(RpcError::HopLimit))
@@ -180,14 +177,11 @@ impl Dht {
 
     /// The *k* closest contacts to `key`, if this node is a replica of `key`.
     fn other_replicas(&self, key: &KeyId) -> Vec<Ipv6Addr> {
-        match &self.overlay {
-            Some(overlay) => overlay
-                .other_replicas(key, self.config.redundancy)
-                .into_iter()
-                .map(|contact| contact.address)
-                .collect(),
-            None => Vec::new(),
-        }
+        self.overlay
+            .other_replicas(key, self.config.redundancy)
+            .into_iter()
+            .map(|contact| contact.address)
+            .collect()
     }
 
     /// Replicates a Write or Delete the root accepted directly to the *k* closest contacts

@@ -68,21 +68,18 @@ impl Dht {
     /// replica of the key drains the entry instead.
     pub(super) fn forward(&mut self, key: KeyId, units: &Units, from: &BTreeSet<NodeId>) {
         let k = self.config.redundancy;
-        let targets: Vec<Ipv6Addr> = match &self.overlay {
-            Some(overlay) if overlay.next_hop(&key).is_none() => {
-                tracing::debug!(%key, "Not forwarding received elements: no closer node known");
-                return;
-            }
-            // it drains the entry instead
-            Some(overlay) if !overlay.is_replica(&key, k) => return,
-            Some(overlay) => overlay
-                .forward_targets(&key, k)
-                .into_iter()
-                .filter(|contact| !from.contains(&contact.id))
-                .map(|contact| contact.address)
-                .collect(),
-            None => return,
-        };
+        if self.overlay.is_root(&key) {
+            tracing::debug!(%key, "Not forwarding received elements: no closer node known");
+            return;
+        }
+        // forward_targets is empty for a node that is no replica: it drains the entry instead
+        let targets: Vec<Ipv6Addr> = self
+            .overlay
+            .forward_targets(&key, k)
+            .into_iter()
+            .filter(|contact| !from.contains(&contact.id))
+            .map(|contact| contact.address)
+            .collect();
         tracing::debug!(%key, ?targets, "Forwarding received elements");
         for target in targets {
             self.sync_one_way(target, key, units);

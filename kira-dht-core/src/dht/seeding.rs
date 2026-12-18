@@ -27,17 +27,12 @@ impl Dht {
     /// it is a replica, so re-replication repairs a failed seeding.
     pub(super) fn seed(&mut self, contact: &Contact, was_root: &BTreeSet<KeyId>) {
         let k = self.config.redundancy;
-        let keys: Vec<KeyId> = {
-            let Some(overlay) = self.overlay.as_ref() else {
-                return;
-            };
-            // the contact is already among the contacts; this node doesn't count
-            was_root
-                .iter()
-                .filter(|key| overlay.closer_than(key, &contact.id) < k)
-                .copied()
-                .collect()
-        };
+        // the contact is already among the contacts; this node doesn't count
+        let keys: Vec<KeyId> = was_root
+            .iter()
+            .filter(|key| self.overlay.closer_than(key, &contact.id) < k)
+            .copied()
+            .collect();
         if !keys.is_empty() {
             tracing::debug!(contact = %contact.id, entries = keys.len(), "Seeding a new contact");
         }
