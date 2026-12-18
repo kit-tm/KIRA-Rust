@@ -568,8 +568,8 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
    Units it doesn't take count as settled: another owner's unit from a sender that isn't authoritative,
    a value over its size limit, or an expired unit. If a pull fails, it sends no acknowledgement;
    the sender retries. A `Pulled` without any of the needed units, or `NotFound`, is a failed pull.
-4. A receiver that obtained values, by a `Sync` with values or by pulling, forwards them
-   ([Section 12.3](#123-forwarding)).
+4. A receiver that obtained values of an acknowledged `Sync`, with values or by pulling, forwards
+   them ([Section 12.3](#123-forwarding)).
 
 A receiver that already holds every unit in that revision pulls nothing and forwards nothing,
 which ends every chain of syncs.
@@ -599,22 +599,33 @@ re-replication repairs the rest.
 
 ## 12.3 Forwarding
 
-*Reactive: this node obtained values of an entry.*
+*Reactive: this node obtained values of an entry by an acknowledged `Sync`.*
 
 The sender of an entry need not know the root. E.g. a node that published an entry while isolated
-seeds it at a new contact C; C learned about the root before it held the entry, so no contact
-appears that would make C seed the root, and re-replication of C stays suppressed by the syncs of
-the sender.
+seeds it at a new contact C, taking it for the root; C learned about the root before it held the
+entry, so no contact appears that would make C seed the root, and re-replication of C stays
+suppressed by the syncs of the sender.
 
-So a node that obtained values of an entry, by a `Sync` with values or a `Pulled`, and knows a contact
-closer to the key than itself:
+An acknowledged `Sync`, a seeding, handover or forward, is what a node sends when it takes the
+receiver for the root. So a node that obtained values of an entry by an acknowledged `Sync`, with
+values or by pulling after a digest:
 
-* if it is a REPLICA, MUST send a one-way digest `Sync` of these units to the contacts closer to the key
-  than itself and to its *k* closest contacts to the key, except the nodes it got the values from;
+* if it is a REPLICA and knows a contact closer to the key than itself, MUST send an acknowledged
+  digest `Sync` of these units to its closest contact to the key, unless that contact is a node it
+  got the values from; the receiver forwards in turn what it obtains, so the values pass from contact
+  to contact towards the root, like a handover that keeps the entry;
+* if it is the ROOT, MUST send a one-way digest `Sync` of these units to its other *k* closest
+  contacts to the key, except the nodes it got the values from, like the replication of a refresh
+  ([Section 11](#11-replication-by-the-root));
 * if it is no replica, drains the entry instead ([Section 13](#13-draining-and-handover)).
 
-It forwards after a delay of 3 s, jittered by ±50 %, plus the churn delay; units of the entry obtained
-meanwhile are forwarded with them. The root forwards nothing.
+Values obtained by a one-way `Sync`, a `Replicate` or a `Pulled` answering a one-way digest are not
+forwarded: their senders know the root's replicas, and re-replication repairs what they miss. This
+keeps a forward to one message per hop instead of a fan-out at every receiver.
+
+The node forwards after a delay of 3 s, jittered by ±50 %, plus the churn delay; units of the entry
+obtained meanwhile are forwarded with them. The forward is retried by the direct policy
+([Section 9](#9-routing-of-requests)).
 
 ## 12.4 Re-replication
 
@@ -757,7 +768,7 @@ Delayed reactive tasks wait for a timer, but are triggered by an event.
 | Replication | reactive, delayed by churn | accepted publication | root | [11](#11-replication-by-the-root) |
 | Merge, pull, acknowledge | reactive | `Replicate`, `Sync`, `Pulled` | any holder | [12.1](#121-the-sync-exchange), [14](#14-merging) |
 | Seeding | reactive, delayed by churn | contact appears | root | [12.2](#122-seeding) |
-| Forwarding | reactive, delayed 3 s + churn | values obtained | replica that knows a closer node | [12.3](#123-forwarding) |
+| Forwarding | reactive, delayed 3 s + churn | values obtained by an acknowledged `Sync` | replica that knows a closer node, root | [12.3](#123-forwarding) |
 | Start draining, handover | reactive, sync delayed 3 s + churn | any event leaving an entry neither ROOT nor REPLICA | any holder | [13.1](#131-starting) |
 | Confirm, end draining | reactive | `SyncAck`, contact change | draining holder | [13.2](#132-confirmation), [13.4](#134-ending-without-confirmation) |
 | Retry `Publish` / `Fetch` | reactive, key-routed backoff | missing response | data owner | [9](#9-routing-of-requests) |

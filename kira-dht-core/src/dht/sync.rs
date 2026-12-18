@@ -71,17 +71,22 @@ impl Dht {
             (None, None) => {}
         }
         if let Some(units) = outcome.taken {
-            self.obtained(request.origin, request.key, &units);
+            self.obtained(request.origin, request.key, &units, request.acknowledge);
         }
     }
 
     /// This node took the values of `units` of `key` from `from`: a dislodged entry drains
-    /// again, a draining one restarts its handover, and a replica forwards them.
+    /// again, a draining one restarts its handover, and a replica forwards them if they
+    /// came by an `acknowledged` Sync: a seeding, handover or forward, whose sender took
+    /// this node for the root.
     ///
-    /// Values it already held end the chain of syncs here.
-    fn obtained(&mut self, from: Origin, key: KeyId, units: &Units) {
+    /// Values it already held end the chain of syncs here, and so do values of one-way
+    /// syncs: their senders aren't looking for the root.
+    fn obtained(&mut self, from: Origin, key: KeyId, units: &Units, acknowledged: bool) {
         self.obtained_values(key);
-        self.forward_received(from, key, units);
+        if acknowledged {
+            self.forward_received(from, key, units);
+        }
     }
 
     /// Answers a Pull with the needed units of the entry, as many as fit into one
@@ -219,7 +224,7 @@ impl Dht {
         };
         let sender = self.sender(&key, &from.id);
         if let Some(units) = self.store.merge(key, entry, sender, self.now).taken {
-            self.obtained(from, key, &units);
+            self.obtained(from, key, &units, acknowledge.is_some());
         }
         let complete = match needed {
             Units::Pairs(ids) if !received.is_empty() => {

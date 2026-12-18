@@ -1217,12 +1217,14 @@ fn large_seedings_are_sent_in_chunks() {
     for id in 2..=5 {
         sim.knows(id, &[1]);
     }
+    let sent_by_others = sim.sent_by(3) + sim.sent_by(4);
     sim.wait_churn_delay();
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
-    // one acknowledgement per chunk and no Pull; as root, 1 knows no closer node and
-    // doesn't forward the received pairs
+    // one acknowledgement per chunk and no Pull; as root, 1 replicates the received pairs
+    // once by a digest at its other replicas 3 and 4, which hold them already
     sim.advance(Duration::from_secs(10));
-    assert_eq!(sim.sent_by(1), 4);
+    assert_eq!(sim.sent_by(1), 4 + 2);
+    assert_eq!(sim.sent_by(3) + sim.sent_by(4), sent_by_others);
 }
 
 /// The values of a large Dictionary don't fit into one Pulled response: the receiver of
@@ -1530,6 +1532,37 @@ fn replaced_contacts_dont_make_a_replica_seed() {
 
 /// An entry a replica received reaches the root the sender doesn't know, although the
 /// syncs of the sender suppress the re-replication of the replica.
+/// A replica forwards values it received by an acknowledged Sync only to its closest
+/// contact, by an acknowledged digest; the root replicates them once at its other
+/// replicas, which pull them and forward nothing.
+#[test]
+fn forwarding_goes_to_the_closest_contact_and_the_root_replicates() {
+    let mut sim = Sim::new();
+    let config = Config::default();
+    // 1 is the root of KEY; the replicas 2 to 6 know each other
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    sim.spawn(8, &config);
+    // isolated, 8 is the root of every key
+    sim.put(8, KEY, EntryType::Single, None, b"8").unwrap();
+
+    // 8 only knows 2 and seeds it, taking it for the root
+    sim.knows(8, &[2]);
+    sim.knows(2, &[8]);
+    sim.wait_for(|sim| sim.holds(2, KEY));
+    let sent_by_2 = sim.sent_by(2);
+    let sent_by_others: usize = (3..=6).map(|id| sim.sent_by(id)).sum();
+    sim.converge();
+
+    // 2: the acknowledged digest to 1 and the Pulled answering 1's Pull
+    assert_eq!(sim.sent_by(2) - sent_by_2, 2);
+    // 3 to 6 each pull once from 1, after its digest, and forward nothing
+    let pulls: usize = (3..=6).map(|id| sim.sent_by(id)).sum::<usize>() - sent_by_others;
+    assert_eq!(pulls, 4);
+    for id in 1..=6 {
+        assert_eq!(sim.values(id, KEY), Ok(vec![b"8".to_vec()]), "{id}");
+    }
+}
+
 #[test]
 fn received_entries_reach_the_root_behind_the_sender() {
     let mut sim = Sim::new();

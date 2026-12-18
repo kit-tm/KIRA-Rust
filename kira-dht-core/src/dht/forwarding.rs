@@ -1,16 +1,15 @@
 //! Forwarding (docs/dht-proto.md, Section 12.3), reactive and delayed: a replica passes
-//! received values on towards the root, which its sender may not know.
+//! values it received by an acknowledged Sync on to its closest contact, towards the root,
+//! which its sender may not know.
 
-use std::{
-    collections::BTreeSet,
-    net::Ipv6Addr,
-};
+use std::collections::BTreeSet;
 
 use kira_r2kad::domain::NodeId;
 
 use super::{
     Dht,
     Scheduled,
+    acked_sync::SyncReason,
     config::FORWARD_DELAY,
 };
 use crate::{
@@ -56,29 +55,42 @@ impl Dht {
         self.schedule(delay, task);
     }
 
-    /// Syncs the received `units` of `key` one-way at the contacts closer to the key and
-    /// the *k* closest contacts, except the senders `from`, if this node is a replica and
-    /// knows a closer node to the key.
+    /// Syncs a digest of the received `units` of `key` at the closest contact to the key,
+    /// asking it to acknowledge, if this node is a replica, knows a closer node and the
+    /// closest isn't one of the senders `from`.
     ///
-    /// Nodes holding the revision pull nothing and stop the forwarding. A node that is no
-    /// replica of the key drains the entry instead.
+    /// The closest contact forwards in turn what it pulls, so the values pass from contact
+    /// to contact until a node that holds them or the root. The root replicates them
+    /// one-way at its other replicas, except the senders, which pull what they lack and
+    /// forward nothing. A node that is no replica of the key drains the entry instead; a
+    /// sender that is the closest contact knows better.
     pub(super) fn forward(&mut self, key: KeyId, units: &Units, from: &BTreeSet<NodeId>) {
-        let k = self.config.redundancy;
         if self.overlay.is_root(&key) {
-            tracing::debug!(%key, "Not forwarding received elements: no closer node known");
+            let replicas: Vec<_> = self
+                .overlay
+                .other_replicas(&key, self.config.redundancy)
+                .into_iter()
+                .filter(|contact| !from.contains(&contact.id))
+                .map(|contact| contact.address)
+                .collect();
+            tracing::debug!(%key, ?replicas, "Replicating received elements");
+            for replica in replicas {
+                self.sync_one_way(replica, key, units);
+            }
             return;
         }
-        // forward_targets is empty for a node that is no replica: it drains the entry instead
-        let targets: Vec<Ipv6Addr> = self
-            .overlay
-            .forward_targets(&key, k)
-            .into_iter()
-            .filter(|contact| !from.contains(&contact.id))
-            .map(|contact| contact.address)
-            .collect();
-        tracing::debug!(%key, ?targets, "Forwarding received elements");
-        for target in targets {
-            self.sync_one_way(target, key, units);
+        if !self.overlay.is_replica(&key, self.config.redundancy) {
+            return;
         }
+        let Some(closest) = self.overlay.closest(&key, 1).first().copied() else {
+            return;
+        };
+        if from.contains(&closest.id) {
+            tracing::debug!(%key, "Not forwarding received elements: the closest node sent them");
+            return;
+        }
+        let target = closest.address;
+        tracing::debug!(%key, %target, "Forwarding received elements");
+        self.sync_units_acknowledged(target, key, units, SyncReason::Forward);
     }
 }

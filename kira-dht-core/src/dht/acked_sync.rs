@@ -1,5 +1,6 @@
-//! Acknowledged syncs (docs/dht-proto.md, Sections 12.2 and 13.1): the Syncs of a
-//! seeding or handover, each repeated by the direct retry policy until it is acknowledged.
+//! Acknowledged syncs (docs/dht-proto.md, Sections 12.2, 12.3 and 13.1): the Syncs of a
+//! seeding, forward or handover, each repeated by the direct retry policy until it is
+//! acknowledged.
 
 use std::{
     collections::VecDeque,
@@ -27,6 +28,8 @@ pub(super) enum SyncReason {
     /// acknowledgement confirms the draining: a digest, or the `values` if this node was
     /// ROOT right before.
     Handover { generation: u64, values: bool },
+    /// A digest of received values for the closest contact, on the way to the root.
+    Forward,
 }
 
 impl SyncReason {
@@ -35,7 +38,7 @@ impl SyncReason {
         match self {
             // the contact is expected to lack the entry
             Self::Seeding | Self::Handover { values: true, .. } => Form::Values,
-            Self::Handover { values: false, .. } => Form::Digest,
+            Self::Handover { values: false, .. } | Self::Forward => Form::Digest,
         }
     }
 }
@@ -57,8 +60,19 @@ impl Dht {
     /// The churn delay applies before, when the seeding or handover is scheduled, not to
     /// the retries.
     pub(super) fn sync_acknowledged(&mut self, to: Ipv6Addr, key: KeyId, reason: SyncReason) {
+        self.sync_units_acknowledged(to, key, &Units::All, reason);
+    }
+
+    /// Sends the `units` of `key` to `to` for `reason` like [Dht::sync_acknowledged].
+    pub(super) fn sync_units_acknowledged(
+        &mut self,
+        to: Ipv6Addr,
+        key: KeyId,
+        units: &Units,
+        reason: SyncReason,
+    ) {
         let mut remaining: VecDeque<rpc::Request> =
-            self.syncs(key, &Units::All, reason.form(), true).into();
+            self.syncs(key, units, reason.form(), true).into();
         match remaining.pop_front() {
             Some(first) => self.send_acked(
                 first,

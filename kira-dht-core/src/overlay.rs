@@ -204,21 +204,6 @@ impl Overlay {
         }
         self.closest(key, k)
     }
-
-    /// The contacts closer to `key` than this node and the `k` closest contacts to `key`,
-    /// closest first: the nodes a replica forwards received elements to.
-    ///
-    /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).
-    pub fn forward_targets(&self, key: &NodeId, k: usize) -> Vec<&Contact> {
-        if !self.is_replica(key, k) {
-            return Vec::new();
-        }
-        let Some(local) = &self.local else {
-            return Vec::new();
-        };
-        let closer = self.closer_than(key, &local.id);
-        self.closest(key, closer.max(k))
-    }
 }
 
 #[cfg(test)]
