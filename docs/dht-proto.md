@@ -305,7 +305,7 @@ The DHT module MUST offer the operations below to local applications over the [V
 
 | Operation | Arguments | Result |
 |---|---|---|
-| `put` | key, type, selector, value, requested lifetime, keep alive | Granted lifetime. |
+| `put` | key, type, selector (Array and Dictionary only), value, requested lifetime (optional), keep alive (optional) | Granted lifetime. |
 | `get` | key, type (optional), selector (optional) | Value(s), each with its remaining lifetime. |
 | `stat` | key, type (optional), selector (optional) | Type, existence, revision, remaining lifetime, whether the caller owns it; pair metadata for a Dictionary selector. Never the token. |
 | `delete` | key, type, selector (optional) | Remaining lifetime of the tombstone. |
@@ -314,8 +314,18 @@ The DHT module MUST offer the operations below to local applications over the [V
 Without a selector, `get` returns all elements of an Array or Dictionary, and `delete` deletes all
 elements of the caller.
 
+A `put` MUST give a selector for an Array or Dictionary and MUST NOT give one for a Single; no
+operation takes a selector for a Single. Otherwise the module answers `InvalidArgument`.
+
+A selector of the wrong kind, an identifier for an Array or an index for a Dictionary, MAY be
+translated: an index to the identifier of its decimal string, an identifier to
+the index it parses to as a decimal `u32` in canonical form (no sign, no leading zeros), so that both
+directions are inverse. A module that translates answers `InvalidArgument` if the translation fails;
+a module that doesn't translate answers `Unsupported`.
+
 ## 6.2 Lifetimes
 
+A `put` without a requested lifetime requests `default_lifetime` ([Section 18](#18-parameters)).
 The root grants `min(requested, max_lifetime)`; the application MUST treat the granted lifetime as
 authoritative. With **keep alive**, the module refreshes the elements before they expire
 ([Section 10.4](#104-keep-alive)).
@@ -327,9 +337,9 @@ authoritative. With **keep alive**, the module refreshes the elements before the
 | `NotFound` | No live entry or element under the key. |
 | `PermissionDenied` | The caller is not the data owner. |
 | `Conflict` | A newer revision exists, or the revision is exhausted. |
-| `Unsupported` | The operation or selector doesn't fit the entry type. |
+| `Unsupported` | The operation doesn't fit the entry type, or the selector is of the wrong kind and the module doesn't translate it ([Section 6.1](#61-operations)). |
 | `TooLarge` | Key, value or entry exceed a node limit. |
-| `InvalidArgument` | Malformed key, selector or lifetime. |
+| `InvalidArgument` | Malformed key, selector or lifetime; a selector missing or given contrary to [Section 6.1](#61-operations); or a selector of the wrong kind that fails to translate. |
 | `Timeout` | No answer in time. |
 
 ## 6.4 Guarantees
