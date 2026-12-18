@@ -1099,12 +1099,31 @@ fn unreachable_root() {
         sim.put(6, KEY, EntryType::Single, None, b"a"),
         Err(api::Error::Timeout)
     );
-    // a routed request is sent once
-    assert_eq!(sim.now - start, Config::default().rpc_timeout);
+    // a routed request is sent 3 times, the repetitions after a jittered pause
+    let timeout = Config::default().rpc_timeout;
+    let took = sim.now - start;
+    assert!(timeout * 4 <= took && took <= timeout * 6, "took {took:?}");
     assert_eq!(
         sim.put(6, KEY, EntryType::Single, None, &[0; 20_000]),
         Err(api::Error::TooLarge)
     );
+}
+
+/// The origin repeats a routed request that got no response: a lost datagram doesn't fail
+/// the operation.
+#[test]
+fn origin_repeats_lost_requests() {
+    let mut sim = Sim::new();
+    six(&mut sim);
+    sim.set_down(1, true);
+    let put = sim.submit(
+        6,
+        Sim::put_request(KEY, EntryType::Single, None, b"a", false),
+    );
+    sim.advance(Config::default().rpc_timeout / 2);
+    sim.set_down(1, false);
+    assert!(matches!(sim.response(put), Ok(Answer::Put(_))));
+    assert_eq!(sim.values(6, KEY), Ok(vec![b"a".to_vec()]));
 }
 
 #[test]

@@ -61,6 +61,12 @@ use crate::{
     util::jitter,
 };
 
+/// Attempts of a Publish or Fetch of the origin without a response: a datagram lost on
+/// the way doesn't fail the operation. Repeating is safe, as the root accepts the same
+/// revision and value again and answers a repeated delete with `Outdated`, which is retried
+/// with a revision above the root's.
+const ROUTED_ATTEMPTS: usize = 3;
+
 /// What this node knows about the entries it owns.
 #[derive(Debug, Default)]
 pub(super) struct Owned {
@@ -269,7 +275,7 @@ impl Dht {
                     match self.transport.request(
                         next_hop,
                         request.into(),
-                        1,
+                        ROUTED_ATTEMPTS,
                         Purpose::Operation(key),
                         self.now,
                     ) {
