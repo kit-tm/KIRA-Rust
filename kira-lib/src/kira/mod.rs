@@ -15,7 +15,6 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     ops::Deref,
-    sync::Mutex,
     time::Instant,
 };
 
@@ -282,22 +281,17 @@ where
             ..
         } = self;
 
-        let span = Mutex::new(info_span!(target: "kira", "startup_r2kad"));
-        {
-            let _startup = span.lock().unwrap();
-            let _startup = _startup.enter();
-            let now = Instant::now();
-            if let Err(e) = r2kad.startup(now) {
-                log::error!(target: "kira", "Error on startup of R²/KAD: {e}");
-                return;
-            }
+        // the span of the last startup, input or timeout: the parent of the outputs it caused
+        let mut cause = info_span!(target: "kira", "startup_r2kad");
+        if let Err(e) = cause.in_scope(|| r2kad.startup(Instant::now())) {
+            log::error!(target: "kira", "Error on startup of R²/KAD: {e}");
+            return;
         }
 
         loop {
             // process output firstly to capture startup output
             // TRACE: a span for every iteration
-            let collect_output =
-                trace_span!(target: "kira", parent: span.lock().unwrap().deref(), "collect_output");
+            let collect_output = trace_span!(target: "kira", parent: &cause, "collect_output");
             async {
                 while let Some(output) = r2kad.poll_output() {
                     let output_processing = debug_span!(target: "kira", "process_output", ?output);
@@ -333,11 +327,8 @@ where
                     log::info!(target: "kira", "Fan in channel closed and no timers left");
                     return;
                 };
-                *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?received);
-                let span = span.lock().unwrap();
-                let _process_input = span.enter();
-
-                if let Err(e) = Self::process(r2kad, subscriptions, received) {
+                cause = debug_span!(target: "kira", "process_input", ?received);
+                if let Err(e) = cause.in_scope(|| Self::process(r2kad, subscriptions, received)) {
                     log::error!(target: "kira", "Error on handle_input: {e}");
                     return;
                 }
@@ -351,22 +342,15 @@ where
                 biased; // poll in order since we check timers on handling input regardlessly
 
                 Some(received) = channels::input_fan_in(rx_channels) => {
-                    *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?received);
-                    let span = span.lock().unwrap();
-                    let _process_input = span.enter();
-
-                    if let Err(e) = Self::process(r2kad, subscriptions, received) {
+                    cause = debug_span!(target: "kira", "process_input", ?received);
+                    if let Err(e) = cause.in_scope(|| Self::process(r2kad, subscriptions, received)) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_input");
                         return;
                     }
                 }
                 _ = time::sleep_until(timer_due.into()) => {
-                    *span.lock().unwrap() = debug_span!(target: "kira", "process_timeout");
-                    let span = span.lock().unwrap();
-                    let _process_timeout = span.enter();
-
-                    let now = Instant::now();
-                    if let Err(e) = r2kad.handle_timeout(now) {
+                    cause = debug_span!(target: "kira", "process_timeout");
+                    if let Err(e) = cause.in_scope(|| r2kad.handle_timeout(Instant::now())) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_timeout");
                         return;
                     }
