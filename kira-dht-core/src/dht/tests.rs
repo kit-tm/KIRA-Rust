@@ -503,6 +503,26 @@ impl Sim {
             let others: Vec<u128> = ids.iter().copied().filter(|other| other != id).collect();
             self.knows(*id, &others);
         }
+        self.converge();
+    }
+
+    /// Lets the network converge: the churn of nodes meeting each other decays.
+    fn converge(&mut self) {
+        self.advance(Config::default().neighborhood_churn_time_constant * 10);
+    }
+
+    /// Waits out the longest churn delay, which holds back reactions to contact changes.
+    fn wait_churn_delay(&mut self) {
+        self.advance(Config::default().max_churn_delay + Duration::from_secs(1));
+    }
+
+    /// Advances in small steps until `done`, at most by the longest churn delay.
+    fn wait_for(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let deadline = self.now + Config::default().max_churn_delay;
+        while !done(self) {
+            assert!(self.now < deadline, "not within the longest churn delay");
+            self.advance(Duration::from_millis(100));
+        }
     }
 }
 
@@ -531,6 +551,7 @@ fn chain(sim: &mut Sim, config: Config) {
     sim.knows(8, &[2]);
     sim.knows(2, &[8, 1]);
     sim.knows(1, &[2]);
+    sim.converge();
 }
 
 /// k = 3
@@ -751,6 +772,7 @@ fn entries_stored_while_disconnected_reach_the_root() {
     );
     // 1 is the root of KEY and appears first
     sim.knows(9, &[1, 2, 3, 4, 5, 6]);
+    sim.wait_churn_delay();
     assert_eq!(sim.values(5, KEY), Ok(vec![b"a".to_vec()]));
     // 1 is among the 3 closest contacts of 9 (1, 3 and 2), so 9 is a replica
     assert_eq!(sim.dump(9)[0].role, api::Role::Replica);
@@ -1195,6 +1217,7 @@ fn large_seedings_are_sent_in_chunks() {
     for id in 2..=5 {
         sim.knows(id, &[1]);
     }
+    sim.wait_churn_delay();
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
     // one acknowledgement per chunk and no Pull; as root, 1 knows no closer node and
     // doesn't forward the received pairs
@@ -1268,6 +1291,7 @@ fn entries_move_to_a_closer_new_node() {
     for id in 2..=6 {
         sim.knows(id, &[1]);
     }
+    sim.wait_churn_delay();
     assert!(sim.holds(1, KEY));
     assert_eq!(sim.dump(1)[0].role, api::Role::Root);
 
@@ -1323,16 +1347,13 @@ fn churn_delays_replication_not_the_response() {
     };
     sim.mesh(&[2, 3, 4, 5], &config);
 
-    // the contact 3 of the root 2 flaps 4 times per window, 3 windows long
-    for _ in 0..3 {
-        for _ in 0..4 {
-            sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
-            sim.knows(2, &[3]);
-        }
-        sim.advance(config.churn_window);
+    // the contact 3 of the root 2 flaps 5 times: 10 changes saturate the signal
+    for _ in 0..5 {
+        sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
+        sim.knows(2, &[3]);
     }
-    let delay = sim.nodes[&address(2)].clone_churn().delay(sim.now);
-    assert!(delay > Duration::from_secs(10), "{delay:?}");
+    let delay = sim.nodes[&address(2)].churn_delay();
+    assert!(delay > Duration::from_secs(6), "{delay:?}");
 
     let start = sim.now;
     sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
@@ -1358,16 +1379,13 @@ fn churn_delays_seeding() {
     sim.mesh(&[2, 3, 4, 5], &config);
     sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
 
-    // the contact 3 of the root 2 flaps 4 times per window, 3 windows long
-    for _ in 0..3 {
-        for _ in 0..4 {
-            sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
-            sim.knows(2, &[3]);
-        }
-        sim.advance(config.churn_window);
+    // the contact 3 of the root 2 flaps 5 times: 10 changes saturate the signal
+    for _ in 0..5 {
+        sim.event(2, KiraEvent::Contact(ContactEvent::Invalid(contact(3))));
+        sim.knows(2, &[3]);
     }
-    let delay = sim.nodes[&address(2)].clone_churn().delay(sim.now);
-    assert!(delay > Duration::from_secs(10), "{delay:?}");
+    let delay = sim.nodes[&address(2)].churn_delay();
+    assert!(delay > Duration::from_secs(6), "{delay:?}");
 
     sim.spawn(1, &config);
     sim.knows(1, &[2, 3, 4, 5]);
@@ -1394,10 +1412,13 @@ fn seeding_backs_off() {
     sim.spawn(1, &config);
     sim.set_down(1, true);
     sim.knows(1, &[2, 3, 4, 5]);
-    let start = sim.now;
     let sent = sim.sent_by(2);
-    // only the root 2 syncs at the new contact
+    // only the root 2 syncs at the new contact, after the churn delay of its appearance
     sim.knows(2, &[1]);
+    while sim.sent_by(2) == sent {
+        sim.advance(Duration::from_millis(100));
+    }
+    let start = sim.now;
     let mut attempts = vec![(sim.sent_by(2) - sent, Duration::ZERO)];
     for _ in 0..1000 {
         sim.advance(Duration::from_millis(100));
@@ -1486,6 +1507,7 @@ fn replaced_contacts_dont_make_a_replica_seed() {
     }
     sim.knows(2, &[4]);
     sim.knows(4, &[2]);
+    sim.converge();
     sim.put(4, KEY, EntryType::Single, None, b"v").unwrap();
     assert_eq!(sim.dump(4)[0].role, api::Role::Replica);
 
@@ -1525,8 +1547,7 @@ fn received_entries_reach_the_root_behind_the_sender() {
     // 8 syncs at 2, which knew 1 before it held the entry
     sim.knows(8, &[2]);
     sim.knows(2, &[8]);
-    sim.settle();
-    assert!(sim.holds(2, KEY));
+    sim.wait_for(|sim| sim.holds(2, KEY));
     // 2 forwards it after a jittered delay of about 3 s
     assert!(!sim.holds(1, KEY));
     sim.advance(Duration::from_secs(5));
@@ -1676,6 +1697,7 @@ fn received_entries_of_no_replica_drain_to_the_root() {
     // 32 seeds the entry at 16, which it takes for the new root; 16 drains it on
     // receipt, it never was root or replica
     sim.knows(32, &[16]);
+    sim.wait_churn_delay();
     assert!(sim.holds(16, KEY));
     assert_eq!(sim.dump(16)[0].role, api::Role::Draining);
     sim.set_down(1, false);
@@ -1854,6 +1876,7 @@ fn dislodged_entries_drain_back_to_replica() {
     }
     sim.knows(1, &[16]);
     sim.knows(16, &[1]);
+    sim.converge();
     sim.put(16, KEY, EntryType::Single, None, b"v").unwrap();
     assert_eq!(sim.dump(16)[0].role, api::Role::Replica);
 
@@ -1904,7 +1927,7 @@ fn dislodged_entries_drain_again_on_newer_values() {
 
     // the root replicates a newer revision to 128
     sim.put(128, KEY, EntryType::Single, None, b"b").unwrap();
-    assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
+    sim.wait_for(|sim| sim.dump(128)[0].role == api::Role::Draining);
     sim.advance(Duration::from_secs(10));
     assert_eq!(sim.dump(128)[0].role, api::Role::Dislodged);
 }
@@ -1926,7 +1949,7 @@ fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
     };
     sim.spawn(1, &config);
     rejoin_128(&mut sim, &config);
-    assert!(sim.holds(1, KEY));
+    sim.wait_for(|sim| sim.holds(1, KEY));
     // 1 holds the entry by the seeding while 128 still knew only 1; it isn't among the 3 closest
     // contacts of 128 now, so 128 drains the entry again before it is dislodged
     assert_eq!(sim.dump(128)[0].role, api::Role::Draining);

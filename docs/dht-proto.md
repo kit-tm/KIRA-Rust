@@ -637,15 +637,21 @@ A sync that ends a draining; see [Section 13](#13-draining-and-handover).
 ## 12.6 Churn Delay
 
 While the closest contacts of a node change a lot, e.g. during network start-up, syncs triggered by
-contact changes would chase short-lived contacts. So a node measures the churn of its innermost
-4 buckets: per `churn_window`, it counts the notifications that change the valid contacts among
-`closest(own NodeID, 4 × bucket_size)`, relative to `4 × bucket_size`. The relative churn of each
-window updates a moving average `churn += α × (relative − churn)`, with `α = churn_alpha_up` if the
-window's churn is higher than the average and `churn_alpha_down` otherwise: the level rises fast and
-falls slowly. Windows without notifications count as zero.
+contact changes would chase short-lived contacts and cascade through the network. So a node measures
+its **neighborhood churn**: every notification that changes the valid contacts among
+`closest(own NodeID, 2 × bucket_size)`, its innermost 2 buckets, adds 1 to a level that decays
+continuously with the time constant `neighborhood_churn_time_constant` (τ). At any time, the level is
+`Σ e^(−age/τ)` over the past changes, so it rises with every change and almost vanishes 4τ after the
+last one. As decay composes (`e^(−a/τ) · e^(−b/τ) = e^(−(a+b)/τ)`), a node brings the level up to
+date only when it counts a change or reads it; a level below 0.01 counts as 0.
 
-The **churn delay** is `min(churn × churn_window, max_churn_delay)`. It holds back the first send of
-the reactive direct messages that can cascade through the network while it converges: the
+The **neighborhood churn signal** is `min(1, level / max(10, 2k))`, from 0 to 1: a replaced replica
+takes two changes, one out and one in, so 2*k* changes replace about all replicas of a key close to the
+node. At least 10 changes saturate it, so that a single change, e.g. a join, costs at most a tenth of
+the churn delay with a small redundancy.
+
+The **churn delay** is the signal times `max_churn_delay`. It holds back the first send of the
+reactive direct messages that can cascade through the network while it converges: the
 `Replicate`s of the root, and the `Sync`s of seeding, forwarding and the first handover of a draining
 entry. It doesn't lengthen their retries. Periodic tasks, re-replication and fallback, are not
 delayed, nor are `Pull`s, responses and key-routed requests ([Section 9](#9-routing-of-requests)).
@@ -845,9 +851,8 @@ Parameters MAY differ between nodes.
 | `direct_retry` | 0.5 s, 5 retries | First wait and retries of acknowledged `Sync`s and `Pull`s. |
 | `max_hops` | — | DHT hops of a key-based request before `HopLimit`. |
 | `max_value_size` | below 64 KiB | Largest value; every message fits into one datagram. |
-| `churn_window` | 10 s | Window of the churn level: kirad's probing interval of close contacts. |
-| `churn_alpha_up`, `churn_alpha_down` | 0.35, 0.09 | Weights of the churn level. |
-| `max_churn_delay` | 60 s | Largest churn delay. |
+| `neighborhood_churn_time_constant` | 2 s | Time constant τ of the decay of the neighborhood churn. |
+| `max_churn_delay` | 8 s | Churn delay at full neighborhood churn. |
 
 Fixed by this protocol: the forward delay of 3 s.
 

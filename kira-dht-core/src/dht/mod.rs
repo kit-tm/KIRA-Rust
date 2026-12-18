@@ -13,7 +13,7 @@
 //! * `holding`: the holding state of entries, draining and handover (Sections 5.2
 //!   and 13);
 //! * `collect`: expiry and dislodgement (Section 15);
-//! * `churn`: the churn delay (Section 12.6).
+//! * `neighborhood_churn`: the neighborhood churn signal (Section 12.6).
 //!
 //! # Tasks
 //!
@@ -115,11 +115,11 @@ use crate::{
 
 mod acked_sync;
 mod application;
-mod churn;
 mod collect;
 mod config;
 mod forwarding;
 mod holding;
+mod neighborhood_churn;
 mod owner;
 mod publication;
 mod re_replication;
@@ -268,7 +268,7 @@ pub struct Dht {
     next_collect: Instant,
     next_re_replication: Instant,
     /// How much the closest contacts change.
-    churn: churn::Churn,
+    neighborhood_churn: neighborhood_churn::NeighborhoodChurn,
     /// Tasks triggered by events and when they are due.
     scheduled: Vec<(Instant, Scheduled)>,
     /// The stored holding state of entries: draining or dislodged.
@@ -355,7 +355,7 @@ impl Dht {
             responses: VecDeque::new(),
             next_collect,
             next_re_replication,
-            churn: churn::Churn::new(&config, now),
+            neighborhood_churn: neighborhood_churn::NeighborhoodChurn::new(&config, now),
             scheduled: Vec::new(),
             holding: BTreeMap::new(),
             handovers: 0,
@@ -477,8 +477,14 @@ impl Dht {
                 None
             }
             KiraEvent::Contact(event) => {
-                if self.is_inner_change(&event) {
-                    self.churn.record(self.now);
+                if let Some(rank) = self.changed_rank(&event) {
+                    // logged beyond the observed contacts, to evaluate other neighborhoods
+                    tracing::debug!(rank, "Contact change among the closest contacts");
+                    if rank
+                        < neighborhood_churn::NeighborhoodChurn::observed(self.config.bucket_size)
+                    {
+                        self.neighborhood_churn.record(self.now);
+                    }
                 }
                 self.overlay.apply(event).cloned()
             }
@@ -489,15 +495,21 @@ impl Dht {
         self.reestablish(&was_root);
     }
 
-    /// The churn signal, for tests.
-    #[cfg(test)]
-    fn clone_churn(&self) -> churn::Churn {
-        self.churn.clone()
+    /// The neighborhood churn signal, from 0 to 1.
+    fn neighborhood_churn_signal(&self) -> f64 {
+        self.neighborhood_churn.signal(self.now)
+    }
+
+    /// The churn delay: [Config::max_churn_delay] scaled by the neighborhood churn signal.
+    fn churn_delay(&self) -> Duration {
+        self.config
+            .max_churn_delay
+            .mul_f64(self.neighborhood_churn_signal())
     }
 
     /// Runs `task` after `base` plus the churn delay; right away if both are zero.
     fn schedule(&mut self, base: Duration, task: Scheduled) {
-        let delay = base + self.churn.delay(self.now);
+        let delay = base + self.churn_delay();
         if delay.is_zero() {
             self.run_scheduled(task);
         } else {
@@ -524,26 +536,22 @@ impl Dht {
         }
     }
 
-    /// Whether `event` changes the valid contacts among the innermost 4 buckets.
+    /// The rank among this node's closest contacts of the contact whose validity `event`
+    /// changes; of the closer one if it replaces a contact.
     ///
     /// Notifications of contacts that stay valid or invalid change nothing.
-    fn is_inner_change(&self, event: &ContactEvent) -> bool {
+    fn changed_rank(&self, event: &ContactEvent) -> Option<usize> {
         let overlay = &self.overlay;
-        let Some(local) = overlay.local().map(|node| node.id) else {
-            return false;
-        };
-        let inner = |id: &NodeId| {
-            id != &local
-                && overlay.closer_than(&local, id) < churn::Churn::observed(self.config.bucket_size)
-        };
+        let local = overlay.local()?.id;
+        let rank = |id: &NodeId| (id != &local).then(|| overlay.closer_than(&local, id));
+        let leaves = |id: &NodeId| overlay.contains(id).then(|| rank(id)).flatten();
+        let joins = |id: &NodeId| (!overlay.contains(id)).then(|| rank(id)).flatten();
         match event {
-            ContactEvent::Valid(contact) => !overlay.contains(&contact.id) && inner(&contact.id),
-            ContactEvent::Invalid(contact) | ContactEvent::Removed(contact) => {
-                overlay.contains(&contact.id) && inner(&contact.id)
-            }
+            ContactEvent::Valid(contact) => joins(&contact.id),
+            ContactEvent::Invalid(contact) | ContactEvent::Removed(contact) => leaves(&contact.id),
             ContactEvent::Replaced { old, new } => {
-                (overlay.contains(&old.id) && inner(&old.id))
-                    || (new.valid && !overlay.contains(&new.id) && inner(&new.id))
+                let joined = new.valid.then(|| joins(&new.id)).flatten();
+                [leaves(&old.id), joined].into_iter().flatten().min()
             }
         }
     }
