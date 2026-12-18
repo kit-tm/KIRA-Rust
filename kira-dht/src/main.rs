@@ -53,7 +53,7 @@ struct Args {
     varlink: String,
 
     /// UDP port of the DHT modules; must be the same on all nodes.
-    #[arg(long, env = "KIRA_DHT_PORT", default_value_t = Config::DEFAULT_PORT)]
+    #[arg(long, env = "KIRA_DHT_PORT", default_value_t = driver::DEFAULT_PORT)]
     port: u16,
 
     /// File holding the secret the ownership tokens are derived from; created if missing.
@@ -112,7 +112,6 @@ impl Args {
             restore_interval: Duration::from_secs(self.restore_interval),
             collect_interval: Duration::from_secs(self.collect_interval),
             rpc_timeout: Duration::from_millis(self.rpc_timeout),
-            port: self.port,
             ..Config::default()
         }
     }
@@ -169,15 +168,15 @@ async fn main() -> ExitCode {
             secret::random()
         }
     };
-    let link = match UdpLink::bind(config.port) {
+    let link = match UdpLink::bind(args.port) {
         Ok(link) => link,
         Err(e) => {
-            tracing::error!(error = %e, port = config.port, "Binding the DHT port failed");
+            tracing::error!(error = %e, port = args.port, "Binding the DHT port failed");
             return ExitCode::FAILURE;
         }
     };
     tracing::info!(
-        port = config.port,
+        port = args.port,
         k = config.redundancy,
         "Talking to other DHT modules"
     );

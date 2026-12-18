@@ -3,8 +3,7 @@
 //!
 //! See `edu.kit.tm.telematics.kira.dht.varlink` for the definition of the interface.
 //! The service validates and converts the arguments and forwards each call as a
-//! [Request] to the [driver](crate::driver) of the DHT core. Operations the core doesn't implement fail with
-//! `org.varlink.service.MethodNotImplemented`.
+//! [Request] to the [driver](crate::driver) of the DHT core.
 //!
 //! The service runs on the calling task; all connections are served concurrently.
 //! As the server of [zlink] isn't `Send`, run it on a current-thread runtime or a
@@ -21,7 +20,6 @@
 //! ```
 
 use std::{
-    borrow::Cow,
     io,
     str::FromStr,
     time::Duration,
@@ -199,7 +197,6 @@ pub enum Role {
     Replica,
     Draining,
     Dislodged,
-    Cache,
 }
 
 /// An element of an entry stored locally.
@@ -292,37 +289,17 @@ pub enum DhtError {
     Timeout,
 }
 
-/// Error reply of the service: an error of the interface, or of `org.varlink.service`
-/// for operations that are not implemented.
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum ServiceError {
-    Dht(DhtError),
-    Varlink(zlink::varlink_service::Error<'static>),
-}
-
-/// Only the errors of the interface are part of its description.
-impl introspect::ReplyError for ServiceError {
-    const VARIANTS: &'static [&'static zlink::idl::Error<'static>] =
-        <DhtError as introspect::ReplyError>::VARIANTS;
-}
-
-impl ServiceError {
-    fn new(method: &str, error: api::Error) -> Self {
-        Self::Dht(match error {
-            api::Error::NotFound => DhtError::NotFound,
-            api::Error::PermissionDenied => DhtError::PermissionDenied,
-            api::Error::Conflict => DhtError::Conflict,
-            api::Error::Unsupported => DhtError::Unsupported,
-            api::Error::TooLarge => DhtError::TooLarge,
-            api::Error::InvalidArgument { argument } => DhtError::InvalidArgument { argument },
-            api::Error::Timeout => DhtError::Timeout,
-            api::Error::NotImplemented => {
-                return Self::Varlink(zlink::varlink_service::Error::MethodNotImplemented {
-                    method: Cow::Owned(format!("{INTERFACE}.{method}")),
-                });
-            }
-        })
+impl From<api::Error> for DhtError {
+    fn from(error: api::Error) -> Self {
+        match error {
+            api::Error::NotFound => Self::NotFound,
+            api::Error::PermissionDenied => Self::PermissionDenied,
+            api::Error::Conflict => Self::Conflict,
+            api::Error::Unsupported => Self::Unsupported,
+            api::Error::TooLarge => Self::TooLarge,
+            api::Error::InvalidArgument { argument } => Self::InvalidArgument { argument },
+            api::Error::Timeout => Self::Timeout,
+        }
     }
 }
 
@@ -429,7 +406,6 @@ fn local_entry(entry: api::LocalEntry) -> LocalEntry {
             api::Role::Replica => Role::Replica,
             api::Role::Draining => Role::Draining,
             api::Role::Dislodged => Role::Dislodged,
-            api::Role::Cache => Role::Cache,
         },
         elements: entry
             .elements
@@ -474,7 +450,7 @@ mod service {
 
     impl DhtVarlink {
         /// Sends a request to the DHT core and waits for its answer.
-        async fn request(&self, method: &str, request: Request) -> Result<Answer, ServiceError> {
+        async fn request(&self, method: &str, request: Request) -> Result<Answer, DhtError> {
             let (responder, response) = oneshot::channel();
             if self
                 .requests
@@ -483,20 +459,20 @@ mod service {
                 .is_err()
             {
                 tracing::error!(method, "DHT core stopped");
-                return Err(ServiceError::Dht(DhtError::Timeout));
+                return Err(DhtError::Timeout);
             }
             match response.await {
-                Ok(result) => result.map_err(|e| ServiceError::new(method, e)),
+                Ok(result) => result.map_err(DhtError::from),
                 // the core dropped the request
-                Err(_) => Err(ServiceError::Dht(DhtError::Timeout)),
+                Err(_) => Err(DhtError::Timeout),
             }
         }
     }
 
     /// The core answered with the [Answer] of another request.
-    fn mismatch(method: &str, answer: &Answer) -> ServiceError {
+    fn mismatch(method: &str, answer: &Answer) -> DhtError {
         tracing::error!(method, ?answer, "Answer doesn't fit the request");
-        ServiceError::Dht(DhtError::Timeout)
+        DhtError::Timeout
     }
 
     #[zlink::interface(
@@ -517,7 +493,7 @@ mod service {
             value: String,
             lifetime_secs: Option<u64>,
             keep_alive: Option<bool>,
-        ) -> Result<PutReply, ServiceError> {
+        ) -> Result<PutReply, DhtError> {
             let put = (|| {
                 let entry_type = entry_type.into();
                 let selector = Selector::parse(selector)?;
@@ -537,7 +513,7 @@ mod service {
                     keep_alive: keep_alive.unwrap_or(false),
                 })
             })()
-            .map_err(|e| ServiceError::new("Put", e))?;
+            .map_err(DhtError::from)?;
 
             let granted = match self.request("Put", Request::Put(put)).await? {
                 Answer::Put(granted) => granted,
@@ -556,9 +532,9 @@ mod service {
             key: Key,
             entry_type: Option<EntryType>,
             selector: Option<Selector>,
-        ) -> Result<GetReply, ServiceError> {
+        ) -> Result<GetReply, DhtError> {
             let (key, entry_type, selector) =
-                lookup_args(key, entry_type, selector).map_err(|e| ServiceError::new("Get", e))?;
+                lookup_args(key, entry_type, selector).map_err(DhtError::from)?;
             let get = api::Get {
                 key,
                 entry_type,
@@ -583,9 +559,9 @@ mod service {
             key: Key,
             entry_type: Option<EntryType>,
             selector: Option<Selector>,
-        ) -> Result<StatReply, ServiceError> {
+        ) -> Result<StatReply, DhtError> {
             let (key, entry_type, selector) =
-                lookup_args(key, entry_type, selector).map_err(|e| ServiceError::new("Stat", e))?;
+                lookup_args(key, entry_type, selector).map_err(DhtError::from)?;
             let stat = api::Stat {
                 key,
                 entry_type,
@@ -622,7 +598,7 @@ mod service {
             selector: Option<Selector>,
             lifetime_secs: Option<u64>,
             keep_alive: Option<bool>,
-        ) -> Result<DeleteReply, ServiceError> {
+        ) -> Result<DeleteReply, DhtError> {
             let delete = (|| {
                 let entry_type = api::EntryType::from(entry_type);
                 let selector = Selector::parse(selector)?;
@@ -639,7 +615,7 @@ mod service {
                     keep_alive: keep_alive.unwrap_or(false),
                 })
             })()
-            .map_err(|e| ServiceError::new("Delete", e))?;
+            .map_err(DhtError::from)?;
             match self.request("Delete", Request::Delete(delete)).await? {
                 Answer::Delete(remaining) => Ok(DeleteReply {
                     lifetime_secs: secs(remaining),
@@ -649,7 +625,7 @@ mod service {
         }
 
         /// The entries stored locally on this node for diagnostics.
-        async fn dump_local(&self) -> Result<DumpLocalReply, ServiceError> {
+        async fn dump_local(&self) -> Result<DumpLocalReply, DhtError> {
             let entries = match self.request("DumpLocal", Request::DumpLocal).await? {
                 Answer::DumpLocal(entries) => entries,
                 other => return Err(mismatch("DumpLocal", &other)),
@@ -701,8 +677,8 @@ mod tests {
     #[tokio::test]
     async fn interface_description_matches_idl() {
         let local = LocalSet::new();
-        let (sender, receiver) = crate::driver::channel();
-        local.spawn_local(crate::driver::unimplemented(receiver));
+        // the description needs no DHT core
+        let (sender, _receiver) = crate::driver::channel();
         let address = serve_test(&local, "idl", sender);
         local
             .run_until(async {
@@ -768,7 +744,7 @@ mod tests {
                         })),
                         _ => Err(api::Error::NotFound),
                     },
-                    Request::Delete(_) => Err(api::Error::NotImplemented),
+                    Request::Delete(_) => Ok(Answer::Delete(Duration::from_secs(60))),
                     Request::Stat(_) | Request::DumpLocal => unreachable!(),
                 };
                 responder.send(response).unwrap();
@@ -872,20 +848,12 @@ mod tests {
                     invalid("key.id")
                 );
 
-                // not implemented by the core
-                let error = conn
+                // the remaining lifetime of the tombstone
+                let delete = conn
                     .delete(&key, EntryType::Single, None, None, None)
                     .await
-                    .unwrap_err();
-                let zlink::Error::VarlinkService(error) = error else {
-                    panic!("expected an org.varlink.service error: {error:?}");
-                };
-                assert_eq!(
-                    error.inner(),
-                    &zlink::varlink_service::Error::MethodNotImplemented {
-                        method: "edu.kit.tm.telematics.kira.dht.Delete".into(),
-                    }
-                );
+                    .unwrap();
+                assert_eq!(delete, Ok(DeleteReply { lifetime_secs: 60 }));
             })
             .await;
     }

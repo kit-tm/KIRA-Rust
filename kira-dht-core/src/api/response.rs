@@ -65,9 +65,6 @@ pub enum Error {
     /// No answer in time.
     #[display("no answer in time")]
     Timeout,
-    /// The operation is not implemented.
-    #[display("not implemented")]
-    NotImplemented,
 }
 
 impl Error {
@@ -127,6 +124,4 @@ pub enum Role {
     /// Deleted by the next periodic collect; until then never synced or used to answer
     /// a Fetch or Stat.
     Dislodged,
-    /// Cached the entry.
-    Cache,
 }

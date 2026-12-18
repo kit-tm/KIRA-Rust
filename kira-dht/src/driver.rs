@@ -20,7 +20,6 @@ use kira_dht_core::{
     Dht,
     MAX_DATAGRAM,
     api::{
-        Error,
         Request,
         RequestId,
         Response,
@@ -61,17 +60,10 @@ pub fn channel() -> (CallSender, CallReceiver) {
     mpsc::channel(CALL_BUFFER)
 }
 
-/// Stand-in for the DHT: answers every call with [Error::NotImplemented].
+/// UDP port the DHT modules talk to each other on; the same on all nodes.
 ///
-/// For testing front ends without the DHT core.
-///
-/// Returns once all senders are dropped.
-pub async fn unimplemented(mut calls: CallReceiver) {
-    while let Some(call) = calls.recv().await {
-        // a dropped responder means the caller doesn't wait for the answer anymore
-        drop(call.responder.send(Err(Error::NotImplemented)));
-    }
-}
+/// kirad uses 19219 for the KIRA protocol.
+pub const DEFAULT_PORT: u16 = 19220;
 
 /// UDP socket for the datagrams between DHT modules.
 ///

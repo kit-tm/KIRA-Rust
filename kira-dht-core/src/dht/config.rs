@@ -29,10 +29,6 @@ pub struct Config {
     pub collect_interval: Duration,
     /// Time to wait for the answer to an RPC.
     pub rpc_timeout: Duration,
-    /// UDP port of the DHT modules.
-    ///
-    /// The UDP port _must_ be set to the same value on _all_ nodes.
-    pub port: u16,
     /// Maximum size of a value in bytes (`TooLarge`).
     ///
     /// Every RPC fits into one UDP datagram over the fast-forwarding tier, so values
@@ -53,11 +49,6 @@ pub struct Config {
 }
 
 impl Config {
-    /// UDP port the DHT modules talk to each other on.
-    ///
-    /// kirad uses 19219 for the KIRA protocol.
-    pub const DEFAULT_PORT: u16 = 19220;
-
     /// The default redundancy factor for kirad's bucket size: half a bucket, at least 3.
     pub fn redundancy_for(bucket_size: usize) -> usize {
         (bucket_size / 2).max(3)
@@ -76,7 +67,6 @@ impl Default for Config {
             restore_interval: Duration::from_secs(5 * 60),
             collect_interval: Duration::from_secs(60),
             rpc_timeout: Duration::from_secs(5),
-            port: Self::DEFAULT_PORT,
             max_value_size: 16 * 1024,
             max_hops: 64,
             churn_window: Duration::from_secs(10),
