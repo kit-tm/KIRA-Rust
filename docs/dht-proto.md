@@ -161,7 +161,7 @@ Three components on every node take part, each with its own interface and level 
 ```
 
 * The **application** sees a key-value store with ownership. It does not see roles, replicas,
-  revisions or tokens.
+  revisions or tokens, except that `dump` shows the holding state for diagnostics.
 * The **DHT module** plays two parts for every key: the **data owner** part for the entries
   this node created ([Section 5.1](#51-data-owner-state)), and the **holder** part for the entries
   this node stores for the DHT ([Section 5.2](#52-holder-state)).
@@ -307,12 +307,17 @@ The DHT module MUST offer the operations below to local applications over the [V
 |---|---|---|
 | `put` | key, type, selector (Array and Dictionary only), value, requested lifetime (optional), keep alive (optional) | Granted lifetime. |
 | `get` | key, type (optional), selector (optional) | Value(s), each with its remaining lifetime. |
-| `stat` | key, type (optional), selector (optional) | Type, existence, revision, remaining lifetime, whether the caller owns it; pair metadata for a Dictionary selector. Never the token. |
-| `delete` | key, type, selector (optional) | Remaining lifetime of the tombstone. |
+| `stat` | key, type (optional), selector (optional) | Type, existence, remaining lifetime, whether the caller owns it; with a selector, the same for the selected element only. Never the revision or the token. |
+| `delete` | key, type, selector (optional), requested lifetime (optional), keep alive (optional) | Remaining lifetime of the tombstone. |
 | `dump` | — | The entries held locally, with their holding state and elements, for diagnostics. |
 
 Without a selector, `get` returns all elements of an Array or Dictionary, and `delete` deletes all
-elements of the caller.
+elements of the caller. With a selector, `stat` describes the selected element only: `NotFound` if
+there is none.
+
+A `delete` of an element that doesn't exist creates its tombstone: the element stays deleted, and
+reserved for the caller, until the tombstone expires ([Section 10.1](#101-acceptance-at-the-root)).
+With **keep alive**, the tombstone is refreshed like a kept-alive value.
 
 A `put` MUST give a selector for an Array or Dictionary and MUST NOT give one for a Single; no
 operation takes a selector for a Single. Otherwise the module answers `InvalidArgument`.
@@ -327,8 +332,8 @@ a module that doesn't translate answers `Unsupported`.
 
 A `put` without a requested lifetime requests `default_lifetime` ([Section 18](#18-parameters)).
 The root grants `min(requested, max_lifetime)`; the application MUST treat the granted lifetime as
-authoritative. With **keep alive**, the module refreshes the elements before they expire
-([Section 10.4](#104-keep-alive)).
+authoritative. With **keep alive**, the module refreshes the elements, values or tombstones, before
+they expire ([Section 10.4](#104-keep-alive)).
 
 ## 6.3 Errors
 
@@ -341,6 +346,10 @@ authoritative. With **keep alive**, the module refreshes the elements before the
 | `TooLarge` | Key, value or entry exceed a node limit. |
 | `InvalidArgument` | Malformed key, selector or lifetime; a selector missing or given contrary to [Section 6.1](#61-operations); or a selector of the wrong kind that fails to translate. |
 | `Timeout` | No answer in time. |
+
+The errors of the protocol ([Section 8](#8-messages)) map to them: `Token` to `PermissionDenied`,
+`Outdated` to `Conflict`, `Invalid` to `InvalidArgument`, `HopLimit` to `Timeout`, and the others to
+the error of the same name.
 
 ## 6.4 Guarantees
 
@@ -394,7 +403,7 @@ Fields:
 * **`Publish`, `Replicate`:** DHT hops so far, type, selector, revision, lifetime (requested in a
   `Publish`, granted in a `Replicate`), token, and the mode: `Write` with the value, `Delete`, or `Refresh`.
   A `Replicate` is a `Publish` the root accepted, with the root as origin.
-* **`Published`:** whether a unit was created, and the granted lifetime.
+* **`Published`:** whether the addressed element was created, and the granted lifetime.
 * **`Fetch`:** DHT hops so far, expected type (optional), selector (optional), and the mode:
   `Values`, or `Stat` with a fingerprint of the requester's token, to tell whether it owns the entry.
 * **`Values`:** type, and the selected elements with selector, remaining lifetime and value.
@@ -436,8 +445,9 @@ node. A datagram to a KeyIP is dropped by nodes without key-based routing on its
 SHOULD use key-based routing only if all nodes of the KIRA domain support it; a lost `Publish` is
 handled like any lost datagram, by the timeout and retry of the origin.
 
-**Per-hop lookup.** Every module on the way answers a `Fetch` if it holds a live entry for the key and
-is ROOT or REPLICA of it. A DRAINING or DISLODGED entry is not used: it is not kept up to date.
+**Per-hop lookup.** Every module on the way answers a `Fetch` if it is ROOT or REPLICA of the key and
+holds a live entry for it, with the selected element if the `Fetch` has a selector; otherwise it
+forwards the `Fetch`. A DRAINING or DISLODGED entry is not used: it is not kept up to date.
 The root answers `NotFound` if it holds no live entry. A `Fetch` MUST NOT be answered from a unit
 past its deadline, and MUST NOT extend any lifetime.
 
@@ -449,8 +459,9 @@ A `Publish` is only answered by the root.
 
 ## 10.1 Acceptance at the Root
 
-The root applies a `Publish` to the addressed unit, checking in this order and rejecting at the first
-failure:
+The root applies a `Publish` to the addressed unit. It first rejects a malformed `Publish`, a selector
+that doesn't fit the type or a write without an element, with `Invalid` or `Unsupported`, and a value
+over `max_value_size` with `TooLarge`. Then it checks in this order and rejects at the first failure:
 
 1. The entry exists and its type differs: `Unsupported`.
 2. The unit exists and the token differs: `Token`.
@@ -458,13 +469,17 @@ failure:
    * for a write: a lower revision, or the same revision with another value;
    * for a delete: a lower or the same revision;
    * for a refresh: a lower revision.
-4. The revision would exceed `u64::MAX`: rejected; revisions never wrap.
 
-If the unit doesn't exist, a write creates it; a delete or refresh fails with `NotFound`.
+A tombstone is a unit like any other; it differs from a value only in its existence. If the unit
+doesn't exist, a write creates it and a delete creates a tombstone, both with the deadline from the
+granted lifetime; a refresh fails with `NotFound`.
 
 * A **write** sets token, revision, value and the deadline from the granted lifetime.
-* A **delete** replaces the value by a tombstone, keeping token and deadline.
-* A **refresh** sets the deadline from the granted lifetime and touches nothing else.
+* A **delete** replaces the value by a tombstone, keeping token and deadline. A delete of an Array
+  element removes the element and keeps the unit; the unit becomes a tombstone when its last element
+  is removed. A delete of an element of an Array that doesn't exist fails with `NotFound`.
+* A **refresh** sets the deadline from the granted lifetime and touches nothing else, also of a
+  tombstone.
 
 The root grants `min(requested, max_lifetime)`.
 An accepted write or delete is replicated ([Section 11](#11-replication-by-the-root)).
@@ -476,7 +491,8 @@ one; a refresh carries the last revision. If it doesn't know the revision, e.g. 
 MUST learn it with a `Fetch` (Stat) first. If the root answers `Outdated`, the data owner MAY retry
 once with the stored revision plus one.
 
-A data owner whose revision reached `u64::MAX` recovers by letting the entry expire.
+Revisions never wrap: a data owner whose last revision is `u64::MAX` answers an update with
+`Conflict` without sending it, and recovers by letting the entry expire.
 
 ## 10.3 Republishing
 
@@ -486,9 +502,9 @@ own ([Section 14](#14-merging)).
 
 ## 10.4 Keep Alive
 
-For a kept-alive element, the data owner sends a refresh every `keepalive_interval` (jittered), and
-never later than half the granted lifetime. If the root answers `NotFound`, the data owner writes the
-element again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
+For a kept-alive element, value or tombstone, the data owner sends a refresh every
+`keepalive_interval` (jittered), and never later than half the granted lifetime. If the root answers
+`NotFound`, the data owner writes the value, or deletes the element, again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
 Other failures are retried soon.
 
 ## 10.5 Without kirad
@@ -507,8 +523,8 @@ overlay view ([ADR-0002](adr/0002-root-driven-replication.md)):
 * A refresh is sent as a one-way digest `Sync`: replicas holding the revision take the new lifetime.
 
 A receiver applies a `Replicate` from an authoritative sender as is, including token and lifetime;
-otherwise, e.g. while the overlay views differ, the acceptance rules of the root apply
-([Section 10.1](#101-acceptance-at-the-root)).
+otherwise, e.g. while the overlay views differ, it merges it like a `Sync` with values
+([Section 14](#14-merging)): a non-root never extends a lifetime.
 
 Replication counts as a sync of the entry: it suppresses re-replication ([Section 12.4](#124-re-replication)).
 
@@ -529,7 +545,7 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
    units of the `Sync` it takes** by the merge rules: right after merging, or after its pulls completed.
    Units it doesn't take count as settled: another owner's unit from a sender that isn't authoritative,
    a value over its size limit, or an expired unit. If a pull fails, it sends no acknowledgement;
-   the sender retries.
+   the sender retries. A `Pulled` without any of the needed units, or `NotFound`, is a failed pull.
 4. A receiver that obtained values, by a `Sync` with values or by pulling, forwards them
    ([Section 12.3](#123-forwarding)).
 
@@ -607,7 +623,8 @@ falls slowly. Windows without notifications count as zero.
 
 The **churn delay** is `min(churn × churn_window, max_churn_delay)`. It delays seeding, forwarding and
 the first handover sync of a draining entry, and every wait for an acknowledgement of a seeding
-or handover. Periodic tasks are not delayed.
+or handover. Periodic tasks start on time, but the waits for the acknowledgements of their syncs,
+e.g. of a fallback round, include the churn delay.
 
 # 13. Draining and Handover
 
@@ -620,12 +637,13 @@ holds the entry. Until then the entry is DRAINING. A root or replica drops an en
 
 An entry starts DRAINING as soon as the node holds an entry it is neither ROOT nor REPLICA of, whatever
 its state was before: because its contacts changed, e.g. closer nodes appeared, or because it received
-the entry, e.g. from a node that took it for the root ([Section 12.3](#123-forwarding)). Its target is
-the closest contact to the key.
+the entry, e.g. from a node that took it for the root ([Section 12.3](#123-forwarding)).
 
-The **handover**: the node sends the target an acknowledged `Sync` after the delay of a forward
-([Section 12.3](#123-forwarding)), with up to 3 attempts. The `Sync` is a digest, or carries the
-values if the node was ROOT right before: then the target likely lacks the entry.
+The **handover**: the node sends an acknowledged `Sync` after the delay of a forward
+([Section 12.3](#123-forwarding)) to its target, the closest contact to the key when the `Sync` is
+sent. It makes up to 3 attempts: attempt *i* (from 0) waits `3 s × 2^i`, jittered by ±50 %, plus the
+churn delay. The `Sync` is a digest, or carries the values if the node was ROOT right before: then the
+target likely lacks the entry.
 
 ## 13.2 Confirmation
 
@@ -633,6 +651,9 @@ A draining ends with confirmation when the node receives a `SyncAck` for the las
 it sent to the target. Only the target confirms a draining, or the closest contact of a fallback round
 ([Section 13.3](#133-fallback)): an acknowledgement of an earlier target that arrives late does not
 confirm a newer draining.
+
+Values of the entry obtained after the last handover or fallback `Sync` was sent restart the
+handover: only the acknowledgement of a `Sync` sent after them confirms.
 
 On confirmation, the entry is DISLODGED.
 
