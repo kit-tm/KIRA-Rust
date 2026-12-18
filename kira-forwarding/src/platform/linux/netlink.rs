@@ -308,7 +308,6 @@ impl RouteNetlink {
         skip_all,
         fields(%path_id, ?next_hop)
     )]
-    // TODO: figure out where route should get deleted
     pub async fn replace_via_route(
         &self,
         path_id: &PathId,
@@ -341,6 +340,40 @@ impl RouteNetlink {
         }
 
         log::debug!(target: "native_fwd_table::netlink", "route replaced: {:?} via {}%{}", path_id, next_hop.ll_ipv6, next_hop.interface_id);
+
+        Ok(())
+    }
+
+    /// Deletes the [via route] of `path_id`.
+    ///
+    /// Doesn't fail if the route doesn't exist (anymore), e.g. as its interface went down.
+    ///
+    /// [via route]: Self::replace_via_route
+    #[tracing::instrument(
+        level = "trace",
+        target = "native_fwd_table::netlink",
+        skip_all,
+        fields(%path_id)
+    )]
+    pub async fn delete_via_route(&self, path_id: &PathId) -> Result<()> {
+        let mut nl_hdr = NetlinkHeader::default();
+        nl_hdr.flags = NLM_F_REQUEST | NLM_F_ACK;
+
+        let mut rt_msg = RouteMessage::default();
+        rt_msg.header = RouteHeader {
+            address_family: AddressFamily::Inet6,
+            destination_prefix_length: 128,
+            protocol: RouteProtocol::Static,
+            ..rt_msg.header
+        };
+        rt_msg.attributes = vec![RouteAttribute::Destination(RouteAddress::Inet6(
+            self.ip_prefixes.path_ip(path_id),
+        ))];
+
+        let msg = NetlinkMessage::new(nl_hdr, RouteNetlinkMessage::DelRoute(rt_msg).into());
+        request_ignoring(&self.handle_rtnetlink, msg, &[ESRCH]).await?;
+
+        log::debug!(target: "native_fwd_table::netlink", "route deleted: {path_id:?}");
 
         Ok(())
     }

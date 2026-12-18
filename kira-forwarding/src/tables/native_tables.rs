@@ -114,6 +114,42 @@ impl<I> NativeFwdTables<I> {
     }
 }
 
+impl<I> NativeFwdTables<I> {
+    /// Deletes the via route of `out_path_id`, the out PathId of an entry that was removed or
+    /// replaced, once no entry uses it anymore.
+    async fn release_via_route(
+        &mut self,
+        out_path_id: Option<PathId>,
+    ) -> Result<(), error::FwdTableError> {
+        match out_path_id {
+            Some(out_path_id) if !self.uses_via_route(&out_path_id) => {
+                Ok(self.netlink.delete_via_route(&out_path_id).await?)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether an entry still forwards packets via the PathIP of `out_path_id`, whose route
+    /// was set up by a NodeId or PathId entry.
+    fn uses_via_route(&self, out_path_id: &PathId) -> bool {
+        self.out_path_ids().any(|used| used == out_path_id)
+    }
+
+    /// The out PathIds of all entries: Each one forwards via the route to its PathIP.
+    fn out_path_ids(&self) -> impl Iterator<Item = &PathId> {
+        let node_ids = self
+            .node_id_table
+            .values()
+            .filter_map(NodeIdEntry::out_path_id);
+        let path_ids = self
+            .path_id_table
+            .values()
+            .filter_map(PathIdEntry::out_path_id);
+        let keys = self.key_table.values().filter_map(KeyEntry::out_path_id);
+        node_ids.chain(path_ids).chain(keys)
+    }
+}
+
 impl<I> Drop for NativeFwdTables<I> {
     fn drop(&mut self) {
         // TODO: cleanup interfaces and routes
@@ -160,9 +196,11 @@ where
         let destination = entry.destination().clone();
         let prefix_length = destination.ipv6_subnet_prefix_length();
 
-        if self.node_id_table.get(&destination) == Some(&entry) {
+        let previous = self.node_id_table.get(&destination);
+        if previous == Some(&entry) {
             return Ok(());
         }
+        let replaced_out_path_id = previous.and_then(NodeIdEntry::out_path_id).cloned();
 
         match &entry {
             NodeIdEntry::Forward(NodeIdForwardingEntry {
@@ -237,41 +275,41 @@ where
         }
 
         self.node_id_table.insert(destination, entry);
-
-        Ok(())
+        self.release_via_route(replaced_out_path_id).await
     }
 
     #[tracing::instrument(level = Level::TRACE, target = "native_fwd_table", skip(node_id), fields(destination=%node_id, out_path_id=field::Empty))]
     async fn remove(&mut self, node_id: &NodeIdSubnet) -> Result<Option<NodeIdEntry>, Self::Error> {
-        if let Some(removed) = self.node_id_table.remove(node_id) {
-            match &removed {
-                NodeIdEntry::Forward(NodeIdForwardingEntry { next_hop, .. }) => {
-                    // only delete routes to subnets and not our neighbors
-                    if node_id.ipv6_subnet_prefix_length() != 128 {
-                        log::trace!(target: "native_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
-                        let interface_id = *self
-                            .interface_id_table
-                            .get(next_hop)
-                            .expect("interface id of underlay neighbor should be known");
-                        self.netlink
-                            .delete_neighbor_route(node_id, interface_id)
-                            .await?;
-                    }
-                }
-                NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { out_path_id, .. }) => {
-                    log::trace!(target: "native_fwd_table", "Trying to delete encap route {node_id} dst {out_path_id:?}");
+        // the entry is forgotten only once its routes are gone, so that a failed removal can
+        // be repeated
+        let Some(removed) = self.node_id_table.get(node_id).cloned() else {
+            return Ok(None);
+        };
+        match &removed {
+            NodeIdEntry::Forward(NodeIdForwardingEntry { next_hop, .. }) => {
+                // only delete routes to subnets and not our neighbors
+                if node_id.ipv6_subnet_prefix_length() != 128 {
+                    log::trace!(target: "native_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
+                    let interface_id = *self
+                        .interface_id_table
+                        .get(next_hop)
+                        .expect("interface id of underlay neighbor should be known");
                     self.netlink
-                        .delete_encap_route(node_id, out_path_id)
+                        .delete_neighbor_route(node_id, interface_id)
                         .await?;
-
-                    // TODO: delete via routes
                 }
             }
-
-            Ok(Some(removed))
-        } else {
-            Ok(None)
+            NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { out_path_id, .. }) => {
+                log::trace!(target: "native_fwd_table", "Trying to delete encap route {node_id} dst {out_path_id:?}");
+                self.netlink
+                    .delete_encap_route(node_id, out_path_id)
+                    .await?;
+            }
         }
+        self.node_id_table.remove(node_id);
+        self.release_via_route(removed.out_path_id().cloned())
+            .await?;
+        Ok(Some(removed))
     }
 }
 
@@ -363,13 +401,15 @@ where
         };
         let in_ip = self.netlink.ip_prefixes().path_ip(in_path_id);
 
+        let mut replaced_out_path_id = None;
         if let Some(old_entry) = self.path_id_table.get_mut(in_path_id) {
             if old_entry == &entry {
                 return Ok(());
             }
             log::trace!(target: "native_fwd_table", "Trying to update entry in forwardmap from {old_entry:?} to {entry:?}");
-            *old_entry = entry;
             self.netlink.update_forwarding_rule(in_ip, out_ip).await?;
+            replaced_out_path_id = old_entry.out_path_id().cloned();
+            *old_entry = entry;
         } else {
             log::trace!(target: "native_fwd_table", "Trying to insert entry into forwardmap: {entry:?}");
 
@@ -383,20 +423,22 @@ where
                 .replace_via_route(&out_path_id, &next_hop)
                 .await?;
         }
-        Ok(())
+        self.release_via_route(replaced_out_path_id).await
     }
 
     #[tracing::instrument(level = Level::TRACE, target = "native_fwd_table", skip(path_id), fields(in_path_id=%path_id))]
     async fn remove(&mut self, path_id: &PathId) -> Result<Option<PathIdEntry>, Self::Error> {
-        if let Some(removed) = self.path_id_table.remove(path_id) {
-            let in_path_ip = self.netlink.ip_prefixes().path_ip(path_id);
+        let Some(removed) = self.path_id_table.get(path_id).cloned() else {
+            return Ok(None);
+        };
+        let in_path_ip = self.netlink.ip_prefixes().path_ip(path_id);
 
-            log::trace!(target: "native_fwd_table", "Trying to remove entry from forwardmap: {removed:?}");
-            self.netlink.delete_forwarding_rule(in_path_ip).await?;
-            Ok(Some(removed))
-        } else {
-            Ok(None)
-        }
+        log::trace!(target: "native_fwd_table", "Trying to remove entry from forwardmap: {removed:?}");
+        self.netlink.delete_forwarding_rule(in_path_ip).await?;
+        self.path_id_table.remove(path_id);
+        self.release_via_route(removed.out_path_id().cloned())
+            .await?;
+        Ok(Some(removed))
     }
 }
 
@@ -425,6 +467,10 @@ where
         if previous == Some(&entry) {
             return Ok(());
         }
+        let replaced_out_path_id = previous.and_then(|previous| match &previous.action {
+            KeyAction::Encapsulate { out_path_id, .. } => Some(out_path_id.clone()),
+            KeyAction::Local | KeyAction::Forward { .. } => None,
+        });
         // a local route can't be replaced by a unicast route and vice versa
         if previous.is_some_and(|previous| {
             (previous.action == KeyAction::Local) != (entry.action == KeyAction::Local)
@@ -467,15 +513,18 @@ where
         }
 
         self.key_table.insert(subnet, entry);
-        Ok(())
+        self.release_via_route(replaced_out_path_id).await
     }
 
     #[tracing::instrument(level = Level::TRACE, target = "native_fwd_table", fields(%subnet))]
     async fn remove(&mut self, subnet: &KeySubnet) -> Result<Option<KeyEntry>, Self::Error> {
-        let Some(removed) = self.key_table.remove(subnet) else {
+        let Some(removed) = self.key_table.get(subnet).cloned() else {
             return Ok(None);
         };
         self.netlink.delete_key_route(subnet).await?;
+        self.key_table.remove(subnet);
+        self.release_via_route(removed.out_path_id().cloned())
+            .await?;
         Ok(Some(removed))
     }
 }

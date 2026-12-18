@@ -155,26 +155,24 @@ impl NodeIdEntry {
     /// Destination of the [NodeIdEntry].
     pub fn destination(&self) -> &NodeIdSubnet {
         match self {
-            NodeIdEntry::Forward(NodeIdForwardingEntry { destination, .. }) => destination,
-            NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { destination, .. }) => destination,
+            Self::Forward(NodeIdForwardingEntry { destination, .. }) => destination,
+            Self::Encapsulate(NodeIdEncapsulationEntry { destination, .. }) => destination,
         }
     }
 
     /// [PathId] that is used as temporary destination on encapsulation.
     pub fn out_path_id(&self) -> Option<&PathId> {
         match self {
-            NodeIdEntry::Forward(_) => None,
-            NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { out_path_id, .. }) => {
-                Some(out_path_id)
-            }
+            Self::Forward(_) => None,
+            Self::Encapsulate(NodeIdEncapsulationEntry { out_path_id, .. }) => Some(out_path_id),
         }
     }
 
     /// [PathId] of the second path segment the packet is forwarded on after the first one.
     pub fn second_path_id(&self) -> Option<&PathId> {
         match self {
-            NodeIdEntry::Forward(_) => None,
-            NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { second_path_id, .. }) => {
+            Self::Forward(_) => None,
+            Self::Encapsulate(NodeIdEncapsulationEntry { second_path_id, .. }) => {
                 second_path_id.as_ref()
             }
         }
@@ -225,16 +223,16 @@ impl PathIdEntry {
     /// Expected [PathId] destination on ingress.
     pub fn in_path_id(&self) -> &PathId {
         match self {
-            PathIdEntry::Forward(PathIdForwardingEntry { in_path_id, .. }) => in_path_id,
-            PathIdEntry::Decapsulate(PathIdDecapsulationEntry { in_path_id, .. }) => in_path_id,
+            Self::Forward(PathIdForwardingEntry { in_path_id, .. }) => in_path_id,
+            Self::Decapsulate(PathIdDecapsulationEntry { in_path_id, .. }) => in_path_id,
         }
     }
 
     /// [PathId] that is used as temporary destination on encapsulation.
     pub fn out_path_id(&self) -> Option<&PathId> {
         match self {
-            PathIdEntry::Forward(PathIdForwardingEntry { out_path_id, .. }) => Some(out_path_id),
-            PathIdEntry::Decapsulate(_) => None,
+            Self::Forward(PathIdForwardingEntry { out_path_id, .. }) => Some(out_path_id),
+            Self::Decapsulate(_) => None,
         }
     }
 }
@@ -284,4 +282,21 @@ pub enum DecapsulationDestination {
     /// *Penultimate hop popping* will decapsulate the packet the hop before reaching
     /// its final hop on the forwarding path.
     UnderlayNeighbor(UnderlayNeighborId),
+}
+
+impl KeyEntry {
+    /// [PathId] that is used as temporary destination on encapsulation.
+    pub fn out_path_id(&self) -> Option<&PathId> {
+        self.action.out_path_id()
+    }
+}
+
+impl KeyAction {
+    /// [PathId] that is used as temporary destination on encapsulation.
+    pub fn out_path_id(&self) -> Option<&PathId> {
+        match &self {
+            KeyAction::Encapsulate { out_path_id, .. } => Some(out_path_id),
+            KeyAction::Local | KeyAction::Forward { .. } => None,
+        }
+    }
 }
