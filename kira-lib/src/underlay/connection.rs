@@ -145,7 +145,10 @@ impl UnderlayObserverConnection {
             // Relay all the messages received in response
             while let Some(message) = response.next().await {
                 log::trace!(target: "underlay_observer::connection", "processing initial message: {message:?}");
-                init_tx.send(message).await.unwrap();
+                if init_tx.send(message).await.is_err() {
+                    // the fan in below stopped with the observer connection
+                    break;
+                }
             }
         }).unwrap();
 
@@ -156,14 +159,20 @@ impl UnderlayObserverConnection {
 
             // initial messages
             while let Some(message) = init_rx.next().await {
-                messages_tx.send(message).await.unwrap();
+                if messages_tx.send(message).await.is_err() {
+                    log::debug!(target: "underlay_observer::connection", "observer connection stopped");
+                    return;
+                }
             }
 
             log::trace!(target: "underlay_observer::connection", "initial messages finished");
 
             // rt_messages
             while let Some((message, _)) = rt_messages.next().await {
-                messages_tx.send(message).await.unwrap();
+                if messages_tx.send(message).await.is_err() {
+                    log::debug!(target: "underlay_observer::connection", "observer connection stopped");
+                    return;
+                }
             }
         }).unwrap();
 
