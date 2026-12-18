@@ -44,12 +44,12 @@ use crate::{
 /// Attempts of a Pull without a response.
 const PULL_ATTEMPTS: usize = 3;
 
-/// Attempts of a seeding or transfer without an acknowledgement.
+/// Attempts of a seeding without an acknowledgement.
 const SEEDING_ATTEMPTS: u32 = 5;
 
-/// Attempts of the acknowledged fallback sync of a draining entry; the next
+/// Attempts of a handover Sync of a draining entry without an acknowledgement; the next
 /// re-replication round tries again.
-const FALLBACK_ATTEMPTS: u32 = 3;
+const HANDOVER_ATTEMPTS: u32 = 3;
 
 /// How long the first attempt of an acknowledged sync waits for its acknowledgement;
 /// doubled for each further attempt.
@@ -64,12 +64,10 @@ const SYNC_BUDGET: usize = 48 * 1024;
 pub(super) enum SyncReason {
     /// The values for a contact that appeared among the replicas.
     Seeding,
-    /// The values for a closer contact that appeared, the new root: the transfer of a
-    /// draining entry.
-    Transfer,
-    /// A digest for the closest contact, whose acknowledgement confirms a draining entry
-    /// whose transfer failed or that drains as no replica.
-    Fallback,
+    /// The handover Sync `generation` of a draining entry to the closest contact, whose
+    /// acknowledgement confirms the draining: a digest, or the `values` if this node was
+    /// ROOT right before.
+    Handover { generation: u64, values: bool },
 }
 
 impl SyncReason {
@@ -77,8 +75,8 @@ impl SyncReason {
     fn form(self) -> Form {
         match self {
             // the contact is expected to lack the entry
-            Self::Seeding | Self::Transfer => Form::Values,
-            Self::Fallback => Form::Digest,
+            Self::Seeding | Self::Handover { values: true, .. } => Form::Values,
+            Self::Handover { values: false, .. } => Form::Digest,
         }
     }
 
@@ -86,8 +84,8 @@ impl SyncReason {
     fn attempts(self) -> u32 {
         match self {
             // the contact's DHT module may not be up yet
-            Self::Seeding | Self::Transfer => SEEDING_ATTEMPTS,
-            Self::Fallback => FALLBACK_ATTEMPTS,
+            Self::Seeding => SEEDING_ATTEMPTS,
+            Self::Handover { .. } => HANDOVER_ATTEMPTS,
         }
     }
 }
@@ -206,7 +204,7 @@ impl Dht {
                 current,
                 remaining: syncs,
             }),
-            None => self.sync_failed(attempt),
+            None => tracing::debug!(%to, %key, "Nothing to sync"),
         }
     }
 
@@ -224,7 +222,6 @@ impl Dht {
                 .request_within(attempt.to, request, wait, Purpose::Sync(sync), self.now)
         {
             tracing::debug!(to = %attempt.to, key = %attempt.key, error = %e, "Sync failed");
-            self.sync_failed(attempt);
         }
     }
 
@@ -252,28 +249,23 @@ impl Dht {
                 }),
                 None => match reason {
                     SyncReason::Seeding => {}
-                    SyncReason::Transfer | SyncReason::Fallback => self.confirmed(key, to),
+                    SyncReason::Handover { generation, .. } => {
+                        self.confirmed(key, to, generation);
+                    }
                 },
             },
             Err(RpcFailure::Timeout) if number + 1 < reason.attempts() => {
                 sync.attempt.number += 1;
                 self.send_attempt(sync);
             }
+            // a failed handover is repeated by the next re-replication round; a failed
+            // seeding is repaired by re-replication
             Ok(other) => {
                 tracing::debug!(%to, %key, ?other, "Unexpected response to a sync");
-                self.sync_failed(sync.attempt);
             }
             Err(e) => {
                 tracing::debug!(%to, %key, attempts = number + 1, error = %e, "Sync failed");
-                self.sync_failed(sync.attempt);
             }
-        }
-    }
-
-    /// An acknowledged sync failed for good: a transfer falls back to re-replication.
-    fn sync_failed(&mut self, attempt: Attempt) {
-        if attempt.reason == SyncReason::Transfer {
-            self.transfer_failed(attempt.key, attempt.to);
         }
     }
 

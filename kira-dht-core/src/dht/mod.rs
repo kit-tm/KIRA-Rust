@@ -25,10 +25,7 @@ use std::{
 };
 
 pub use config::Config;
-use holding::{
-    Draining,
-    Holding,
-};
+use holding::Holding;
 use kira_r2kad::domain::NodeId;
 use rand::{
     RngExt as _,
@@ -152,10 +149,11 @@ enum Purpose {
 /// delay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scheduled {
-    /// Seeding `key` at the new contact `to`, or transferring it if `to` is closer.
+    /// Seeding `key` at the new contact `to`.
     Seed { to: Ipv6Addr, key: KeyId },
-    /// The first fallback sync of the entry `key` this node drains as no replica.
-    Dislodge { key: KeyId },
+    /// The first handover of the draining entry `key`, unless it restarted after
+    /// `generation`.
+    Handover { key: KeyId, generation: u64 },
     /// A one-way Sync of the `units` of `key` this node received from the nodes `from`
     /// at its closer contacts.
     Forward {
@@ -221,6 +219,8 @@ pub struct Dht {
     scheduled: Vec<(Instant, Scheduled)>,
     /// The stored holding state of entries: draining or dislodged.
     holding: BTreeMap<KeyId, Holding>,
+    /// Handover Syncs sent so far, numbering them.
+    handovers: u64,
 }
 
 /// A request routed by key, hop by hop: answered by the root or, for a Fetch, by the
@@ -304,6 +304,7 @@ impl Dht {
             churn: churn::Churn::new(&config, now),
             scheduled: Vec::new(),
             holding: BTreeMap::new(),
+            handovers: 0,
             config,
             secret,
             rng,
@@ -321,7 +322,12 @@ impl Dht {
             Input::Datagram(datagram) => self.receive(&datagram),
             Input::Kira(event) => self.kira(event),
         }
-        self.reconcile_holding();
+        self.reestablish_h1();
+    }
+
+    /// Re-establishes H1 after an input or timer that didn't change the overlay view.
+    fn reestablish_h1(&mut self) {
+        self.reestablish(&BTreeSet::new());
         debug_assert!(
             self.holding_consistent(),
             "an entry of no replica neither drains nor was confirmed"
@@ -357,6 +363,7 @@ impl Dht {
         for (_, task) in due {
             self.run_scheduled(task);
         }
+        self.reestablish_h1();
     }
 
     /// The next output, if any.
@@ -399,7 +406,11 @@ impl Dht {
     }
 
     /// Applies a notification of kirad.
+    ///
+    /// What this node was root of before the event decides which entries it seeds at an
+    /// appearing contact and which handovers carry values.
     fn kira(&mut self, event: KiraEvent) {
+        let was_root = self.roots();
         let appeared = match event {
             KiraEvent::Connected(node) => {
                 tracing::info!(node_id = %node.id, "Joined the overlay");
@@ -420,10 +431,10 @@ impl Dht {
                     .and_then(|overlay| overlay.apply(event).cloned())
             }
         };
-        self.settle_holding();
         if let Some(contact) = appeared {
-            self.seed(&contact);
+            self.seed(&contact, &was_root);
         }
+        self.reestablish(&was_root);
     }
 
     /// The churn signal, for tests.
@@ -447,11 +458,7 @@ impl Dht {
         match task {
             Scheduled::Seed { to, key } => self.run_seed(to, key),
             Scheduled::Forward { key, units, from } => self.forward(key, &units, &from),
-            Scheduled::Dislodge { key } => {
-                if self.draining(&key) == Some(Draining::Dislodge) {
-                    self.sync_draining(key);
-                }
-            }
+            Scheduled::Handover { key, generation } => self.run_handover(key, generation),
         }
     }
 

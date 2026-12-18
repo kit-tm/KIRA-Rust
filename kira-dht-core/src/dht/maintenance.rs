@@ -2,11 +2,11 @@
 //! Sections 12, 13 and 15):
 //!
 //! * __Seeding__ (reactive): the root gives an entry to a contact that appeared among
-//!   the replicas; to a closer one, it transfers the entry.
+//!   the replicas, also to a closer one, the new root.
 //! * __Forwarding__ (reactive, delayed): a replica passes received values on towards the
 //!   root.
-//! * __Re-replication__ (periodic): replicas exchange digests of their entries; draining
-//!   entries get their confirmation this way after a failed transfer.
+//! * __Re-replication__ (periodic): replicas exchange digests of their entries; each round
+//!   repeats the handover of draining entries (fallback).
 //! * __Collect__ (periodic): expired entries and dislodged entries are deleted.
 
 use std::{
@@ -20,15 +20,11 @@ use kira_r2kad::domain::NodeId;
 use super::{
     Dht,
     Scheduled,
-    holding::Draining,
     sync::SyncReason,
 };
 use crate::{
     key::KeyId,
-    overlay::{
-        Contact,
-        distance,
-    },
+    overlay::Contact,
     rpc::Origin,
     store::Units,
     util::jitter,
@@ -39,38 +35,30 @@ use crate::{
 pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 impl Dht {
-    /// A valid contact appeared: the root of an entry seeds it at the contact if the
-    /// contact is among the *k* closest contacts to the key.
+    /// A valid contact appeared: for every entry this node was root of before
+    /// (`was_root`), it seeds the entry at the contact if the contact is among the *k*
+    /// closest contacts to the key.
     ///
     /// Nodes that weren't root don't push entries to appearing contacts. If the contact is
-    /// closer, it is the new root: this node transfers the entry and keeps it until the
-    /// contact confirms that it holds it.
-    pub(super) fn seed(&mut self, contact: &Contact) {
+    /// closer, it is the new root and is seeded alike: this node keeps the entry as long as
+    /// it is a replica, so re-replication repairs a failed seeding.
+    pub(super) fn seed(&mut self, contact: &Contact, was_root: &BTreeSet<KeyId>) {
         let k = self.config.redundancy;
-        let keys: Vec<(KeyId, bool)> = {
+        let keys: Vec<KeyId> = {
             let Some(overlay) = self.overlay.as_ref() else {
                 return;
             };
-            let local = overlay.local().id;
-            self.store
-                .entries(self.now)
-                .filter_map(|(key, _)| {
-                    let contact_closer = distance(&contact.id, key) < distance(&local, key);
-                    // root before the contact appeared
-                    let was_root = overlay.closer_than(key, &local) == usize::from(contact_closer);
-                    // the contact is already among the contacts; this node doesn't count
-                    (was_root && overlay.closer_than(key, &contact.id) < k)
-                        .then_some((*key, contact_closer))
-                })
+            // the contact is already among the contacts; this node doesn't count
+            was_root
+                .iter()
+                .filter(|key| overlay.closer_than(key, &contact.id) < k)
+                .copied()
                 .collect()
         };
         if !keys.is_empty() {
             tracing::debug!(contact = %contact.id, entries = keys.len(), "Seeding a new contact");
         }
-        for (key, transfer) in keys {
-            if transfer {
-                self.start_transfer(key, contact.address);
-            }
+        for key in keys {
             let task = Scheduled::Seed {
                 to: contact.address,
                 key,
@@ -79,14 +67,9 @@ impl Dht {
         }
     }
 
-    /// Runs a scheduled seeding of `key` at `to`: the transfer if `to` is the target of
-    /// the transfer of the entry.
+    /// Runs a scheduled seeding of `key` at `to`.
     pub(super) fn run_seed(&mut self, to: Ipv6Addr, key: KeyId) {
-        let reason = match self.draining(&key) {
-            Some(Draining::Transfer { target, .. }) if target == to => SyncReason::Transfer,
-            _ => SyncReason::Seeding,
-        };
-        self.sync_acknowledged(to, key, reason);
+        self.sync_acknowledged(to, key, SyncReason::Seeding);
     }
 
     /// Forwards the `units` of `key` this node received from `from` after
@@ -157,13 +140,12 @@ impl Dht {
     /// digest, unless a sync with the current revision was sent or received within the
     /// restore interval.
     ///
-    /// Draining entries whose confirmation falls back to re-replication are synced
-    /// regardless, and the closest contact confirms that it holds them.
+    /// The handover of each draining entry is sent again regardless (fallback), to the
+    /// then closest contact, which confirms once it holds the entry.
     pub(super) fn re_replicate(&mut self) {
-        self.settle_holding();
-        let fallbacks = self.draining_fallbacks();
+        let fallbacks = self.draining_keys();
         for key in &fallbacks {
-            self.sync_draining(*key);
+            self.handover(*key);
         }
 
         let now = self.now;
@@ -197,40 +179,12 @@ impl Dht {
         }
     }
 
-    /// Syncs the draining entry `key` with a digest at the *k* closest contacts to it; the
-    /// closest acknowledges it once it holds the entry, which confirms the draining.
-    ///
-    /// A dislodged entry is only synced at the closest contact: this node is no replica.
-    pub(super) fn sync_draining(&mut self, key: KeyId) {
-        let n = match self.draining(&key) {
-            Some(Draining::Dislodge) => 1,
-            Some(Draining::Transfer { .. }) => self.config.redundancy,
-            None => return,
-        };
-        let replicas: Vec<Ipv6Addr> = match self.overlay.as_ref() {
-            Some(overlay) => overlay
-                .closest(&key, n)
-                .into_iter()
-                .map(|contact| contact.address)
-                .collect(),
-            None => return,
-        };
-        let Some((closest, others)) = replicas.split_first() else {
-            return;
-        };
-        self.store.mark_synced(&key, self.now);
-        self.sync_acknowledged(*closest, key, SyncReason::Fallback);
-        for replica in others {
-            self.sync_one_way(*replica, key, &Units::All);
-        }
-    }
-
     /// Removes expired entries (including tombstones), and the dislodged entries:
     /// those this node is no replica of and that a closer node confirmed to hold.
     pub(super) fn collect(&mut self) {
         let now = self.now;
         let expired = self.store.collect(now);
-        self.reconcile_holding();
+        self.reestablish(&BTreeSet::new());
 
         let dislodged = self.take_dislodged();
         for key in &dislodged {

@@ -118,10 +118,11 @@ pub enum Role {
     Root,
     /// One of the replicas of the key.
     Replica,
-    /// Was root of the key; holds the entry until the new root confirmed that it holds
-    /// it.
+    /// Neither root nor replica of the key; holds the entry until the closest node it
+    /// knows confirmed that it holds it.
     Draining,
-    /// No longer a replica of the key.
+    /// Neither root nor replica of the key, and the closest node it knows confirmed that
+    /// it holds the entry.
     ///
     /// Deleted by the next periodic collect; until then never synced or used to answer
     /// a Fetch or Stat.
