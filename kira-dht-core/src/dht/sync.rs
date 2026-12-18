@@ -33,11 +33,11 @@ use crate::{
         wire_digests,
         wire_units,
     },
-    store::{
+    transport::RpcFailure,
+    units::{
         SyncEntry,
         Units,
     },
-    transport::RpcFailure,
     util::jitter,
 };
 

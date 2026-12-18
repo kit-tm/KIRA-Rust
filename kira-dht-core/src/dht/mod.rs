@@ -60,7 +60,6 @@ use crate::{
         Rejected,
         Sender,
         Store,
-        Units,
     },
     token::Secret,
     transport::{
@@ -68,6 +67,7 @@ use crate::{
         RpcFailure,
         Transport,
     },
+    units::Units,
     util::jitter,
 };
 

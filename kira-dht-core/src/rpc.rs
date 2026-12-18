@@ -43,17 +43,19 @@ use crate::{
         Selector,
     },
     store::{
-        Content,
-        Elements,
         PublishMode,
-        SyncEntry,
-        SyncUnit,
         UnitStat,
-        Units,
     },
     token::{
         Fingerprint,
         Token,
+    },
+    units::{
+        Content,
+        Elements,
+        SyncEntry,
+        SyncUnit,
+        Units,
     },
 };
 

@@ -33,8 +33,8 @@ use crate::{
         PublishMode,
         Sender,
         Target,
-        Units,
     },
+    units::Units,
 };
 
 impl Dht {

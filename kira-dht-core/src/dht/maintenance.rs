@@ -26,7 +26,7 @@ use crate::{
     key::KeyId,
     overlay::Contact,
     rpc::Origin,
-    store::Units,
+    units::Units,
     util::jitter,
 };
 
