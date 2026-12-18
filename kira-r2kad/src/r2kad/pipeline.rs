@@ -25,6 +25,7 @@ use crate::{
         UnderlayNeighborId,
         UnderlayNeighborSource,
         VicinityGraph,
+        northbound::KeyRouteView,
     },
     runtime::UseCaseRuntime,
     use_cases::{
@@ -134,6 +135,11 @@ impl<C, const BUCKET_SIZE: usize> R2KadPipeline<C, BUCKET_SIZE> {
             vicinity_disc,
         }
     }
+
+    /// Where the forwarding tier routes packets to the KeyIP of `key`.
+    pub(crate) fn key_route(&self, key: &NodeId) -> KeyRouteView {
+        self.derive_forwarding_tables.key_route(key)
+    }
 }
 
 impl<C, const BUCKET_SIZE: usize> Default for R2KadPipeline<C, BUCKET_SIZE> {
@@ -236,8 +242,11 @@ where
             UseCaseEvent::Timer(id) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "Timer", %id)
             }
-            UseCaseEvent::Northbound(request) => {
-                span!(target: "r2kad", Level::DEBUG, "event", "type" = "Northbound", details = ?request)
+            UseCaseEvent::Subscribe(id, subscription) => {
+                span!(target: "r2kad", Level::DEBUG, "event", "type" = "Subscribe", %id, details = ?subscription)
+            }
+            UseCaseEvent::Unsubscribe(id) => {
+                span!(target: "r2kad", Level::DEBUG, "event", "type" = "Unsubscribe", %id)
             }
             UseCaseEvent::DroppedPacket(dropped) => {
                 span!(target: "r2kad", Level::INFO, "event", "type" = "DroppedPacket", details = ?dropped)

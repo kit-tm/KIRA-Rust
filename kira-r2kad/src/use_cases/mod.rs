@@ -47,7 +47,10 @@ pub enum UseCaseEvent {
     Contact(Box<ContactEvent>),
     Vicinity(VicinityEvent),
     UnderlayUpdate(UnderlayNeighborUpdate),
-    Northbound(northbound::NorthboundRequest),
+    /// A subscription of an overlay application begins.
+    Subscribe(northbound::SubscriptionId, northbound::Subscription),
+    /// A subscription of an overlay application ends.
+    Unsubscribe(northbound::SubscriptionId),
     /// The forwarding tier dropped a data packet with an obsolete path.
     DroppedPacket(crate::domain::protocol_event::DroppedPacket),
 }

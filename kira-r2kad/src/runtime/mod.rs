@@ -24,6 +24,10 @@ use crate::{
     use_cases::{
         BroadcastableUseCaseEvent,
         TimerId,
+        northbound::{
+            MonitorEvent,
+            SubscriptionId,
+        },
     },
 };
 
@@ -157,6 +161,9 @@ pub trait UseCaseRuntime {
     ///
     /// This event is delivered *locally* to all UseCases.
     fn broadcast_event<B: Into<BroadcastableUseCaseEvent>>(&self, event: B);
+
+    /// Notifies the subscriber of the subscription `id` about `event`.
+    fn notify(&self, id: SubscriptionId, event: MonitorEvent);
 }
 
 impl<UR: UseCaseRuntime, D: Deref<Target = UR>> UseCaseRuntime for D {
@@ -214,5 +221,9 @@ impl<UR: UseCaseRuntime, D: Deref<Target = UR>> UseCaseRuntime for D {
 
     fn broadcast_event<B: Into<BroadcastableUseCaseEvent>>(&self, event: B) {
         self.deref().broadcast_event(event);
+    }
+
+    fn notify(&self, id: SubscriptionId, event: MonitorEvent) {
+        self.deref().notify(id, event);
     }
 }

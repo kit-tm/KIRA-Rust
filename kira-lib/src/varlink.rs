@@ -68,14 +68,20 @@ use kira_r2kad::{
         MonitorEvent,
         MonitorSelection,
         NextHop,
-        NorthboundRequest,
         OverlayContact,
         OverlayContactEvent,
-        Responder,
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{
+    mpsc,
+    oneshot,
+};
 use zlink::Reply;
+
+use crate::kira::northbound::{
+    NorthboundRequest,
+    Responder,
+};
 
 /// Buffer size of the channel forwarding requests to R²/KAD.
 const REQUEST_BUFFER: usize = 16;
@@ -265,13 +271,13 @@ mod service {
             &self,
             request: impl FnOnce(Responder<T>) -> NorthboundRequest,
         ) -> Result<T, KiraError> {
-            let (responder, mut response) = mpsc::unbounded_channel();
+            let (responder, response) = oneshot::channel();
             self.requests
                 .send(request(responder))
                 .await
                 .map_err(|_| KiraError::Unavailable)?;
-            // the responder is dropped if R²/KAD drops the request
-            response.recv().await.ok_or(KiraError::Unavailable)
+            // the responder is dropped if R²/KAD stopped
+            response.await.map_err(|_| KiraError::Unavailable)
         }
     }
 

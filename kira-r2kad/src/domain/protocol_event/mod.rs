@@ -12,7 +12,11 @@ pub use forwarding::{
 };
 
 #[doc(inline)]
-pub use crate::use_cases::northbound::NorthboundRequest;
+pub use crate::use_cases::northbound::{
+    MonitorEvent,
+    Subscription,
+    SubscriptionId,
+};
 use crate::{
     domain::{
         NodeId,
@@ -34,9 +38,14 @@ pub enum Input {
     Message(ProtocolMessage, UnderlayNeighborId),
     /// Some underlay connections where changed.
     UnderlayUpdate(UnderlayNeighborUpdate),
-    /// Request of an overlay application (e.g., the DHT module) via the
+    /// Subscription of an overlay application (e.g., the DHT module) via the
     /// [northbound interface](crate::use_cases::northbound).
-    Northbound(NorthboundRequest),
+    ///
+    /// Notified by [Output::Notification]s with the same [SubscriptionId] until it is ended by
+    /// [Input::Unsubscribe].
+    Subscribe(SubscriptionId, Subscription),
+    /// Ends the subscription: no-op if there is none with this [SubscriptionId].
+    Unsubscribe(SubscriptionId),
     /// The forwarding tier dropped a data packet because its PathIP is unknown.
     DroppedPacket(DroppedPacket),
     ///// Failed to send a requested [ProtocolMessage].
@@ -65,6 +74,13 @@ pub enum Output {
     SendProtocolMessage(ProtocolMessage, UnderlayNeighborDestination),
     /// Request to update information in the forwarding functionality.
     UpdateForwardingTables(ForwardingTablesUpdate),
+    /// Notify the subscriber of the [Input::Subscribe] `id` about `event`.
+    Notification {
+        /// The subscription.
+        id: SubscriptionId,
+        /// What changed.
+        event: MonitorEvent,
+    },
 }
 
 impl From<Input> for UseCaseEvent {
@@ -72,7 +88,8 @@ impl From<Input> for UseCaseEvent {
         match value {
             Input::Message(pm, ulnid) => Self::Message(pm, ulnid.into()),
             Input::UnderlayUpdate(up) => Self::UnderlayUpdate(up),
-            Input::Northbound(request) => Self::Northbound(request),
+            Input::Subscribe(id, subscription) => Self::Subscribe(id, subscription),
+            Input::Unsubscribe(id) => Self::Unsubscribe(id),
             Input::DroppedPacket(dropped) => Self::DroppedPacket(dropped),
         }
     }

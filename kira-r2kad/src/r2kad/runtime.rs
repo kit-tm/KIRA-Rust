@@ -29,6 +29,10 @@ use crate::{
         BroadcastableUseCaseEvent,
         TimerId,
         UseCaseEvent,
+        northbound::{
+            MonitorEvent,
+            SubscriptionId,
+        },
     },
 };
 
@@ -313,6 +317,10 @@ impl UseCaseRuntime for R2KadRuntime {
             .write()
             .unwrap()
             .push_back(event.into().into());
+    }
+
+    fn notify(&self, id: SubscriptionId, event: MonitorEvent) {
+        self.send_output(Output::Notification { id, event })
     }
 
     fn timer_remaining_duration(&self, timer: &TimerId) -> Option<Duration> {
