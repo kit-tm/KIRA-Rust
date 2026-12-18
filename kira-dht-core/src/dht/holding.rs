@@ -22,8 +22,8 @@ use std::{
 use super::{
     Dht,
     Scheduled,
-    maintenance::FORWARD_DELAY,
-    sync::SyncReason,
+    acked_sync::SyncReason,
+    forwarding::FORWARD_DELAY,
 };
 use crate::{
     api::Role,

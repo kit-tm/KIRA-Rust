@@ -6,9 +6,12 @@
 //! * `publication`: routing by key, acceptance at the root and replication
 //!   (Sections 9 to 11);
 //! * `sync`: the sync exchange between holders (Section 12.1);
-//! * `maintenance`: seeding, forwarding, re-replication and collect (Sections 12 and 15);
-//! * `holding`: the holding state of entries: draining and dislodged (Sections 5.2
+//! * `acked_sync`: syncs repeated until acknowledged, of seedings and handovers;
+//! * `seeding`, `forwarding`, `re_replication`: keeping entries at their replicas
+//!   (Sections 12.2 to 12.4);
+//! * `holding`: the holding state of entries, draining and handover (Sections 5.2
 //!   and 13);
+//! * `collect`: expiry and dislodgement (Section 15);
 //! * `churn`: the churn delay (Section 12.6).
 
 use std::{
@@ -24,6 +27,7 @@ use std::{
     },
 };
 
+use acked_sync::AckedSync;
 pub use config::Config;
 use holding::Holding;
 use kira_r2kad::domain::NodeId;
@@ -32,10 +36,7 @@ use rand::{
     SeedableRng as _,
     rngs::StdRng,
 };
-use sync::{
-    AckedSync,
-    Acknowledge,
-};
+use sync::Acknowledge;
 
 use crate::{
     api::{
@@ -71,12 +72,16 @@ use crate::{
     util::jitter,
 };
 
+mod acked_sync;
 mod churn;
+mod collect;
 mod config;
+mod forwarding;
 mod holding;
-mod maintenance;
 mod owner;
 mod publication;
+mod re_replication;
+mod seeding;
 mod sync;
 #[cfg(test)]
 mod tests;

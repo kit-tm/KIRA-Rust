@@ -17,8 +17,8 @@ use std::{
 use kira_r2kad::domain::NodeId;
 
 use super::{
+    acked_sync::SyncReason,
     sync::{
-        SyncReason,
         chunks,
         unit_size,
     },
