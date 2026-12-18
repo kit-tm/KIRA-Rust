@@ -71,23 +71,47 @@ pub(super) enum UnderlayObserverHandleRequest {
 pub enum UnderlayObserverHandleError {
     /// An interface is down.
     InterfaceDown(UnderlayNeighborInterfaceDownError),
-    /// The result sender was closed.
-    Closed(UnderlayObserverSenderClosedError),
+    /// The [UnderlayObserverConnection] stopped.
+    Stopped(UnderlayObserverStoppedError),
 }
 
 #[derive(Debug, Display, Error)]
-#[display("Channel to UnderlayObserver is closed")]
-/// The result sender was closed unexpectedly.
+#[display("The underlay observer stopped")]
+/// The [UnderlayObserverConnection] stopped, so it can't answer requests anymore.
 ///
-/// This is usually if the [UnderlayObserverConnection] was dropped before
-/// interacting with the [UnderlayObserverHandle].
+/// It stops once nobody receives its [UnderlayNeighborUpdates](UnderlayNeighborUpdate) or its
+/// task is dropped. A request it received before but didn't answer yet fails the same way.
 ///
 /// See [observe_underlay] on an example on how to use the handle properly.
-pub struct UnderlayObserverSenderClosedError;
+pub struct UnderlayObserverStoppedError;
 
 impl UnderlayObserverHandle {
     pub(super) fn new(handle_tx: UnderlayObserverHandleTx) -> Self {
         Self { tx: handle_tx }
+    }
+
+    /// Sends `request` to the [UnderlayObserverConnection].
+    async fn send(
+        &mut self,
+        request: UnderlayObserverHandleRequest,
+    ) -> Result<(), UnderlayObserverStoppedError> {
+        self.tx
+            .send(request)
+            .await
+            .map_err(|_| UnderlayObserverStoppedError)
+    }
+
+    /// Sends the request built by `request` and waits for its response.
+    ///
+    /// The [UnderlayObserverConnection] drops the response sender without an answer if it
+    /// stops, e.g. as its task is cancelled while handling the request.
+    async fn request<T>(
+        &mut self,
+        request: impl FnOnce(oneshot::Sender<T>) -> UnderlayObserverHandleRequest,
+    ) -> Result<T, UnderlayObserverStoppedError> {
+        let (response, answer) = oneshot::channel();
+        self.send(request(response)).await?;
+        answer.await.map_err(|_| UnderlayObserverStoppedError)
     }
 
     /// Get [UnderlayNeighborInformation] of an [UnderlayNeighborId].
@@ -96,21 +120,11 @@ impl UnderlayObserverHandle {
     pub async fn get_information(
         &mut self,
         ulnid: &UnderlayNeighborId,
-    ) -> Result<Option<UnderlayNeighborInformation>, UnderlayObserverSenderClosedError> {
+    ) -> Result<Option<UnderlayNeighborInformation>, UnderlayObserverStoppedError> {
         log::trace!(target: "underlay_observer::handle", "get_information {ulnid:?}");
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(UnderlayObserverHandleRequest::GetInformation {
-                ulnid: *ulnid,
-                response: tx,
-            })
+        let ulnid = *ulnid;
+        self.request(|response| UnderlayObserverHandleRequest::GetInformation { ulnid, response })
             .await
-            .map_err(|err| {
-                assert!(err.is_disconnected());
-                UnderlayObserverSenderClosedError
-            })?;
-
-        Ok(rx.await.expect("sender should not get dropped"))
     }
 
     /// Register a new [UnderlayNeighbor].
@@ -121,21 +135,15 @@ impl UnderlayObserverHandle {
         neighbor: UnderlayNeighbor,
     ) -> Result<UnderlayNeighborId, UnderlayObserverHandleError> {
         log::trace!(target: "underlay_observer::handle", "register_neighbor {}%{}", neighbor.ll_ipv6(), neighbor.interface_id());
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(UnderlayObserverHandleRequest::RegisterUnderlayNeighbor {
-                neighbor,
-                response: tx,
-            })
-            .await
-            .map_err(|err| {
-                assert!(err.is_disconnected());
-                UnderlayObserverSenderClosedError
-            })?;
-
-        rx.await
-            .expect("sender should not get dropped")
-            .map_err(From::from)
+        let registered = self
+            .request(
+                |response| UnderlayObserverHandleRequest::RegisterUnderlayNeighbor {
+                    neighbor,
+                    response,
+                },
+            )
+            .await?;
+        Ok(registered?)
     }
 
     /// Unregister a [UnderlayNeighbor].
@@ -147,34 +155,19 @@ impl UnderlayObserverHandle {
     pub async fn unregister_neighbor(
         &mut self,
         ulnid: &UnderlayNeighborId,
-    ) -> Result<(), UnderlayObserverSenderClosedError> {
+    ) -> Result<(), UnderlayObserverStoppedError> {
         log::trace!(target: "underlay_observer::handle", "unregister_neighbor {ulnid}");
-        self.tx
-            .send(UnderlayObserverHandleRequest::UnregisterUnderlayNeighbor { ulnid: *ulnid })
+        self.send(UnderlayObserverHandleRequest::UnregisterUnderlayNeighbor { ulnid: *ulnid })
             .await
-            .map_err(|err| {
-                assert!(err.is_disconnected());
-                UnderlayObserverSenderClosedError
-            })?;
-
-        Ok(())
     }
 
     /// Get the [InterfaceIds](InterfaceId) of all interfaces that are up.
     pub async fn get_available(
         &mut self,
-    ) -> Result<Vec<InterfaceId>, UnderlayObserverSenderClosedError> {
+    ) -> Result<Vec<InterfaceId>, UnderlayObserverStoppedError> {
         log::trace!(target: "underlay_observer::handle", "get_available");
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(UnderlayObserverHandleRequest::GetAvailable { response: tx })
+        self.request(|response| UnderlayObserverHandleRequest::GetAvailable { response })
             .await
-            .map_err(|err| {
-                assert!(err.is_disconnected());
-                UnderlayObserverSenderClosedError
-            })?;
-
-        Ok(rx.await.expect("sender should not get dropped"))
     }
 }
 
@@ -182,8 +175,8 @@ impl UnderlayObserverHandle {
 /// Error for the implementation of the [UnderlayInformationProvider] trait
 /// for the [UnderlayObserverHandle].
 pub enum ProvidingInfoError {
-    /// The result sender was closed unexpectedly.
-    UnderlayObserverSenderClosed(UnderlayObserverSenderClosedError),
+    /// The [UnderlayObserverConnection] stopped.
+    UnderlayObserverStopped(UnderlayObserverStoppedError),
 }
 
 impl UnderlayInformationProvider for UnderlayObserverHandle {
@@ -195,8 +188,36 @@ impl UnderlayInformationProvider for UnderlayObserverHandle {
         ulnid: &UnderlayNeighborId,
     ) -> Result<Option<Self::Information>, Self::Error> {
         match UnderlayObserverHandle::get_information(self, ulnid).await {
-            Err(e) => Err(ProvidingInfoError::UnderlayObserverSenderClosed(e)),
+            Err(e) => Err(ProvidingInfoError::UnderlayObserverStopped(e)),
             Ok(info) => Ok(info),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{
+        StreamExt,
+        channel::mpsc::unbounded,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_response_is_an_error() {
+        let (tx, mut requests) = unbounded();
+        let mut handle = UnderlayObserverHandle::new(tx);
+        // the connection stops while handling the request
+        let connection = tokio::spawn(async move { drop(requests.next().await) });
+        assert!(handle.get_available().await.is_err());
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_an_error() {
+        let (tx, requests) = unbounded();
+        drop(requests);
+        let mut handle = UnderlayObserverHandle::new(tx);
+        assert!(handle.get_available().await.is_err());
     }
 }
