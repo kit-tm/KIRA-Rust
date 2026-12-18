@@ -33,6 +33,14 @@ pub struct Churn {
 impl Churn {
     /// No churn yet; the first window starts `now`.
     pub fn new(config: &Config, now: Instant) -> Self {
+        tracing::debug!(
+            window = ?config.churn_window,
+            alpha_up = config.churn_alpha_up,
+            alpha_down = config.churn_alpha_down,
+            observed = Self::observed(config.bucket_size),
+            max_delay = ?config.max_churn_delay,
+            "Churn signal"
+        );
         Self {
             window: config.churn_window,
             alpha_up: config.churn_alpha_up,
@@ -54,6 +62,7 @@ impl Churn {
     pub fn record(&mut self, now: Instant) {
         self.roll(now);
         self.changes += 1;
+        tracing::debug!(changes = self.changes, "Counted a contact change");
     }
 
     /// The moving average of the relative churn per window.
@@ -89,6 +98,15 @@ impl Churn {
         self.level += alpha * (relative - self.level);
         let idle = i32::try_from(closed - 1).unwrap_or(i32::MAX);
         self.level *= (1.0 - self.alpha_down).powi(idle);
+        tracing::debug!(
+            closed,
+            changes = self.changes,
+            level = self.level,
+            delay = ?Duration::from_secs_f64(
+                (self.level * self.window.as_secs_f64()).min(self.max_delay.as_secs_f64())
+            ),
+            "Churn windows closed"
+        );
         self.changes = 0;
         let into_window = u64::try_from(elapsed.as_nanos() % window).unwrap_or(0);
         self.window_start = now - Duration::from_nanos(into_window);
