@@ -177,6 +177,14 @@ impl NodeIdEntry {
             }
         }
     }
+
+    /// The next hop of a [NodeIdEntry].
+    pub fn next_hop(&self) -> Option<UnderlayNeighborId> {
+        match self {
+            Self::Forward(NodeIdForwardingEntry { next_hop, .. }) => Some(*next_hop),
+            Self::Encapsulate(_) => None,
+        }
+    }
 }
 
 /// An entry in the NodeIdTable for forwarding packets to a underlay neighbor.

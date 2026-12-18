@@ -129,6 +129,19 @@ impl<I> NativeFwdTables<I> {
         }
     }
 
+    /// Forgets the interface of `next_hop`, the next hop of a NodeId entry that was removed or
+    /// replaced, once no NodeId entry forwards to it anymore.
+    fn release_interface_id(&mut self, next_hop: Option<UnderlayNeighborId>) {
+        if let Some(next_hop) = next_hop
+            && !self
+                .node_id_table
+                .values()
+                .any(|entry| entry.next_hop() == Some(next_hop))
+        {
+            self.interface_id_table.remove(&next_hop);
+        }
+    }
+
     /// Whether an entry still forwards packets via the PathIP of `out_path_id`, whose route
     /// was set up by a NodeId or PathId entry.
     fn uses_via_route(&self, out_path_id: &PathId) -> bool {
@@ -201,6 +214,7 @@ where
             return Ok(());
         }
         let replaced_out_path_id = previous.and_then(NodeIdEntry::out_path_id).cloned();
+        let replaced_next_hop = previous.and_then(NodeIdEntry::next_hop);
 
         match &entry {
             NodeIdEntry::Forward(NodeIdForwardingEntry {
@@ -275,6 +289,7 @@ where
         }
 
         self.node_id_table.insert(destination, entry);
+        self.release_interface_id(replaced_next_hop);
         self.release_via_route(replaced_out_path_id).await
     }
 
@@ -307,6 +322,7 @@ where
             }
         }
         self.node_id_table.remove(node_id);
+        self.release_interface_id(removed.next_hop());
         self.release_via_route(removed.out_path_id().cloned())
             .await?;
         Ok(Some(removed))
@@ -487,9 +503,6 @@ where
                     .await
                     .map_err(|e| error::FwdTableError::UnderlayInformationProviderErr(Box::new(e)))?
                     .ok_or_else(|| error::FwdTableError::UnknownUnderlayNeighborId(*next_hop))?;
-                let _ = self
-                    .interface_id_table
-                    .insert(*next_hop, neighbor.interface_id);
                 self.netlink
                     .replace_key_neighbor_route(&subnet, &neighbor)
                     .await?;
