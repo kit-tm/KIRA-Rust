@@ -29,10 +29,7 @@ use kira_r2kad::domain::{
     ProtocolMessage,
     UnderlayNeighborDestination,
     UnderlayNeighborUpdate,
-    protocol_event::{
-        DroppedPacket,
-        NorthboundRequest,
-    },
+    protocol_event::DroppedPacket,
 };
 pub use kira_r2kad::{
     Input,
@@ -45,6 +42,10 @@ use tokio::sync::mpsc::{
 };
 use tracing::Span;
 
+use super::northbound::{
+    NorthboundRequest,
+    Subscriptions,
+};
 use crate::io::receiver::ReceivedMessage;
 
 /// [Receiver] of [ProtocolMessages](ProtocolMessage) with the source
@@ -62,7 +63,8 @@ pub type MessageReceiver = Receiver<ReceivedMessage>;
 pub type UnderlayReceiver = Receiver<UnderlayNeighborUpdate>;
 /// [Receiver] of [NorthboundRequests](NorthboundRequest) of overlay applications.
 ///
-/// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::Northbound] events.
+/// Queries are answered by the methods of [R2Kad](kira_r2kad::R2Kad), subscriptions become
+/// [Input::Subscribe] events.
 pub type NorthboundReceiver = Receiver<NorthboundRequest>;
 
 /// [Receiver] of the data packets the forwarding tier dropped because of an unknown PathIP.
@@ -99,26 +101,31 @@ pub struct R2KadOutputChannels {
     pub forwarding: Option<ForwardingSender>,
 }
 
-/// Aggregates all [input channels](R2KadInputChannels) into one [InputSender].
-///
-/// The [InputSender] can then be used to drive the progress of the routing protocol.
-/// Returns the input with the time it was received: for protocol messages the time the
-/// socket received them, otherwise now.
+/// What [input_fan_in] received.
+#[derive(Debug)]
+pub(super) enum Received {
+    /// An [Input] with the time it was received: for protocol messages the time the socket
+    /// received them, otherwise now.
+    Input(Input, Instant),
+    /// A request of an overlay application.
+    Northbound(NorthboundRequest),
+}
+
+/// Aggregates all [input channels](R2KadInputChannels) into one stream of [Received] events,
+/// which drive the progress of the routing protocol.
 // TRACE: a span for every input
 #[tracing::instrument(level = tracing::Level::TRACE, target = "kira", skip_all)]
-pub(super) async fn input_fan_in(
-    input_channels: &mut R2KadInputChannels,
-) -> Option<(Input, Instant)> {
+pub(super) async fn input_fan_in(input_channels: &mut R2KadInputChannels) -> Option<Received> {
     let input = tokio::select! {
         biased; // poll in order
         Some(underlay_update) = input_channels.underlay.recv() => {
             Input::UnderlayUpdate(underlay_update)
         }
         Some((msg, ulnid, received_at)) = input_channels.protocol_input.recv() => {
-            return Some((Input::Message(msg, ulnid), received_at));
+            return Some(Received::Input(Input::Message(msg, ulnid), received_at));
         }
         Some(request) = recv_optional(&mut input_channels.northbound) => {
-            Input::Northbound(request)
+            return Some(Received::Northbound(request));
         }
         Some(dropped) = recv_optional(&mut input_channels.dropped_packets) => {
             Input::DroppedPacket(dropped)
@@ -126,7 +133,7 @@ pub(super) async fn input_fan_in(
         else => return None,
     };
 
-    Some((input, Instant::now()))
+    Some(Received::Input(input, Instant::now()))
 }
 
 /// Receives from the optional [Receiver]: [None] (disabling the branch of the
@@ -146,6 +153,7 @@ async fn recv_optional<T>(receiver: &mut Option<Receiver<T>>) -> Option<T> {
 pub(super) async fn output_fan_out(
     output: Output,
     output_channels: &mut R2KadOutputChannels,
+    subscriptions: &mut Subscriptions,
 ) -> Option<()> {
     let kira_span = Span::current();
     match output {
@@ -171,6 +179,7 @@ pub(super) async fn output_fan_out(
                 return None;
             }
         }
+        kira_r2kad::Output::Notification { id, event } => subscriptions.notify(id, event),
     }
     Some(())
 }

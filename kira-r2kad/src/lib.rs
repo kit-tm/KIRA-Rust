@@ -11,7 +11,8 @@
 //! # Where is the I/O?
 //!
 //! The protocol implementation employs the [sans I/O](https://sans-io.readthedocs.io/) design principles.
-//! Therefore in this crate there is no I/O implementation present.
+//! Therefore in this crate there is no I/O implementation present, and neither an async
+//! runtime nor a clock: the driver provides inputs, the time and handles the outputs.
 //! Additionally it does not include any (de)serialization of protocol messages.
 //! If you enable the feature flag **`serde`** we provide generic (de)serialization support.
 //!

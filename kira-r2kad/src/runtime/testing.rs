@@ -18,6 +18,10 @@ use crate::{
         BroadcastableUseCaseEvent,
         TimerId,
         UseCaseEvent,
+        northbound::{
+            MonitorEvent,
+            SubscriptionId,
+        },
     },
 };
 
@@ -148,6 +152,12 @@ impl UseCaseRuntime for TestingUseCaseRuntime {
 
     fn broadcast_event<B: Into<BroadcastableUseCaseEvent>>(&self, event: B) {
         self.broadcast.borrow_mut().push(event.into().into());
+    }
+
+    fn notify(&self, id: SubscriptionId, event: MonitorEvent) {
+        self.output
+            .borrow_mut()
+            .push(Output::Notification { id, event });
     }
 
     fn timer_remaining_duration(&self, timer: &TimerId) -> Option<Duration> {

@@ -9,6 +9,7 @@
 //! For further information see the module documentation of [channels].
 
 pub mod channels;
+pub mod northbound;
 
 use std::{
     collections::HashMap,
@@ -22,6 +23,7 @@ use std::{
 use channels::{
     R2KadInputChannels,
     R2KadOutputChannels,
+    Received,
 };
 use futures::StreamExt;
 pub use kira_forwarding::AsyncForwardingTables;
@@ -36,6 +38,7 @@ use kira_forwarding::{
 };
 pub use kira_r2kad::r2kad::R2Kad;
 use kira_r2kad::{
+    Input,
     context::UseCaseContext,
     domain::{
         InsertionStrategy,
@@ -46,10 +49,16 @@ use kira_r2kad::{
         UnderlayNeighborId,
         VicinityGraph,
     },
+    r2kad::Result,
     runtime::{
         R2KadRuntime,
         UseCaseRuntime,
     },
+    use_cases::northbound::Subscription,
+};
+use northbound::{
+    NorthboundRequest,
+    Subscriptions,
 };
 use tokio::{
     sync::mpsc,
@@ -114,6 +123,7 @@ pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
 
     rx_channels: R2KadInputChannels,
     tx_channels: R2KadOutputChannels,
+    subscriptions: Subscriptions,
 }
 
 impl<C, const BUCKET_SIZE: usize, FT, FTE> Kira<C, BUCKET_SIZE, FT>
@@ -269,6 +279,7 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
             _forwarding_tables: Default::default(),
             rx_channels,
             tx_channels,
+            subscriptions: Subscriptions::default(),
         }
     }
 }
@@ -291,6 +302,7 @@ where
             ref mut r2kad,
             ref mut rx_channels,
             ref mut tx_channels,
+            ref mut subscriptions,
             ..
         } = self;
 
@@ -313,7 +325,7 @@ where
             async {
                 while let Some(output) = r2kad.poll_output() {
                     let output_processing = debug_span!(target: "kira", "process_output", ?output);
-                    if channels::output_fan_out(output, tx_channels)
+                    if channels::output_fan_out(output, tx_channels, subscriptions)
                         .instrument(output_processing)
                         .await
                         .is_none()
@@ -326,6 +338,13 @@ where
             .instrument(collect_output)
             .await;
 
+            for id in subscriptions.take_gone() {
+                if let Err(e) = r2kad.handle_input(Input::Unsubscribe(id), Instant::now()) {
+                    tracing::error!(target: "kira", error=%e, "Error on ending subscription {id}");
+                    return;
+                }
+            }
+
             yield_now().await;
 
             // handle the rare case that the protocol instance does not utilize a single timer
@@ -334,17 +353,16 @@ where
                 log::trace!(target: "kira", "Waiting for new input events");
 
                 // only process Input events then
-                let Some((input, received_at)) = channels::input_fan_in(rx_channels).await else {
+                let Some(received) = channels::input_fan_in(rx_channels).await else {
                     log::info!(target: "kira", "Fan in channel closed and no timers left");
                     return;
                 };
-                *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?input);
+                *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?received);
                 let span = span.lock().unwrap();
                 let _process_input = span.enter();
 
-                let now = Instant::now();
-                if let Err(e) = r2kad.handle_received(input, received_at, now) {
-                    log::error!(target: "kira", "Error handle_timeout: {e}");
+                if let Err(e) = Self::process(r2kad, subscriptions, received) {
+                    log::error!(target: "kira", "Error on handle_input: {e}");
                     return;
                 }
 
@@ -356,13 +374,12 @@ where
             tokio::select! {
                 biased; // poll in order since we check timers on handling input regardlessly
 
-                Some((input, received_at)) = channels::input_fan_in(rx_channels) => {
-                    *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?input);
+                Some(received) = channels::input_fan_in(rx_channels) => {
+                    *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?received);
                     let span = span.lock().unwrap();
                     let _process_input = span.enter();
 
-                    let now = Instant::now();
-                    if let Err(e) = r2kad.handle_received(input, received_at, now) {
+                    if let Err(e) = Self::process(r2kad, subscriptions, received) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_input");
                         return;
                     }
@@ -381,5 +398,59 @@ where
                 // no else required because timer MUST complete
             }
         }
+    }
+
+    /// Handles what [input_fan_in](channels::input_fan_in) received.
+    fn process(
+        r2kad: &mut R2Kad<C, BUCKET_SIZE>,
+        subscriptions: &mut Subscriptions,
+        received: Received,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let request = match received {
+            Received::Input(input, received_at) => {
+                return r2kad.handle_received(input, received_at, now);
+            }
+            Received::Northbound(request) => request,
+        };
+        // queries are answered from the state as of the last timeout
+        r2kad.handle_timeout(now)?;
+        // the requester may have given up waiting
+        match request {
+            NorthboundRequest::NodeId(responder) => {
+                let _ = responder.send(r2kad.node_id());
+            }
+            NorthboundRequest::Closest { key, n, responder } => {
+                let _ = responder.send(r2kad.closest(&key, n));
+            }
+            NorthboundRequest::NextHop { key, responder } => {
+                let _ = responder.send(r2kad.next_hop(&key));
+            }
+            NorthboundRequest::Contact { id, responder } => {
+                let _ = responder.send(r2kad.contact(&id));
+            }
+            NorthboundRequest::RoutingTable(responder) => {
+                let _ = responder.send(r2kad.routing_table());
+            }
+            NorthboundRequest::UnderlayNeighborTable(responder) => {
+                let _ = responder.send(r2kad.underlay_neighbor_table());
+            }
+            NorthboundRequest::VicinityGraph(responder) => {
+                let _ = responder.send(r2kad.vicinity_graph());
+            }
+            NorthboundRequest::KeyRoute { key, responder } => {
+                let _ = responder.send(r2kad.key_route(&key));
+            }
+            NorthboundRequest::MonitorRoutingTable {
+                initial,
+                selection,
+                subscriber,
+            } => {
+                let id = subscriptions.subscribe(subscriber);
+                let subscription = Subscription::MonitorRoutingTable { initial, selection };
+                r2kad.handle_input(Input::Subscribe(id, subscription), now)?;
+            }
+        }
+        Ok(())
     }
 }

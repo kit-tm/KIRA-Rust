@@ -4,6 +4,11 @@
 //! Similar to the northbound interface of an SDN controller, it exposes the
 //! routing state and routing decisions of R²/KAD to the layer above, without
 //! letting applications modify them.
+//!
+//! Queries are answered by the methods of [R2Kad](crate::R2Kad), e.g.
+//! [closest](crate::R2Kad::closest), from the state as of the last input or timeout.
+//! Changes of the routing state are notified to [subscriptions](Subscription) by
+//! [Output::Notification](crate::Output::Notification)s.
 
 use std::{
     collections::HashMap,
@@ -13,10 +18,7 @@ use std::{
     ops::Deref,
 };
 
-use tokio::sync::mpsc::{
-    UnboundedSender,
-    error::SendError,
-};
+use derive_more::Display;
 
 use crate::{
     domain::{
@@ -28,10 +30,8 @@ use crate::{
         UnderlayNeighborId,
         VicinityGraph,
         northbound::{
-            KeyRouteView,
             RoutingTableView,
             UnderlayNeighborTableView,
-            VicinityGraphView,
         },
     },
     use_cases::{
@@ -41,15 +41,10 @@ use crate::{
         UseCase,
         UseCaseContext,
         UseCaseEvent,
+        UseCaseRuntime,
         VicinityEvent,
     },
 };
-
-/// Callback channel used to answer a [NorthboundRequest].
-///
-/// An unbounded [mpsc](tokio::sync::mpsc) channel is used (instead of a oneshot channel)
-/// since [UseCaseEvent]s have to be [Clone].
-pub type Responder<T> = UnboundedSender<T>;
 
 /// An overlay contact as seen by an overlay application.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +73,7 @@ impl From<&Contact> for OverlayContact {
     }
 }
 
-/// Result of a [next hop](NorthboundRequest::NextHop) query.
+/// Result of a [next hop](crate::R2Kad::next_hop) query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextHop {
     /// This node is closest to the key and therefore the root.
@@ -131,7 +126,7 @@ impl OverlayContactEvent {
     }
 }
 
-/// What a subscriber of [MonitorRoutingTable](NorthboundRequest::MonitorRoutingTable) is
+/// What a subscriber of [MonitorRoutingTable](Subscription::MonitorRoutingTable) is
 /// notified about.
 ///
 /// Overlay applications like the DHT only need [contacts](Self::contacts): they don't have to
@@ -163,7 +158,7 @@ impl MonitorSelection {
     };
 }
 
-/// A notification of [MonitorRoutingTable](NorthboundRequest::MonitorRoutingTable).
+/// A notification of [MonitorRoutingTable](Subscription::MonitorRoutingTable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorEvent {
     /// A contact changed ([MonitorSelection::contacts]).
@@ -183,122 +178,83 @@ pub enum MonitorEvent {
     UnderlayNeighborTable(UnderlayNeighborTableView),
 }
 
-/// Requests of overlay applications to KIRA.
-#[derive(Debug, Clone)]
-pub enum NorthboundRequest {
-    /// The [NodeId] of this node.
-    NodeId(Responder<NodeId>),
-    /// Up to `n` valid contacts strictly ordered by XOR distance to `key`.
+/// Identifies a [Subscription] until it is ended by [Input::Unsubscribe](crate::Input::Unsubscribe).
+///
+/// Chosen by the driver: unique among its subscriptions that weren't ended yet.
+#[derive(Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriptionId(pub u64);
+
+/// Subscriptions of overlay applications to KIRA.
+///
+/// Notified by [Output::Notification](crate::Output::Notification)s with the
+/// [SubscriptionId] given by [Input::Subscribe](crate::Input::Subscribe) until it is ended by
+/// [Input::Unsubscribe](crate::Input::Unsubscribe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subscription {
+    /// Changes of the routing state given by `selection`.
     ///
-    /// This node itself is never part of the result.
-    Closest {
-        key: NodeId,
-        n: usize,
-        responder: Responder<Vec<OverlayContact>>,
-    },
-    /// The next overlay hop towards `key` as chosen by R²/KAD's routing.
-    NextHop {
-        key: NodeId,
-        responder: Responder<NextHop>,
-    },
-    /// The contact with the given [NodeId] if it is known.
-    Contact {
-        id: NodeId,
-        responder: Responder<Option<OverlayContact>>,
-    },
-    /// Subscribe to the changes of the routing state given by `selection`.
-    ///
-    /// If `initial` is set, the current state is sent first (see [MonitorEvent]).
-    /// The subscription ends as soon as the receiver is dropped.
+    /// If `initial` is set, the current state is notified first (see [MonitorEvent]).
     MonitorRoutingTable {
         initial: bool,
         selection: MonitorSelection,
-        subscriber: UnboundedSender<MonitorEvent>,
-    },
-    /// The routing table of this node with its buckets, e.g. for diagnostics.
-    RoutingTable(Responder<RoutingTableView>),
-    /// The underlay neighbor table of this node, e.g. for diagnostics.
-    UnderlayNeighborTable(Responder<UnderlayNeighborTableView>),
-    /// The vicinity graph of this node, e.g. for diagnostics.
-    VicinityGraph(Responder<VicinityGraphView>),
-    /// Where the forwarding tier routes packets to the KeyIP of `key` (key-based routing).
-    ///
-    /// Answered by [DeriveFwdTableEntries](super::derive_fwd_table_entries::DeriveFwdTableEntries),
-    /// which derives the key routes.
-    KeyRoute {
-        key: NodeId,
-        responder: Responder<KeyRouteView>,
     },
 }
 
-impl PartialEq for NorthboundRequest {
-    fn eq(&self, other: &Self) -> bool {
-        use NorthboundRequest::*;
-        match (self, other) {
-            (NodeId(a), NodeId(b)) => a.same_channel(b),
-            (RoutingTable(a), RoutingTable(b)) => a.same_channel(b),
-            (UnderlayNeighborTable(a), UnderlayNeighborTable(b)) => a.same_channel(b),
-            (VicinityGraph(a), VicinityGraph(b)) => a.same_channel(b),
-            (
-                KeyRoute {
-                    key: ka,
-                    responder: a,
-                },
-                KeyRoute {
-                    key: kb,
-                    responder: b,
-                },
-            ) => ka == kb && a.same_channel(b),
-            (
-                Closest {
-                    key: ka,
-                    n: na,
-                    responder: a,
-                },
-                Closest {
-                    key: kb,
-                    n: nb,
-                    responder: b,
-                },
-            ) => ka == kb && na == nb && a.same_channel(b),
-            (
-                NextHop {
-                    key: ka,
-                    responder: a,
-                },
-                NextHop {
-                    key: kb,
-                    responder: b,
-                },
-            ) => ka == kb && a.same_channel(b),
-            (
-                Contact {
-                    id: ia,
-                    responder: a,
-                },
-                Contact {
-                    id: ib,
-                    responder: b,
-                },
-            ) => ia == ib && a.same_channel(b),
-            (
-                MonitorRoutingTable {
-                    initial: ia,
-                    selection: sa,
-                    subscriber: a,
-                },
-                MonitorRoutingTable {
-                    initial: ib,
-                    selection: sb,
-                    subscriber: b,
-                },
-            ) => ia == ib && sa == sb && a.same_channel(b),
-            _ => false,
-        }
+/// Up to `n` valid contacts strictly ordered by XOR distance to `key`.
+///
+/// This node itself is never part of the result.
+pub(crate) fn closest<C, const BUCKET_SIZE: usize>(
+    context: &C,
+    key: &NodeId,
+    n: usize,
+) -> Vec<OverlayContact>
+where
+    C: UseCaseContext,
+    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+{
+    let routing_table = context.routing_table();
+
+    // `n` is chosen by the overlay application:
+    // never return (or allocate for) more contacts than there are,
+    // as the routing table preallocates `n` entries.
+    let n = n.min(routing_table.len());
+    routing_table
+        .closest(key, n)
+        .into_iter()
+        .map(|(_, c)| OverlayContact::from(&c))
+        .collect()
+}
+
+/// The next overlay hop towards `key` as chosen by R²/KAD's routing.
+pub(crate) fn next_hop<C, const BUCKET_SIZE: usize>(context: &C, key: &NodeId) -> NextHop
+where
+    C: UseCaseContext,
+    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+{
+    match context.routing_table().next_hop(key) {
+        Some(contact) => NextHop::Contact((&contact).into()),
+        None => NextHop::Local,
     }
 }
 
-/// Use case serving the [northbound interface](self) to overlay applications.
+/// The contact with the given [NodeId] if it is known.
+pub(crate) fn contact<C, const BUCKET_SIZE: usize>(
+    context: &C,
+    id: &NodeId,
+) -> Option<OverlayContact>
+where
+    C: UseCaseContext,
+    for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
+{
+    context
+        .routing_table()
+        .contact(id)
+        .map(OverlayContact::from)
+}
+
+/// Use case serving the [subscriptions](Subscription) of overlay applications.
+///
+/// Notifies the subscribers by [Output::Notification](crate::Output::Notification)s.
 #[derive(Debug)]
 pub struct NorthboundInterface<C, const BUCKET_SIZE: usize> {
     _c: PhantomData<C>,
@@ -308,11 +264,11 @@ pub struct NorthboundInterface<C, const BUCKET_SIZE: usize> {
     underlay: Option<UnderlayNeighborTableView>,
 }
 
-/// A subscriber of [MonitorRoutingTable](NorthboundRequest::MonitorRoutingTable).
+/// A subscriber of [MonitorRoutingTable](Subscription::MonitorRoutingTable).
 #[derive(Debug)]
 struct Subscriber {
+    id: SubscriptionId,
     selection: MonitorSelection,
-    sender: UnboundedSender<MonitorEvent>,
 }
 
 impl<C, const BUCKET_SIZE: usize> NorthboundInterface<C, BUCKET_SIZE> {
@@ -321,21 +277,8 @@ impl<C, const BUCKET_SIZE: usize> NorthboundInterface<C, BUCKET_SIZE> {
         self.subscribers.len()
     }
 
-    /// Sends the event built by `event` to the subscribers that selected it, and drops the
-    /// subscribers that are gone.
-    fn notify(
-        &mut self,
-        selected: impl Fn(&MonitorSelection) -> bool,
-        event: impl FnOnce() -> MonitorEvent,
-    ) {
-        if !self.subscribers.iter().any(|s| selected(&s.selection)) {
-            return;
-        }
-        let event = event();
-        log::trace!(target: "northbound", "Notify subscribers: {event:?}");
-        self.subscribers.retain(|subscriber| {
-            !selected(&subscriber.selection) || subscriber.sender.send(event.clone()).is_ok()
-        });
+    fn unsubscribe(&mut self, id: SubscriptionId) {
+        self.subscribers.retain(|subscriber| subscriber.id != id);
     }
 }
 
@@ -353,104 +296,55 @@ impl<C, const BUCKET_SIZE: usize> Default for NorthboundInterface<C, BUCKET_SIZE
 impl<C, const BUCKET_SIZE: usize> NorthboundInterface<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
+    C::Runtime: UseCaseRuntime,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
     C::VicinityGraph: VicinityGraph,
 {
-    /// Valid contacts strictly ordered by XOR distance to `key`.
-    fn closest(&self, context: &C, key: &NodeId, n: usize) -> Vec<OverlayContact> {
-        let routing_table = context.routing_table();
-
-        // `n` is chosen by the overlay application:
-        // never return (or allocate for) more contacts than there are,
-        // as the routing table preallocates `n` entries.
-        let n = n.min(routing_table.len());
-        routing_table
-            .closest(key, n)
-            .into_iter()
-            .map(|(_, c)| OverlayContact::from(&c))
-            .collect()
-    }
-
-    fn next_hop(&self, context: &C, key: &NodeId) -> NextHop {
-        match context.routing_table().next_hop(key) {
-            Some(contact) => NextHop::Contact((&contact).into()),
-            None => NextHop::Local,
+    /// Notifies the event built by `event` to the subscribers that selected it.
+    fn notify(
+        &self,
+        context: &C,
+        selected: impl Fn(&MonitorSelection) -> bool,
+        event: impl FnOnce() -> MonitorEvent,
+    ) {
+        if !self.subscribers.iter().any(|s| selected(&s.selection)) {
+            return;
+        }
+        let event = event();
+        log::trace!(target: "northbound", "Notify subscribers: {event:?}");
+        for subscriber in self.subscribers.iter().filter(|s| selected(&s.selection)) {
+            context.runtime().notify(subscriber.id, event.clone());
         }
     }
 
-    fn handle_request(&mut self, context: &C, request: NorthboundRequest) {
-        // A failing responder means the requester is gone; nothing to do then.
-        match request {
-            NorthboundRequest::NodeId(responder) => {
-                let _ = responder.send(*context.root_id());
-            }
-            NorthboundRequest::Closest { key, n, responder } => {
-                let _ = responder.send(self.closest(context, &key, n));
-            }
-            NorthboundRequest::NextHop { key, responder } => {
-                let _ = responder.send(self.next_hop(context, &key));
-            }
-            NorthboundRequest::Contact { id, responder } => {
-                let contact = context
-                    .routing_table()
-                    .contact(&id)
-                    .map(OverlayContact::from);
-                let _ = responder.send(contact);
-            }
-            NorthboundRequest::MonitorRoutingTable {
-                initial,
-                selection,
-                subscriber,
-            } => {
-                if initial && self.initial(context, selection, &subscriber).is_err() {
-                    return;
-                }
-                self.subscribers.push(Subscriber {
-                    selection,
-                    sender: subscriber,
-                });
-            }
-            NorthboundRequest::RoutingTable(responder) => {
-                let view = super::views::routing_table_view::<_, BUCKET_SIZE>(
-                    *context.root_id(),
-                    &*context.routing_table(),
-                );
-                let _ = responder.send(view);
-            }
-            NorthboundRequest::UnderlayNeighborTable(responder) => {
-                let view = super::views::underlay_neighbor_table_view(&*context.uln_table());
-                let _ = responder.send(view);
-            }
-            NorthboundRequest::VicinityGraph(responder) => {
-                let view = super::views::vicinity_graph_view(
-                    *context.root_id(),
-                    &*context.vicinity_graph(),
-                );
-                let _ = responder.send(view);
-            }
-            // answered by DeriveFwdTableEntries
-            NorthboundRequest::KeyRoute { .. } => {}
+    fn subscribe(&mut self, context: &C, id: SubscriptionId, subscription: Subscription) {
+        let Subscription::MonitorRoutingTable { initial, selection } = subscription;
+        debug_assert!(
+            self.subscribers.iter().all(|s| s.id != id),
+            "the driver should choose unique subscription ids"
+        );
+        // the driver reused the id: the new subscription replaces the old one
+        self.unsubscribe(id);
+        if initial {
+            self.initial(context, id, selection);
         }
+        self.subscribers.push(Subscriber { id, selection });
     }
 
-    /// Sends the current state selected by `selection` to a new subscriber.
+    /// Notifies the current state selected by `selection` to a new subscriber.
     ///
     /// Without [buckets](MonitorSelection::buckets), the routing table is a flat list of the
     /// valid contacts, so that applications don't have to reason about buckets.
-    fn initial(
-        &mut self,
-        context: &C,
-        selection: MonitorSelection,
-        subscriber: &UnboundedSender<MonitorEvent>,
-    ) -> Result<(), SendError<MonitorEvent>> {
+    fn initial(&mut self, context: &C, id: SubscriptionId, selection: MonitorSelection) {
+        let runtime = context.runtime();
         if selection.buckets {
             let view = super::views::routing_table_view::<_, BUCKET_SIZE>(
                 *context.root_id(),
                 &*context.routing_table(),
             );
-            subscriber.send(MonitorEvent::RoutingTable(view))?;
+            runtime.notify(id, MonitorEvent::RoutingTable(view));
         } else if selection.contacts {
             let routing_table = context.routing_table();
             let snapshot = routing_table
@@ -458,7 +352,7 @@ where
                 .filter(|contact| contact.is_valid())
                 .map(|contact| MonitorEvent::Contact(OverlayContactEvent::Valid(contact.into())));
             for event in snapshot {
-                subscriber.send(event)?;
+                runtime.notify(id, event);
             }
         }
         if selection.underlay {
@@ -467,9 +361,8 @@ where
             if !self.subscribers.iter().any(|s| s.selection.underlay) {
                 self.underlay = Some(view.clone());
             }
-            subscriber.send(MonitorEvent::UnderlayNeighborTable(view))?;
+            runtime.notify(id, MonitorEvent::UnderlayNeighborTable(view));
         }
-        Ok(())
     }
 
     fn underlay_view(&self, context: &C) -> UnderlayNeighborTableView {
@@ -477,9 +370,9 @@ where
     }
 
     /// Notifies the subscribers about a change of the routing table.
-    fn contact_changed(&mut self, context: &C, event: &ContactEvent) {
+    fn contact_changed(&self, context: &C, event: &ContactEvent) {
         if let Some(event) = OverlayContactEvent::from_contact_event(event) {
-            self.notify(|s| s.contacts, || MonitorEvent::Contact(event));
+            self.notify(context, |s| s.contacts, || MonitorEvent::Contact(event));
         }
         if !self.subscribers.iter().any(|s| s.selection.buckets) {
             return;
@@ -502,7 +395,7 @@ where
             ContactEvent::Proposed(_) => vec![],
         };
         for index in buckets {
-            self.notify(|s| s.buckets, || MonitorEvent::Bucket(index));
+            self.notify(context, |s| s.buckets, || MonitorEvent::Bucket(index));
         }
     }
 
@@ -516,13 +409,18 @@ where
             return;
         }
         self.underlay = Some(view.clone());
-        self.notify(|s| s.underlay, || MonitorEvent::UnderlayNeighborTable(view));
+        self.notify(
+            context,
+            |s| s.underlay,
+            || MonitorEvent::UnderlayNeighborTable(view),
+        );
     }
 }
 
 impl<C, const BUCKET_SIZE: usize> EventHandler for NorthboundInterface<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
+    C::Runtime: UseCaseRuntime,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
@@ -535,7 +433,8 @@ where
     #[tracing::instrument(target = "northbound", name = "northbound", skip_all)]
     fn handle_event(&mut self, context: &C, event: UseCaseEvent) -> Result<(), Self::Error> {
         match event {
-            UseCaseEvent::Northbound(request) => self.handle_request(context, request),
+            UseCaseEvent::Subscribe(id, subscription) => self.subscribe(context, id, subscription),
+            UseCaseEvent::Unsubscribe(id) => self.unsubscribe(id),
             UseCaseEvent::Contact(event) => self.contact_changed(context, &event),
             // tentative underlay neighbors are added on messages, the others change the
             // state sequence number
@@ -551,6 +450,7 @@ where
 impl<C, const BUCKET_SIZE: usize> UseCase for NorthboundInterface<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
+    C::Runtime: UseCaseRuntime,
     for<'a> C::RoutingTable: RoutingTable<'a, BUCKET_SIZE>,
     C::UnderlayNeighborTable:
         ULNTable + Deref<Target = HashMap<NodeId, (UnderlayNeighborId, ULNState)>>,
@@ -569,10 +469,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc::unbounded_channel;
-
     use super::*;
     use crate::{
+        Output,
         context::{
             ContextConfig,
             SyncContext,
@@ -591,6 +490,7 @@ mod tests {
             vicinity::vicinity_graph::PetVicinityGraph,
         },
         runtime::testing::TestingUseCaseRuntime,
+        use_cases::views,
     };
 
     type TestContext = SyncContext<
@@ -602,6 +502,9 @@ mod tests {
     >;
 
     const ROOT: u8 = 0x10;
+    const CONTACTS: SubscriptionId = SubscriptionId(1);
+    const BUCKETS: SubscriptionId = SubscriptionId(2);
+    const UNDERLAY: SubscriptionId = SubscriptionId(3);
 
     fn contact(path: &[u8]) -> Contact {
         let path = Path::try_from(
@@ -629,27 +532,6 @@ mod tests {
         })
     }
 
-    fn request<T>(
-        use_case: &mut NorthboundInterface<TestContext, 20>,
-        context: &TestContext,
-        build: impl FnOnce(Responder<T>) -> NorthboundRequest,
-    ) -> T {
-        let (tx, mut rx) = unbounded_channel();
-        use_case
-            .handle_event(context, UseCaseEvent::Northbound(build(tx)))
-            .unwrap();
-        rx.try_recv().expect("request should be answered")
-    }
-
-    #[test]
-    fn node_id() {
-        let _clock = crate::tests::TestClock::new();
-        let context = context([]);
-        let mut use_case = NorthboundInterface::default();
-        let id = request(&mut use_case, &context, NorthboundRequest::NodeId);
-        assert_eq!(id, NodeId::with_lsb(ROOT));
-    }
-
     #[test]
     fn closest_is_strictly_xor_ordered_and_valid_only() {
         let _clock = crate::tests::TestClock::new();
@@ -662,16 +544,8 @@ mod tests {
             contact(&[0x01, 0x0f]),
             contact(&[0x01, 0x08]),
         ]);
-        let mut use_case = NorthboundInterface::default();
 
-        let key = NodeId::with_lsb(0x07);
-        let closest = request(&mut use_case, &context, |responder| {
-            NorthboundRequest::Closest {
-                key,
-                n: 3,
-                responder,
-            }
-        });
+        let closest = closest::<_, 20>(&context, &NodeId::with_lsb(0x07), 3);
         let ids: Vec<_> = closest.iter().map(|c| c.id).collect();
         // XOR distances to 0x07: 0x01 -> 6, 0x02 -> 5, 0x08 -> 15, 0x0f -> 8
         assert_eq!(
@@ -687,30 +561,18 @@ mod tests {
             closest[2].path,
             vec![NodeId::with_lsb(0x01), NodeId::with_lsb(0x0f)]
         );
-        assert_eq!(closest[0].id, NodeId::with_lsb(0x02));
     }
 
     #[test]
     fn next_hop() {
         let _clock = crate::tests::TestClock::new();
         let context = context([contact(&[0x01]), contact(&[0x01, 0x30])]);
-        let mut use_case = NorthboundInterface::default();
 
         // root (0x10) is closest to itself
-        let local = request(&mut use_case, &context, |responder| {
-            NorthboundRequest::NextHop {
-                key: NodeId::with_lsb(0x11),
-                responder,
-            }
-        });
+        let local = super::next_hop::<_, 20>(&context, &NodeId::with_lsb(0x11));
         assert_eq!(local, NextHop::Local);
 
-        let remote = request(&mut use_case, &context, |responder| {
-            NorthboundRequest::NextHop {
-                key: NodeId::with_lsb(0x31),
-                responder,
-            }
-        });
+        let remote = super::next_hop::<_, 20>(&context, &NodeId::with_lsb(0x31));
         let NextHop::Contact(remote) = remote else {
             panic!("expected next hop contact, got {remote:?}");
         };
@@ -721,23 +583,62 @@ mod tests {
     fn contact_lookup() {
         let _clock = crate::tests::TestClock::new();
         let context = context([contact(&[0x01])]);
-        let mut use_case = NorthboundInterface::default();
 
-        let known = request(&mut use_case, &context, |responder| {
-            NorthboundRequest::Contact {
-                id: NodeId::with_lsb(0x01),
-                responder,
-            }
-        });
+        let known = super::contact::<_, 20>(&context, &NodeId::with_lsb(0x01));
         assert_eq!(known.map(|c| c.id), Some(NodeId::with_lsb(0x01)));
 
-        let unknown = request(&mut use_case, &context, |responder| {
-            NorthboundRequest::Contact {
-                id: NodeId::with_lsb(0x02),
-                responder,
-            }
-        });
+        let unknown = super::contact::<_, 20>(&context, &NodeId::with_lsb(0x02));
         assert_eq!(unknown, None);
+    }
+
+    /// Subscribes `id` to the routing state selected by `selection`.
+    fn subscribe(
+        use_case: &mut NorthboundInterface<TestContext, 20>,
+        context: &TestContext,
+        id: SubscriptionId,
+        selection: MonitorSelection,
+    ) {
+        let subscription = Subscription::MonitorRoutingTable {
+            initial: true,
+            selection,
+        };
+        use_case
+            .handle_event(context, UseCaseEvent::Subscribe(id, subscription))
+            .unwrap();
+    }
+
+    /// The notifications since the last call.
+    fn notifications(context: &TestContext) -> Vec<(SubscriptionId, MonitorEvent)> {
+        context
+            .runtime()
+            .output()
+            .map(|output| match output {
+                Output::Notification { id, event } => (id, event),
+                other => panic!("expected only notifications, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The events notified to `id`.
+    fn of(
+        notifications: &[(SubscriptionId, MonitorEvent)],
+        id: SubscriptionId,
+    ) -> Vec<MonitorEvent> {
+        notifications
+            .iter()
+            .filter(|(subscription, _)| *subscription == id)
+            .map(|(_, event)| event.clone())
+            .collect()
+    }
+
+    fn fire(
+        use_case: &mut NorthboundInterface<TestContext, 20>,
+        context: &TestContext,
+        event: ContactEvent,
+    ) {
+        use_case
+            .handle_event(context, UseCaseEvent::Contact(Box::new(event)))
+            .unwrap();
     }
 
     #[test]
@@ -747,130 +648,146 @@ mod tests {
         let context = context([neighbor.clone()]);
         let mut use_case = NorthboundInterface::default();
 
-        let (tx, mut rx) = unbounded_channel();
-        use_case
-            .handle_event(
-                &context,
-                UseCaseEvent::Northbound(NorthboundRequest::MonitorRoutingTable {
-                    initial: true,
-                    selection: MonitorSelection::CONTACTS,
-                    subscriber: tx,
-                }),
-            )
-            .unwrap();
-        // initial snapshot
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            MonitorEvent::Contact(OverlayContactEvent::Valid((&neighbor).into()))
+        subscribe(
+            &mut use_case,
+            &context,
+            CONTACTS,
+            MonitorSelection::CONTACTS,
         );
-        assert!(rx.try_recv().is_err());
-
-        let fire = |use_case: &mut NorthboundInterface<TestContext, 20>, event: ContactEvent| {
-            use_case
-                .handle_event(&context, UseCaseEvent::Contact(Box::new(event)))
-                .unwrap();
-        };
+        // initial snapshot
+        let valid =
+            |contact: &Contact| MonitorEvent::Contact(OverlayContactEvent::Valid(contact.into()));
+        assert_eq!(notifications(&context), [(CONTACTS, valid(&neighbor))]);
 
         // new valid contact
         let other = contact(&[0x01, 0x02]);
-        fire(&mut use_case, ContactEvent::New(other.clone()));
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            MonitorEvent::Contact(OverlayContactEvent::Valid((&other).into()))
-        );
+        fire(&mut use_case, &context, ContactEvent::New(other.clone()));
+        assert_eq!(notifications(&context), [(CONTACTS, valid(&other))]);
 
         // proposed contacts are not reported
-        fire(&mut use_case, ContactEvent::Proposed(other.clone()));
-        assert!(rx.try_recv().is_err());
+        fire(
+            &mut use_case,
+            &context,
+            ContactEvent::Proposed(other.clone()),
+        );
+        assert!(notifications(&context).is_empty());
 
         // valid -> invalid
         let mut invalid = other.clone();
         invalid.set_invalid(NotViaStateList::default());
         fire(
             &mut use_case,
+            &context,
             ContactEvent::Updated {
                 new: Box::new(invalid.clone()),
                 old: Box::new(other.clone()),
             },
         );
         assert_eq!(
-            rx.try_recv().unwrap(),
-            MonitorEvent::Contact(OverlayContactEvent::Invalid((&invalid).into()))
+            notifications(&context),
+            [(
+                CONTACTS,
+                MonitorEvent::Contact(OverlayContactEvent::Invalid((&invalid).into()))
+            )]
         );
 
         // invalid -> valid
         fire(
             &mut use_case,
+            &context,
             ContactEvent::Updated {
                 new: Box::new(other.clone()),
                 old: Box::new(invalid.clone()),
             },
         );
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            MonitorEvent::Contact(OverlayContactEvent::Valid((&other).into()))
-        );
+        assert_eq!(notifications(&context), [(CONTACTS, valid(&other))]);
 
         // valid -> valid (e.g. path change) is only a change of the buckets
         fire(
             &mut use_case,
+            &context,
             ContactEvent::Updated {
                 new: Box::new(other.clone()),
                 old: Box::new(other.clone()),
             },
         );
-        assert!(rx.try_recv().is_err());
+        assert!(notifications(&context).is_empty());
 
         // replaced
         let replacement = contact(&[0x01, 0x03]);
         fire(
             &mut use_case,
+            &context,
             ContactEvent::Updated {
                 new: Box::new(replacement.clone()),
                 old: Box::new(other.clone()),
             },
         );
         assert_eq!(
-            rx.try_recv().unwrap(),
-            MonitorEvent::Contact(OverlayContactEvent::Replaced {
-                old: (&other).into(),
-                new: (&replacement).into(),
-            })
+            notifications(&context),
+            [(
+                CONTACTS,
+                MonitorEvent::Contact(OverlayContactEvent::Replaced {
+                    old: (&other).into(),
+                    new: (&replacement).into(),
+                })
+            )]
         );
 
         // removed
-        fire(&mut use_case, ContactEvent::Removed(replacement.clone()));
+        fire(
+            &mut use_case,
+            &context,
+            ContactEvent::Removed(replacement.clone()),
+        );
         assert_eq!(
-            rx.try_recv().unwrap(),
-            MonitorEvent::Contact(OverlayContactEvent::Removed((&replacement).into()))
+            notifications(&context),
+            [(
+                CONTACTS,
+                MonitorEvent::Contact(OverlayContactEvent::Removed((&replacement).into()))
+            )]
         );
 
-        // subscription ends with dropped receiver
-        drop(rx);
-        fire(&mut use_case, ContactEvent::Removed(neighbor));
+        // no notifications after the subscription ended
+        use_case
+            .handle_event(&context, UseCaseEvent::Unsubscribe(CONTACTS))
+            .unwrap();
         assert_eq!(use_case.subscribers(), 0);
+        fire(&mut use_case, &context, ContactEvent::Removed(neighbor));
+        assert!(notifications(&context).is_empty());
     }
 
-    /// Subscribes to the routing state selected by `selection`.
-    fn monitor(
-        use_case: &mut NorthboundInterface<TestContext, 20>,
-        context: &TestContext,
-        selection: MonitorSelection,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<MonitorEvent> {
-        let (subscriber, events) = unbounded_channel();
-        let request = NorthboundRequest::MonitorRoutingTable {
-            initial: true,
-            selection,
-            subscriber,
+    #[test]
+    fn unsubscribe_unknown_is_a_noop() {
+        let context = context([]);
+        let mut use_case = NorthboundInterface::default();
+        subscribe(
+            &mut use_case,
+            &context,
+            CONTACTS,
+            MonitorSelection::CONTACTS,
+        );
+
+        use_case
+            .handle_event(&context, UseCaseEvent::Unsubscribe(BUCKETS))
+            .unwrap();
+        assert_eq!(use_case.subscribers(), 1);
+    }
+
+    #[test]
+    fn subscription_without_initial_state() {
+        let _clock = crate::tests::TestClock::new();
+        let context = context([contact(&[0x01])]);
+        let mut use_case = NorthboundInterface::default();
+        let subscription = Subscription::MonitorRoutingTable {
+            initial: false,
+            selection: MonitorSelection::CONTACTS,
         };
         use_case
-            .handle_event(context, UseCaseEvent::Northbound(request))
+            .handle_event(&context, UseCaseEvent::Subscribe(CONTACTS, subscription))
             .unwrap();
-        events
-    }
-
-    fn drain(events: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorEvent>) -> Vec<MonitorEvent> {
-        std::iter::from_fn(|| events.try_recv().ok()).collect()
+        assert!(notifications(&context).is_empty());
+        assert_eq!(use_case.subscribers(), 1);
     }
 
     #[test]
@@ -879,10 +796,16 @@ mod tests {
         let neighbor = contact(&[0x01]);
         let context = context([neighbor.clone()]);
         let mut use_case = NorthboundInterface::default();
-        let mut contacts = monitor(&mut use_case, &context, MonitorSelection::CONTACTS);
-        let mut buckets = monitor(
+        subscribe(
             &mut use_case,
             &context,
+            CONTACTS,
+            MonitorSelection::CONTACTS,
+        );
+        subscribe(
+            &mut use_case,
+            &context,
+            BUCKETS,
             MonitorSelection {
                 buckets: true,
                 ..MonitorSelection::default()
@@ -890,21 +813,18 @@ mod tests {
         );
 
         // the routing table with its buckets instead of the flat list of contacts
-        let [MonitorEvent::RoutingTable(table)] = &drain(&mut buckets)[..] else {
+        let initial = notifications(&context);
+        let [MonitorEvent::RoutingTable(table)] = &of(&initial, BUCKETS)[..] else {
             panic!("expected the routing table");
         };
         assert_eq!(table.root, NodeId::with_lsb(ROOT));
-        assert_eq!(drain(&mut contacts).len(), 1);
+        assert_eq!(of(&initial, CONTACTS).len(), 1);
 
-        let fire = |use_case: &mut NorthboundInterface<TestContext, 20>, event: ContactEvent| {
-            use_case
-                .handle_event(&context, UseCaseEvent::Contact(Box::new(event)))
-                .unwrap();
-        };
         // a path change is a change of the bucket, not of the contact
         let detour = contact(&[0x02, 0x01]);
         fire(
             &mut use_case,
+            &context,
             ContactEvent::Updated {
                 new: Box::new(detour),
                 old: Box::new(neighbor.clone()),
@@ -913,28 +833,33 @@ mod tests {
         let index = context
             .routing_table()
             .get_bucket_index(&NodeId::with_lsb(1));
-        assert_eq!(drain(&mut buckets), [MonitorEvent::Bucket(index)]);
-        assert!(drain(&mut contacts).is_empty());
+        assert_eq!(
+            notifications(&context),
+            [(BUCKETS, MonitorEvent::Bucket(index))]
+        );
 
         // a split
-        fire(&mut use_case, ContactEvent::BucketUpdated(3));
-        fire(&mut use_case, ContactEvent::NewBucket(4));
+        fire(&mut use_case, &context, ContactEvent::BucketUpdated(3));
+        fire(&mut use_case, &context, ContactEvent::NewBucket(4));
         assert_eq!(
-            drain(&mut buckets),
-            [MonitorEvent::Bucket(3), MonitorEvent::Bucket(4)]
+            notifications(&context),
+            [
+                (BUCKETS, MonitorEvent::Bucket(3)),
+                (BUCKETS, MonitorEvent::Bucket(4))
+            ]
         );
-        assert!(drain(&mut contacts).is_empty());
 
         // only the contact subscriber learns about the new contact as such
         let other = contact(&[0x01, 0x02]);
-        fire(&mut use_case, ContactEvent::New(other.clone()));
+        fire(&mut use_case, &context, ContactEvent::New(other.clone()));
+        let changed = notifications(&context);
         assert_eq!(
-            drain(&mut contacts),
+            of(&changed, CONTACTS),
             [MonitorEvent::Contact(OverlayContactEvent::Valid(
                 (&other).into()
             ))]
         );
-        assert_eq!(drain(&mut buckets).len(), 1);
+        assert_eq!(of(&changed, BUCKETS).len(), 1);
     }
 
     #[test]
@@ -942,16 +867,24 @@ mod tests {
         let _clock = crate::tests::TestClock::new();
         let context = context([]);
         let mut use_case = NorthboundInterface::default();
-        let mut contacts = monitor(&mut use_case, &context, MonitorSelection::CONTACTS);
-        let mut underlay = monitor(
+        subscribe(
             &mut use_case,
             &context,
+            CONTACTS,
+            MonitorSelection::CONTACTS,
+        );
+        subscribe(
+            &mut use_case,
+            &context,
+            UNDERLAY,
             MonitorSelection {
                 underlay: true,
                 ..MonitorSelection::default()
             },
         );
-        let [MonitorEvent::UnderlayNeighborTable(initial)] = &drain(&mut underlay)[..] else {
+        let [(UNDERLAY, MonitorEvent::UnderlayNeighborTable(initial))] =
+            &notifications(&context)[..]
+        else {
             panic!("expected the underlay neighbor table");
         };
         assert!(initial.neighbors.is_empty());
@@ -967,15 +900,15 @@ mod tests {
         };
         context.uln_table_mut().insert(NodeId::with_lsb(1), ulnid);
         changed(&mut use_case);
-        let [MonitorEvent::UnderlayNeighborTable(table)] = &drain(&mut underlay)[..] else {
+        let [(UNDERLAY, MonitorEvent::UnderlayNeighborTable(table))] = &notifications(&context)[..]
+        else {
             panic!("expected the changed underlay neighbor table");
         };
         assert_eq!(table.neighbors.len(), 1);
 
         // nothing changed
         changed(&mut use_case);
-        assert!(drain(&mut underlay).is_empty());
-        assert!(drain(&mut contacts).is_empty());
+        assert!(notifications(&context).is_empty());
     }
 
     #[test]
@@ -991,12 +924,7 @@ mod tests {
             table.insert(NodeId::with_lsb(1), ulnid(4, 0));
             assert!(table.confirm(NodeId::with_lsb(1), ulnid(4, 0)));
         }
-        let mut use_case = NorthboundInterface::<_, 20>::default();
-        let view = request(
-            &mut use_case,
-            &ctx,
-            NorthboundRequest::UnderlayNeighborTable,
-        );
+        let view = views::underlay_neighbor_table_view(&*ctx.uln_table());
         assert_eq!(
             view.state_seq_nr,
             u32::from(*ctx.uln_table().state_seq_nr())
@@ -1036,8 +964,7 @@ mod tests {
                 .unwrap()
                 .update_synced_ssn(ssn(5));
         }
-        let mut use_case = NorthboundInterface::<_, 20>::default();
-        let view = request(&mut use_case, &ctx, NorthboundRequest::VicinityGraph);
+        let view = views::vicinity_graph_view(NodeId::with_lsb(ROOT), &*ctx.vicinity_graph());
         assert_eq!(view.root, NodeId::with_lsb(ROOT));
         assert_eq!(
             view.nodes,

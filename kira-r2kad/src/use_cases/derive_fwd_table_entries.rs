@@ -50,7 +50,6 @@ use crate::{
         UseCaseEvent,
         UseCaseState,
         derive_key_routing_entries::KeyRoutingEntries,
-        northbound::NorthboundRequest,
     },
 };
 
@@ -146,7 +145,7 @@ impl<C, const BUCKET_SIZE: usize> DeriveFwdTableEntries<C, BUCKET_SIZE> {
     }
 
     /// Where packets to the KeyIP of `key` are routed.
-    fn key_route(&self, key: &NodeId) -> KeyRouteView {
+    pub(crate) fn key_route(&self, key: &NodeId) -> KeyRouteView {
         self.key_routing
             .route_of(key)
             .map_or(KeyRouteView::Unroutable, |(subnet, target)| {
@@ -657,10 +656,6 @@ where
             event,
             UseCaseEvent::Contact(_) | UseCaseEvent::UnderlayUpdate(_)
         );
-        if let UseCaseEvent::Northbound(NorthboundRequest::KeyRoute { key, responder }) = &event {
-            // the requester may have given up waiting
-            let _ = responder.send(self.key_route(key));
-        }
         let result = self.handle_node_id_event(context, event);
         // also after errors, as some entries may have changed
         if update_keys {
@@ -1007,17 +1002,11 @@ mod tests {
     }
 
     #[test]
-    fn answers_key_routes_of_the_northbound_interface() {
+    fn key_routes_of_the_northbound_interface() {
         let _clock = crate::tests::TestClock::new();
         crate::tests::init();
-        let (mut use_case, sync_context) = with_neighbor_and_contact(true);
-        let mut route = |key: NodeId| {
-            let (responder, mut answer) = tokio::sync::mpsc::unbounded_channel();
-            let request = NorthboundRequest::KeyRoute { key, responder };
-            let event = UseCaseEvent::Northbound(request);
-            assert!(use_case.handle_event(&sync_context, event).is_ok());
-            answer.try_recv().expect("answered")
-        };
+        let (use_case, _context) = with_neighbor_and_contact(true);
+        let route = |key: NodeId| use_case.key_route(&key);
         assert!(matches!(
             route(NodeId::with_lsb(1)),
             KeyRouteView::Local { .. }

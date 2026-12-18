@@ -49,6 +49,12 @@ use crate::{
         UnderlayNeighborId,
         VicinityGraph,
         insertion_strategy::UNSStrategy,
+        northbound::{
+            KeyRouteView,
+            RoutingTableView,
+            UnderlayNeighborTableView,
+            VicinityGraphView,
+        },
         path::{
             InOrderCycleRemover,
             ShortestFirstPathSimplifier,
@@ -79,6 +85,12 @@ use crate::{
         ContactEvent,
         UseCaseContext,
         VicinityEvent,
+        northbound::{
+            self,
+            NextHop,
+            OverlayContact,
+        },
+        views,
     },
 };
 
@@ -283,7 +295,12 @@ pub type Result<T> = core::result::Result<T, R2KadError>;
 /// use std::time::Instant;
 ///
 /// use kira_r2kad::context::SyncContext;
-/// use kira_r2kad::{Output, R2Kad};
+/// use kira_r2kad::{Input, Output, R2Kad};
+///
+/// /// Waits for the next input until `deadline` with the I/O of your choice, e.g. a socket.
+/// fn wait_for_input(deadline: Option<Instant>) -> Option<Input> {
+///     todo!("Receive inputs like protocol messages from underlay neighbors")
+/// }
 ///
 /// // create R²/KAD protocol instance with random NodeId,
 /// // the driver provides the time (here the wall clock)
@@ -292,16 +309,8 @@ pub type Result<T> = core::result::Result<T, R2KadError>;
 ///     .build();
 ///
 /// // startup R²/KAD instance
-/// {
-///     let now = Instant::now();
-///     r2kad.startup(now).unwrap();
-/// }
+/// r2kad.startup(Instant::now()).unwrap();
 ///
-/// # tokio::runtime::Builder::new_multi_thread()
-/// #   .enable_all()
-/// #   .build()
-/// #   .unwrap()
-/// #   .block_on(async {
 /// loop {
 ///     // 1. Process protocol instance output
 ///     while let Some(output) = r2kad.poll_output() {
@@ -312,28 +321,21 @@ pub type Result<T> = core::result::Result<T, R2KadError>;
 ///             Output::UpdateForwardingTables(update_req) => {
 ///                 todo!("Update the forwarding tables.");
 ///             }
+///             Output::Notification { id, event } => {
+///                 todo!("Notify the subscriber of the subscription.");
+///             }
 ///         }
 ///     }
 ///
-///     let timer_due = r2kad.poll_timeout().unwrap();
-///
-///     // 2. Drive protocol instance progress
-///     tokio::select! {
-///         biased; // poll in order since we check timers on handling input regardlessly
-///
-///         Some(input) = async move {
-///           todo!("Receive Input events like ProtocolMessages from remote peers")
-///         } => {
-///             let now = Instant::now();
-///             r2kad.handle_input(input, now).unwrap();
-///         }
-///         _ = tokio::time::sleep_until(timer_due.into()) => {
-///             let now = Instant::now();
-///             r2kad.handle_timeout(now).unwrap();
-///         }
+///     // 2. Drive protocol instance progress: the next input or the next timeout
+///     match wait_for_input(r2kad.poll_timeout()) {
+///         Some(input) => r2kad.handle_input(input, Instant::now()).unwrap(),
+///         None => r2kad.handle_timeout(Instant::now()).unwrap(),
 ///     }
+///
+///     // 3. Answer queries of overlay applications, e.g. the closest contacts of a key
+///     let closest = r2kad.closest(&r2kad.node_id(), 3);
 /// }
-/// # });
 /// ```
 #[derive(Debug)]
 pub struct R2Kad<C, const BUCKET_SIZE: usize> {
@@ -494,5 +496,93 @@ where
     /// Next time [handle_timeout](Self::handle_timeout) should be called.
     pub fn poll_timeout(&mut self) -> Option<Instant> {
         self.context.runtime().poll_timeout()
+    }
+
+    /// Answers a query of the [northbound interface] at the time of the last
+    /// [`handle_*`] call: Queries only read the state and fire no timers.
+    ///
+    /// [northbound interface]: crate::use_cases::northbound
+    /// [`handle_*`]: Self::handle_input
+    fn query<T>(&self, answer: impl FnOnce(&C) -> T) -> T {
+        answer(&self.context)
+    }
+
+    /// The [NodeId] of this node.
+    pub fn node_id(&self) -> NodeId {
+        *self.context.root_id()
+    }
+
+    /// Up to `n` valid contacts strictly ordered by XOR distance to `key`.
+    ///
+    /// This node itself is never part of the result.
+    pub fn closest(&self, key: &NodeId, n: usize) -> Vec<OverlayContact> {
+        self.query(|context| northbound::closest::<_, BUCKET_SIZE>(context, key, n))
+    }
+
+    /// The next overlay hop towards `key` as chosen by R²/KAD's routing.
+    pub fn next_hop(&self, key: &NodeId) -> NextHop {
+        self.query(|context| northbound::next_hop::<_, BUCKET_SIZE>(context, key))
+    }
+
+    /// The contact with the given [NodeId] if it is known.
+    pub fn contact(&self, id: &NodeId) -> Option<OverlayContact> {
+        self.query(|context| northbound::contact::<_, BUCKET_SIZE>(context, id))
+    }
+
+    /// The routing table of this node with its buckets.
+    pub fn routing_table(&self) -> RoutingTableView {
+        self.query(|context| {
+            views::routing_table_view::<_, BUCKET_SIZE>(
+                *context.root_id(),
+                &*context.routing_table(),
+            )
+        })
+    }
+
+    /// The underlay neighbor table of this node.
+    pub fn underlay_neighbor_table(&self) -> UnderlayNeighborTableView {
+        self.query(|context| views::underlay_neighbor_table_view(&*context.uln_table()))
+    }
+
+    /// The vicinity graph of this node.
+    pub fn vicinity_graph(&self) -> VicinityGraphView {
+        self.query(|context| {
+            views::vicinity_graph_view(*context.root_id(), &*context.vicinity_graph())
+        })
+    }
+
+    /// Where the forwarding tier routes packets to the KeyIP of `key` (key-based routing).
+    pub fn key_route(&self, key: &NodeId) -> KeyRouteView {
+        self.query(|_| self.pipeline.key_route(key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::SyncContext;
+
+    #[test]
+    fn queries_are_answered_without_a_clock_of_the_caller() {
+        let root = NodeId::with_lsb(0x10);
+        let now = Instant::now();
+        let mut r2kad = R2Kad::<SyncContext<_, _, _, _, _>, 20>::builder()
+            .current_time(now)
+            .root_id(root)
+            .build();
+        r2kad.startup(now).unwrap();
+
+        assert_eq!(r2kad.node_id(), root);
+        assert!(r2kad.closest(&NodeId::with_lsb(1), 5).is_empty());
+        assert_eq!(r2kad.next_hop(&NodeId::with_lsb(1)), NextHop::Local);
+        assert_eq!(r2kad.contact(&NodeId::with_lsb(1)), None);
+        assert_eq!(r2kad.routing_table().root, root);
+        assert!(r2kad.underlay_neighbor_table().neighbors.is_empty());
+        assert_eq!(r2kad.vicinity_graph().root, root);
+        // a lone node owns every key
+        assert!(matches!(
+            r2kad.key_route(&NodeId::with_lsb(1)),
+            KeyRouteView::Local { .. }
+        ));
     }
 }
