@@ -9,6 +9,7 @@ use std::{
     num::NonZeroU32,
     pin::Pin,
     task::Poll,
+    time::Duration,
 };
 
 use futures::{
@@ -59,6 +60,7 @@ use super::{
 use crate::domain::underlay::{
     Interface,
     InterfaceId,
+    UnderlayNeighborId,
     UnderlayNeighborUpdate,
 };
 
@@ -107,6 +109,10 @@ pub struct UnderlayObserverConnection {
 
     connection: Option<UnderlayObserverInnerConnection>,
 
+    /// Neighbors not heard from for this long are gone.
+    neighbor_timeout: Duration,
+    neighbor_expiry: tokio::time::Interval,
+
     // channels
     rt_messages: Option<UnboundedReceiver<NetlinkMessage<RouteNetlinkMessage>>>,
     updates_tx: Option<UnderlayNeighborUpdatesTx>,
@@ -116,6 +122,7 @@ pub struct UnderlayObserverConnection {
 impl UnderlayObserverConnection {
     pub(super) fn new(
         excluded_interfaces: HashSet<InterfaceId>,
+        neighbor_timeout: Duration,
         connection: RtNetlinkConnection,
         rt_handle: ConnectionHandle<RouteNetlinkMessage>,
         mut rt_messages: RtNetlinkReceiver,
@@ -177,10 +184,14 @@ impl UnderlayObserverConnection {
         }).unwrap();
 
         let connection = UnderlayObserverInnerConnection::new(connection)?;
+        let mut neighbor_expiry = tokio::time::interval(neighbor_timeout / 4);
+        neighbor_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Ok(Self {
             information_base: Default::default(),
             excluded_interfaces,
             connection: Some(connection),
+            neighbor_timeout,
+            neighbor_expiry,
             rt_messages: Some(messages_rx),
             updates_tx: Some(updates_tx),
             handle_rx: Some(handle_rx),
@@ -407,25 +418,17 @@ impl UnderlayObserverConnection {
                             response,
                         },
                     )) => {
-                        let reg_info = self.information_base.register_neighbor(neighbor);
+                        let reg_info = self
+                            .information_base
+                            .register_neighbor(neighbor, tokio::time::Instant::now().into_std());
                         // don't send UnderlayNeighborUpdate: no use for routing
                         let _ = response.send(reg_info);
                     }
                     Poll::Ready(Some(
                         UnderlayObserverHandleRequest::UnregisterUnderlayNeighbor { ulnid },
                     )) => {
-                        let existed = self.information_base.unregister_neighbor(&ulnid).is_some();
-                        if existed
-                            && self
-                                .updates_tx
-                                .as_mut()
-                                .map(|updates_tx| {
-                                    updates_tx
-                                        .send(UnderlayNeighborUpdate::UnderlayNeighborDown(ulnid))
-                                })
-                                .is_some_and(|s| s.is_err())
-                        {
-                            let _ = self.updates_tx.take();
+                        if self.information_base.unregister_neighbor(&ulnid).is_some() {
+                            neighbor_down(&mut self.updates_tx, ulnid);
                         }
                     }
                     Poll::Ready(Some(UnderlayObserverHandleRequest::GetAvailable { response })) => {
@@ -443,6 +446,34 @@ impl UnderlayObserverConnection {
     }
 }
 
+impl UnderlayObserverConnection {
+    /// Unregisters the neighbors that went silent.
+    ///
+    /// A spoofed sender is registered by its first valid message like any other neighbor.
+    fn poll_neighbor_expiry(&mut self, cx: &mut std::task::Context<'_>) {
+        while self.neighbor_expiry.poll_tick(cx).is_ready() {
+            let now = tokio::time::Instant::now().into_std();
+            for ulnid in self
+                .information_base
+                .collect_neighbors(now, self.neighbor_timeout)
+            {
+                neighbor_down(&mut self.updates_tx, ulnid);
+            }
+        }
+    }
+}
+
+/// Publishes that `ulnid` is down, and drops `updates_tx` once nobody receives the updates.
+fn neighbor_down(updates_tx: &mut Option<UnderlayNeighborUpdatesTx>, ulnid: UnderlayNeighborId) {
+    if let Some(tx) = updates_tx
+        && tx
+            .send(UnderlayNeighborUpdate::UnderlayNeighborDown(ulnid))
+            .is_err()
+    {
+        let _ = updates_tx.take();
+    }
+}
+
 impl Future for UnderlayObserverConnection {
     type Output = ();
 
@@ -452,6 +483,7 @@ impl Future for UnderlayObserverConnection {
 
         pinned.poll_handle(cx);
         pinned.poll_messages(cx);
+        pinned.poll_neighbor_expiry(cx);
         pinned.poll_connection(cx);
 
         if pinned.updates_tx.is_none()

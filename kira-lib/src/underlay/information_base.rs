@@ -2,10 +2,16 @@
 //!
 //! The main struct is the [UnderlayInformationBase].
 
-use std::collections::{
-    HashMap,
-    HashSet,
-    hash_map::Entry,
+use std::{
+    collections::{
+        HashMap,
+        HashSet,
+        hash_map::Entry,
+    },
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use derive_more::derive::{
@@ -92,9 +98,16 @@ impl From<Interface> for InterfaceState {
 /// This struct is usually accessed by message parsing using the [UnderlayObserverHandle].
 #[derive(Debug, Default)]
 pub struct UnderlayInformationBase {
-    neighbors: HashMap<UnderlayNeighborId, UnderlayNeighbor>,
+    neighbors: HashMap<UnderlayNeighborId, RegisteredNeighbor>,
     neighbor_ids: HashMap<UnderlayNeighbor, UnderlayNeighborId>,
     interfaces: HashMap<InterfaceId, InterfaceState>,
+}
+
+#[derive(Debug)]
+struct RegisteredNeighbor {
+    neighbor: UnderlayNeighbor,
+    /// When the last message of the neighbor was received.
+    last_heard: Instant,
 }
 
 impl UnderlayInformationBase {
@@ -104,7 +117,7 @@ impl UnderlayInformationBase {
         &self,
         ulnid: &UnderlayNeighborId,
     ) -> Option<UnderlayNeighborInformation> {
-        let Some(neighbor) = self.neighbors.get(ulnid) else {
+        let Some(RegisteredNeighbor { neighbor, .. }) = self.neighbors.get(ulnid) else {
             log::warn!(target: "underlay_observer::information_base", "neighbor id is unknown: {ulnid:?}");
             return None;
         };
@@ -118,12 +131,17 @@ impl UnderlayInformationBase {
         Some(info)
     }
 
+    /// Registers `neighbor`, heard from at `now`, if it isn't known yet.
     pub fn register_neighbor(
         &mut self,
         neighbor: UnderlayNeighbor,
+        now: Instant,
     ) -> Result<UnderlayNeighborId, UnderlayNeighborInterfaceDownError> {
         if let Some(ulnid) = self.neighbor_ids.get(&neighbor) {
             log::trace!(target: "underlay_observer", "Underlay Neighbor {neighbor:?} already registered: {ulnid:?}");
+            if let Some(registered) = self.neighbors.get_mut(ulnid) {
+                registered.last_heard = now;
+            }
             return Ok(*ulnid);
         }
 
@@ -140,7 +158,15 @@ impl UnderlayInformationBase {
             connection_id,
         };
         assert!(
-            self.neighbors.insert(ulnid, neighbor).is_none(),
+            self.neighbors
+                .insert(
+                    ulnid,
+                    RegisteredNeighbor {
+                        neighbor,
+                        last_heard: now,
+                    },
+                )
+                .is_none(),
             "allocated ConnectionIds are unused"
         );
         assert!(
@@ -158,7 +184,7 @@ impl UnderlayInformationBase {
     pub fn unregister_neighbor(&mut self, ulnid: &UnderlayNeighborId) -> Option<UnderlayNeighbor> {
         log::trace!(target: "underlay_observer::information_base", "Unregistering neighbor: {ulnid:?}");
 
-        let neighbor = self.neighbors.remove(ulnid)?;
+        let RegisteredNeighbor { neighbor, .. } = self.neighbors.remove(ulnid)?;
         assert_eq!(self.neighbor_ids.remove(&neighbor), Some(*ulnid));
         assert!(
             self.interfaces
@@ -172,6 +198,29 @@ impl UnderlayInformationBase {
         Some(neighbor)
     }
 
+    /// Unregisters the neighbors not heard from for longer than `timeout` until `now`.
+    ///
+    /// Returns the unregistered neighbors.
+    pub fn collect_neighbors(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<UnderlayNeighborId> {
+        let expired: Vec<_> = self
+            .neighbors
+            .iter()
+            .filter(|(_, registered)| {
+                now.saturating_duration_since(registered.last_heard) > timeout
+            })
+            .map(|(ulnid, _)| *ulnid)
+            .collect();
+        for ulnid in &expired {
+            log::debug!(target: "underlay_observer::information_base", "underlay neighbor expired: {ulnid:?}");
+            self.unregister_neighbor(ulnid);
+        }
+        expired
+    }
+
     /// Sets the state of the interface to "down".
     ///
     /// Returns a list of all neighbors effected.
@@ -183,7 +232,7 @@ impl UnderlayInformationBase {
 
         log::debug!(target: "underlay_observer::information_base", "Downing all neighbors of interface: {interface_id}");
         for ulnid in interface_state.neighbors() {
-            let neighbor = self
+            let RegisteredNeighbor { neighbor, .. } = self
                 .neighbors
                 .remove(&ulnid)
                 .expect("the neighbors of an interface are registered");
@@ -289,10 +338,14 @@ mod test {
         let (_, interface) = sample_interface();
         assert!(ulnib.interface_up(interface), "interface wasn't up");
 
-        let first = ulnib.register_neighbor(neighbor(0)).unwrap();
+        let first = ulnib
+            .register_neighbor(neighbor(0), Instant::now())
+            .unwrap();
         // the ids wrapped around to the one of the first neighbor
         set_next_cid(&mut ulnib, first.connection_id.0);
-        let second = ulnib.register_neighbor(neighbor(1)).unwrap();
+        let second = ulnib
+            .register_neighbor(neighbor(1), Instant::now())
+            .unwrap();
 
         assert_ne!(first, second);
         assert!(ulnib.get_information(&first).is_some());
@@ -306,10 +359,48 @@ mod test {
         assert!(ulnib.interface_up(interface), "interface wasn't up");
         set_next_cid(&mut ulnib, u32::MAX);
 
-        let last = ulnib.register_neighbor(neighbor(0)).unwrap();
-        let wrapped = ulnib.register_neighbor(neighbor(1)).unwrap();
+        let last = ulnib
+            .register_neighbor(neighbor(0), Instant::now())
+            .unwrap();
+        let wrapped = ulnib
+            .register_neighbor(neighbor(1), Instant::now())
+            .unwrap();
         assert_eq!(last.connection_id, ConnectionId(u32::MAX));
         assert_eq!(wrapped.connection_id, ConnectionId(0));
+    }
+
+    #[test]
+    fn neighbors_not_heard_from_expire() {
+        let mut ulnib = UnderlayInformationBase::default();
+        let (interface_id, interface) = sample_interface();
+        ulnib.interface_up(interface);
+        let timeout = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let quiet = ulnib.register_neighbor(neighbor(0), t0).unwrap();
+        let talking = ulnib.register_neighbor(neighbor(1), t0).unwrap();
+
+        // hearing from a neighbor again refreshes it
+        let t1 = t0 + Duration::from_secs(8);
+        assert_eq!(ulnib.register_neighbor(neighbor(1), t1), Ok(talking));
+        assert!(ulnib.collect_neighbors(t0 + timeout, timeout).is_empty());
+
+        assert_eq!(
+            ulnib.collect_neighbors(t0 + Duration::from_secs(11), timeout),
+            [quiet]
+        );
+        assert!(ulnib.get_information(&quiet).is_none());
+        assert!(ulnib.get_information(&talking).is_some());
+        assert_eq!(
+            ulnib.collect_neighbors(t1 + Duration::from_secs(11), timeout),
+            [talking]
+        );
+
+        // an expired neighbor is a new neighbor when heard from again
+        let back = ulnib
+            .register_neighbor(neighbor(0), t1 + Duration::from_secs(12))
+            .unwrap();
+        assert_eq!(back.interface_id, interface_id);
+        assert!(ulnib.get_information(&back).is_some());
     }
 
     #[test]
@@ -318,7 +409,10 @@ mod test {
 
         let down_interface = InterfaceId::try_from(42).unwrap();
         assert_eq!(
-            ulnib.register_neighbor(UnderlayNeighbor::new(LL_IPV6, down_interface)),
+            ulnib.register_neighbor(
+                UnderlayNeighbor::new(LL_IPV6, down_interface),
+                Instant::now()
+            ),
             Err(UnderlayNeighborInterfaceDownError(down_interface)),
             "shouldn't successfully insert on interface not previously upped"
         );
@@ -347,7 +441,7 @@ mod test {
 
         // set next id to live id
         let ulnid = ulnib
-            .register_neighbor(UnderlayNeighbor::new(LL_IPV6, interface_id))
+            .register_neighbor(UnderlayNeighbor::new(LL_IPV6, interface_id), Instant::now())
             .unwrap();
         assert_eq!(ulnid, expected_ulnid, "ulnid should be next ulnid");
     }

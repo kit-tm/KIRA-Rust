@@ -4,7 +4,10 @@ pub mod connection;
 pub mod handle;
 pub mod information_base;
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    time::Duration,
+};
 
 pub use connection::UnderlayObserverConnection;
 pub use handle::UnderlayObserverHandle;
@@ -36,6 +39,11 @@ pub type UnderlayNeighborUpdatesRx = UnboundedReceiver<UnderlayNeighborUpdate>;
 /// Create a new [UnderlayObserverConnection] and returns a [handle][UnderlayObserverHandle]
 /// to that connection as well as a stream of [UnderlayNeighborUpdates][UnderlayNeighborUpdate].
 ///
+/// A registered neighbor is unregistered with an
+/// [UnderlayNeighborDown](UnderlayNeighborUpdate::UnderlayNeighborDown) once it wasn't
+/// registered again for `neighbor_timeout`: Every received message registers its sender, so
+/// it must exceed the longest interval in which a live neighbor sends a message.
+///
 /// If the netlink connection utilized by the [UnderlayObserverConnection] can't be established
 /// successfully an io error is returned.
 ///
@@ -55,7 +63,8 @@ pub type UnderlayNeighborUpdatesRx = UnboundedReceiver<UnderlayNeighborUpdate>;
 ///
 /// #[tokio::main(flavor = "current_thread")]
 /// async fn main() {
-///     let (conn, mut handle, mut updates, _) = observe_underlay(Default::default()).unwrap();
+///     let (conn, mut handle, mut updates, _) =
+///         observe_underlay(Default::default(), Duration::from_secs(120)).unwrap();
 ///
 ///     // start listening on interface changes
 ///     // automatically populates UnderlayInformationBase with currently present interfaces
@@ -91,6 +100,7 @@ pub type UnderlayNeighborUpdatesRx = UnboundedReceiver<UnderlayNeighborUpdate>;
 /// ```
 pub fn observe_underlay(
     excluded_interfaces: HashSet<InterfaceId>,
+    neighbor_timeout: Duration,
 ) -> std::io::Result<(
     UnderlayObserverConnection,
     UnderlayObserverHandle,
@@ -103,6 +113,7 @@ pub fn observe_underlay(
 
     let connection = UnderlayObserverConnection::new(
         excluded_interfaces,
+        neighbor_timeout,
         connection,
         raw_handle.clone(),
         messages,

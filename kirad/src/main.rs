@@ -49,6 +49,7 @@ use kira_r2kad::{
         PathSegmentation,
         UnderlayNeighborUpdate,
     },
+    use_cases::vicinity_discovery::VicinityDiscoveryConfig,
 };
 use kirad_lib::{
     ForwardingMode,
@@ -332,8 +333,11 @@ async fn main() {
     );
 
     // start underlay observation
-    let (connection, handle, underlay_updates, _) = observe_underlay(excluded_interfaces.clone())
-        .expect("observing underlay neighborhood failed");
+    // R²/KAD probes a neighbor silent for this interval, so a live one is heard from in time
+    let neighbor_timeout = VicinityDiscoveryConfig::default().uln_max_interval * 4;
+    let (connection, handle, underlay_updates, _) =
+        observe_underlay(excluded_interfaces.clone(), neighbor_timeout)
+            .expect("observing underlay neighborhood failed");
     tokio::task::Builder::new()
         .name("Underlay Connection")
         .spawn(connection)
