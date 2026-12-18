@@ -39,7 +39,7 @@ pub enum ProtocolMessageFormat {
     /// [Concise Binary Object Representation (CBOR)](https://datatracker.ietf.org/doc/html/rfc8949) message format.
     ///
     /// CBOR is very efficient and a platform independent encoding, esp. used in IoT contexts
-    CBOR,
+    Cbor,
     #[cfg(feature = "format-mp")]
     /// [MessagePack](https://msgpack.org/) message format.
     ///
@@ -73,7 +73,7 @@ impl ProtocolMessageFormat {
             #[cfg(feature = "format-binrw")]
             Self::Binrw => binrw::from_reader(reader)?,
             #[cfg(feature = "format-cbor")]
-            Self::CBOR => serde_cbor::from_reader(reader)?,
+            Self::Cbor => serde_cbor::from_reader(reader)?,
             #[cfg(feature = "format-json")]
             Self::Json => serde_json::from_reader(reader)?,
             #[cfg(feature = "format-mp")]
@@ -96,7 +96,7 @@ impl ProtocolMessageFormat {
             #[cfg(feature = "format-binrw")]
             Self::Binrw => binrw::serialize(writer, data)?,
             #[cfg(feature = "format-cbor")]
-            Self::CBOR => {
+            Self::Cbor => {
                 data.serialize(
                     &mut serde_cbor::Serializer::new(&mut serde_cbor::ser::IoWrite::new(writer))
                         .packed_format(),
