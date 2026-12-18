@@ -1,4 +1,5 @@
-//! The application operations and the behaviour of the data owner.
+//! The data owner (docs/dht-proto.md, Sections 5.1 and 10): the application's operations
+//! on a key, its revisions and the elements it keeps alive.
 //!
 //! Operations on the same key take effect one after another in call order
 //! ([Operations]). The running one is an explicit state machine ([Op]): it says which
@@ -25,6 +26,7 @@ use super::{
     KeyRouted,
     Purpose,
     Routed,
+    application::unexpected,
 };
 use crate::{
     api::{
@@ -32,7 +34,6 @@ use crate::{
         Delete,
         Error,
         Get,
-        LocalEntry,
         Metadata,
         Put,
         Request,
@@ -57,7 +58,6 @@ use crate::{
         WireOption,
     },
     store::PublishMode,
-    transport::RpcFailure,
     util::jitter,
 };
 
@@ -196,17 +196,9 @@ enum PublishStep {
 }
 
 impl Dht {
-    /// Starts an application operation.
-    ///
-    /// Operations on the same key take effect in call order.
-    pub(super) fn application(&mut self, id: RequestId, request: Request) {
-        match request.key() {
-            Some(key) => self.enqueue(key, Operation::Application(id, request)),
-            None => {
-                let entries = self.dump_local();
-                self.respond(id, Ok(Answer::DumpLocal(entries)));
-            }
-        }
+    /// Starts the application operation `id` on `key` once the earlier ones on it are done.
+    pub(super) fn start(&mut self, key: KeyId, id: RequestId, request: Request) {
+        self.enqueue(key, Operation::Application(id, request));
     }
 
     /// Queues an operation on `key` behind the earlier ones.
@@ -337,10 +329,6 @@ impl Dht {
             }
             // Stores the value at the root; answers the granted lifetime.
             Operation::Application(id, Request::Put(put)) => {
-                if put.value.len() > self.config.max_value_size {
-                    self.respond(id, Err(Error::TooLarge));
-                    return None;
-                }
                 let lifetime = put.lifetime.unwrap_or(self.config.default_lifetime);
                 let (store, step) = self.publish_owned(
                     key,
@@ -745,20 +733,6 @@ impl Dht {
         }
     }
 
-    /// The locally stored entries.
-    fn dump_local(&self) -> Vec<LocalEntry> {
-        let now = self.now;
-        self.store
-            .entries(now)
-            .map(|(key, entry)| LocalEntry {
-                key: *key,
-                entry_type: entry.entry_type(),
-                role: self.role(key),
-                elements: self.store.local_elements(key, now),
-            })
-            .collect()
-    }
-
     /// This node as origin of its requests.
     ///
     /// Without kirad, the origin is unknown. Then this node answers its requests itself
@@ -768,33 +742,5 @@ impl Dht {
             id: NodeId::UNDEFINED,
             address: Ipv6Addr::UNSPECIFIED,
         })
-    }
-}
-
-fn unexpected(response: Response) -> Error {
-    tracing::warn!(?response, "Unexpected response");
-    Error::Timeout
-}
-
-impl From<RpcError> for Error {
-    fn from(e: RpcError) -> Self {
-        match e {
-            RpcError::Unsupported => Self::Unsupported,
-            RpcError::Token => Self::PermissionDenied,
-            RpcError::Outdated { .. } => Self::Conflict,
-            RpcError::NotFound => Self::NotFound,
-            RpcError::TooLarge => Self::TooLarge,
-            RpcError::Invalid => Self::invalid_argument("selector"),
-            RpcError::HopLimit => Self::Timeout,
-        }
-    }
-}
-
-impl From<RpcFailure> for Error {
-    fn from(e: RpcFailure) -> Self {
-        match e {
-            RpcFailure::Timeout => Self::Timeout,
-            RpcFailure::TooLarge => Self::TooLarge,
-        }
     }
 }

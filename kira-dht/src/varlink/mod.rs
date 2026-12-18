@@ -497,7 +497,6 @@ mod service {
             let put = (|| {
                 let entry_type = entry_type.into();
                 let selector = Selector::parse(selector)?;
-                api::Selector::check(entry_type, selector.as_ref(), true)?;
                 let lifetime = match lifetime_secs {
                     Some(0) => return Err(api::Error::invalid_argument("lifetime_secs")),
                     lifetime => lifetime.map(Duration::from_secs),
@@ -602,7 +601,6 @@ mod service {
             let delete = (|| {
                 let entry_type = api::EntryType::from(entry_type);
                 let selector = Selector::parse(selector)?;
-                api::Selector::check(entry_type, selector.as_ref(), false)?;
                 let lifetime = match lifetime_secs {
                     Some(0) => return Err(api::Error::invalid_argument("lifetime_secs")),
                     lifetime => lifetime.map(Duration::from_secs),
@@ -644,9 +642,6 @@ mod service {
     ) -> Result<(KeyId, Option<api::EntryType>, Option<api::Selector>), api::Error> {
         let entry_type = entry_type.map(api::EntryType::from);
         let selector = Selector::parse(selector)?;
-        if let Some(entry_type) = entry_type {
-            api::Selector::check(entry_type, selector.as_ref(), false)?;
-        }
         Ok((key.key_id()?, entry_type, selector))
     }
 }
@@ -826,18 +821,6 @@ mod tests {
                         .await
                         .unwrap(),
                     invalid("lifetime_secs")
-                );
-                assert_eq!(
-                    conn.put(&key, EntryType::Single, Some(&identifier), "", None, None)
-                        .await
-                        .unwrap(),
-                    invalid("selector")
-                );
-                assert_eq!(
-                    conn.put(&key, EntryType::Array, Some(&identifier), "", None, None)
-                        .await
-                        .unwrap(),
-                    Err(DhtError::Unsupported)
                 );
                 let invalid_id = Key {
                     name: None,

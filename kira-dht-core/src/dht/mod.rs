@@ -2,7 +2,8 @@
 //! Answers and forwards RPCs, runs the application operations and keeps entries
 //! of the DHT replicated, as specified in `docs/dht-proto.md`:
 //!
-//! * `owner`: the data owner, publishing for the application (Section 10);
+//! * `application`: the application interface (Section 6);
+//! * `owner`: the data owner, running the application's operations (Sections 5.1 and 10);
 //! * `publication`: routing by key, acceptance at the root and replication
 //!   (Sections 9 to 11);
 //! * `sync`: the sync exchange between holders (Section 12.1);
@@ -73,6 +74,7 @@ use crate::{
 };
 
 mod acked_sync;
+mod application;
 mod churn;
 mod collect;
 mod config;

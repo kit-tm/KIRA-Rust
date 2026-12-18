@@ -630,6 +630,33 @@ fn key_routed_publish_is_forwarded_by_node_ip() {
     assert_eq!(sim.values(8, KEY), Ok(vec![b"v".to_vec()]));
 }
 
+/// The module checks the arguments of an operation against the entry type before it
+/// sends anything (Section 6.1); it doesn't translate between index and identifier.
+#[test]
+fn arguments_are_checked_before_anything_is_sent() {
+    let mut sim = Sim::new();
+    chain(&mut sim, Config::default());
+    let sent = sim.sent_by(8);
+    let index = Some(api::Selector::Index(0));
+    assert_eq!(
+        sim.put(8, KEY, EntryType::Single, index.clone(), b"v"),
+        Err(api::Error::invalid_argument("selector"))
+    );
+    assert_eq!(
+        sim.put(8, KEY, EntryType::Array, None, b"v"),
+        Err(api::Error::invalid_argument("selector"))
+    );
+    assert_eq!(
+        sim.put(8, KEY, EntryType::Dictionary, index.clone(), b"v"),
+        Err(api::Error::Unsupported)
+    );
+    assert_eq!(
+        sim.delete(8, KEY, EntryType::Array, identifier("a")),
+        Err(api::Error::Unsupported)
+    );
+    assert_eq!(sim.sent_by(8), sent);
+}
+
 #[test]
 fn hop_limit_stops_routing() {
     let mut sim = Sim::new();

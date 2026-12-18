@@ -1,7 +1,7 @@
 //! Application interface of the DHT in domain types.
 //!
-//! Front ends such as the varlink service of `kira-dht` validate and convert their
-//! input and hand each operation to the DHT core as a [Request] with a [RequestId]
+//! Front ends such as the varlink service of `kira-dht` parse and convert their input
+//! and hand each operation to the DHT core as a [Request] with a [RequestId]
 //! ([Input::Request](crate::dht::Input::Request)). The core answers every request with
 //! a [Response] carrying the same [RequestId]
 //! ([Output::Response](crate::dht::Output::Response)).

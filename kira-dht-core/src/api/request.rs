@@ -16,8 +16,8 @@ pub struct RequestId(pub u64);
 
 /// An application operation handed to the [DHT core](crate::Dht).
 ///
-/// Front ends validate the arguments before (e.g. with [Selector::check]).
-/// The core answers with the [Answer](crate::api::Answer) of the same variant.
+/// The core checks the arguments against the entry type ([Selector::check]) and answers
+/// with the [Answer](crate::api::Answer) of the same variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Store data at the DHT.
