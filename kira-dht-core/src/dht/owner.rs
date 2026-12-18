@@ -76,8 +76,9 @@ pub(super) struct Owned {
 #[derive(Debug, Clone)]
 struct KeepAlive {
     entry_type: EntryType,
-    /// Stored again if the root lost the entry.
-    value: Vec<u8>,
+    /// Stored again if the root lost the entry: the value, or [`None`] for a tombstone,
+    /// which keeps the element deleted.
+    value: Option<Vec<u8>>,
     /// Requested lifetime.
     lifetime: Duration,
     /// Time of the next refresh.
@@ -127,6 +128,10 @@ enum Op {
     Delete {
         id: RequestId,
         selector: Option<Selector>,
+        entry_type: EntryType,
+        /// Requested lifetime of the tombstone.
+        lifetime: Duration,
+        keep_alive: bool,
         store: Publishing,
     },
     /// Refreshes an element kept alive, or stores it again.
@@ -353,20 +358,26 @@ impl Dht {
                 Request::Delete(Delete {
                     entry_type,
                     selector,
+                    lifetime,
+                    keep_alive,
                     ..
                 }),
             ) => {
+                let lifetime = lifetime.unwrap_or(self.config.default_lifetime);
                 let (store, step) = self.publish_owned(
                     key,
                     entry_type,
                     selector.clone(),
                     PublishMode::Delete,
-                    Duration::ZERO,
+                    lifetime,
                 );
                 (
                     Op::Delete {
                         id,
                         selector,
+                        entry_type,
+                        lifetime,
+                        keep_alive,
                         store,
                     },
                     step,
@@ -472,15 +483,14 @@ impl Dht {
                 && result == Err(Error::NotFound)
                 && !*rewriting
             {
-                tracing::info!(%key, "Storing the entry kept alive again");
+                tracing::info!(%key, "Storing the element kept alive again");
                 *rewriting = true;
-                let (rewrite, next) = self.publish_owned(
-                    key,
-                    kept.entry_type,
-                    selector.clone(),
-                    PublishMode::Write(kept.value.clone()),
-                    kept.lifetime,
-                );
+                let mode = match &kept.value {
+                    Some(value) => PublishMode::Write(value.clone()),
+                    None => PublishMode::Delete,
+                };
+                let (rewrite, next) =
+                    self.publish_owned(key, kept.entry_type, selector.clone(), mode, kept.lifetime);
                 *store = rewrite;
                 step = next;
                 continue;
@@ -502,7 +512,7 @@ impl Dht {
                     if put.keep_alive {
                         let kept = KeepAlive {
                             entry_type: put.entry_type,
-                            value: put.value.clone(),
+                            value: Some(put.value.clone()),
                             lifetime: *lifetime,
                             due: self.next_refresh(granted),
                             refreshing: false,
@@ -515,13 +525,31 @@ impl Dht {
                 });
                 self.respond(*id, response);
             }
-            Op::Delete { id, selector, .. } => {
+            Op::Delete {
+                id,
+                selector,
+                entry_type,
+                lifetime,
+                keep_alive,
+                ..
+            } => {
                 let response = result.map(|stored| {
+                    let remaining = stored.lifetime.into();
                     // stop keeping the deleted elements alive
                     self.owned.keep_alive.retain(|(kept, kept_selector), _| {
                         *kept != key || (selector.is_some() && kept_selector != selector)
                     });
-                    Answer::Delete(stored.lifetime.into())
+                    if *keep_alive {
+                        let kept = KeepAlive {
+                            entry_type: *entry_type,
+                            value: None,
+                            lifetime: *lifetime,
+                            due: self.next_refresh(remaining),
+                            refreshing: false,
+                        };
+                        self.owned.keep_alive.insert((key, selector.clone()), kept);
+                    }
+                    Answer::Delete(remaining)
                 });
                 self.respond(*id, response);
             }

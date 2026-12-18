@@ -541,9 +541,9 @@ impl Store {
         };
         let Some(mut entry) = self.take_live(&request.key, now) else {
             // a free key, also for another type; a rejected request leaves no entry behind
-            let entry = change.create()?;
+            let (entry, accepted) = change.create()?;
             self.entries.insert(request.key, entry);
-            return Ok(Accepted::Created(lifetime));
+            return Ok(accepted);
         };
         let result = match (&mut entry, &request.target) {
             (StoredEntry::Single(unit), Target::Single) => change.bytes(unit),
@@ -959,8 +959,8 @@ impl Change<'_> {
         self.now + self.lifetime
     }
 
-    /// A new unit written by the request.
-    fn unit<V>(&self, value: V) -> Unit<V> {
+    /// A new unit of the request with `value`, a tombstone for [`None`].
+    fn unit<V>(&self, value: Option<V>) -> Unit<V> {
         Unit {
             meta: Metadata {
                 revision: self.request.revision,
@@ -968,40 +968,61 @@ impl Change<'_> {
                 deadline: self.deadline(),
                 last_sync: None,
             },
-            value: Some(value),
+            value,
         }
     }
 
-    /// The entry created by a write to a free key.
-    fn create(&self) -> Result<StoredEntry, Rejected> {
-        let PublishMode::Write(value) = &self.request.mode else {
-            return Err(Rejected::NotFound);
+    /// The value of a new unit: a write creates a value and a delete a tombstone, which
+    /// keeps the element deleted and reserved for its owner; a refresh fails.
+    fn new_value(&self) -> Result<Option<Vec<u8>>, Rejected> {
+        match &self.request.mode {
+            PublishMode::Write(value) => Ok(Some(value.clone())),
+            PublishMode::Delete => Ok(None),
+            PublishMode::Refresh => Err(Rejected::NotFound),
+        }
+    }
+
+    /// How a new unit with `value` was accepted: the element was created by a write.
+    fn created<V>(&self, value: &Option<V>) -> Accepted {
+        if value.is_some() {
+            Accepted::Created(self.lifetime)
+        } else {
+            Accepted::Updated(self.lifetime)
+        }
+    }
+
+    /// The entry created by a write or delete to a free key.
+    ///
+    /// A delete of an Array element or of the pairs of a Dictionary has nothing to keep
+    /// deleted.
+    fn create(&self) -> Result<(StoredEntry, Accepted), Rejected> {
+        let value = self.new_value()?;
+        let accepted = self.created(&value);
+        let entry = match (&self.request.target, value) {
+            (Target::Single, value) => StoredEntry::Single(self.unit(value)),
+            (Target::Index(index), Some(value)) => {
+                StoredEntry::Array(self.unit(Some(Elements::from([(*index, value)]))))
+            }
+            (Target::WholeArray, None) => StoredEntry::Array(self.unit(None)),
+            (Target::Pair(id), value) => {
+                StoredEntry::Dictionary(BTreeMap::from([(id.clone(), self.unit(value))]))
+            }
+            (Target::Index(_) | Target::AllPairs, None) => return Err(Rejected::NotFound),
+            (Target::WholeArray | Target::AllPairs, Some(_)) => return Err(Rejected::Invalid),
         };
-        let value = value.clone();
-        match &self.request.target {
-            Target::Single => Ok(StoredEntry::Single(self.unit(value))),
-            Target::Index(index) => Ok(StoredEntry::Array(
-                self.unit(Elements::from([(*index, value)])),
-            )),
-            Target::Pair(id) => Ok(StoredEntry::Dictionary(BTreeMap::from([(
-                id.clone(),
-                self.unit(value),
-            )]))),
-            Target::WholeArray | Target::AllPairs => Err(Rejected::Invalid),
-        }
+        Ok((entry, accepted))
     }
 
-    /// Creates the pair `id`, which `pairs` lacks.
+    /// Creates the pair `id`, which `pairs` lacks: a value, or a tombstone for a delete.
     fn create_pair(
         &self,
         pairs: &mut BTreeMap<String, Unit<Vec<u8>>>,
         id: &str,
     ) -> Result<Accepted, Rejected> {
-        let PublishMode::Write(value) = &self.request.mode else {
-            return Err(Rejected::NotFound);
-        };
-        pairs.insert(id.to_string(), self.unit(value.clone()));
-        Ok(Accepted::Created(self.lifetime))
+        let value = self.new_value()?;
+        let accepted = self.created(&value);
+        pairs.insert(id.to_string(), self.unit(value));
+        Ok(accepted)
     }
 
     /// Checks the token and the revision against `unit`.
@@ -1622,6 +1643,58 @@ mod tests {
         let local = store.local_elements(&KEY, now);
         assert_eq!(local.len(), 1);
         assert!(!local[0].exists);
+    }
+
+    #[test]
+    fn a_delete_of_a_missing_unit_creates_a_tombstone() {
+        let owner = Owner::new();
+        let squatter = Owner::new();
+        let now = Instant::now();
+        for target in [Target::Single, pair("a"), Target::WholeArray] {
+            let mut store = Store::new(100);
+            let delete = owner.request(target.clone(), 1, PublishMode::Delete);
+            assert_eq!(
+                store.accept(delete, MAX, now),
+                Ok(Accepted::Updated(Duration::from_secs(100)))
+            );
+            let selector = match &target {
+                Target::Pair(id) => Some(Selector::Identifier(id.clone())),
+                _ => None,
+            };
+            assert_eq!(
+                store.fetch(&KEY, None, selector.as_ref(), now),
+                Err(Rejected::NotFound)
+            );
+            // the element is reserved for its owner
+            assert_eq!(
+                store
+                    .accept(squatter.write(target.clone(), 2, b"x"), MAX, now)
+                    .map(|_| ()),
+                match target {
+                    Target::WholeArray => Err(Rejected::Invalid),
+                    _ => Err(Rejected::Token),
+                }
+            );
+            // a refresh extends the tombstone, a delete and a write with a higher revision
+            // replace it
+            let refresh = owner.request(target.clone(), 1, PublishMode::Refresh);
+            assert!(store.accept(refresh, MAX, now).is_ok());
+            let delete = owner.request(target.clone(), 2, PublishMode::Delete);
+            assert!(store.accept(delete, MAX, now).is_ok());
+            if target != Target::WholeArray {
+                assert!(store.accept(owner.write(target, 3, b"v"), MAX, now).is_ok());
+            }
+        }
+
+        // nothing to keep deleted
+        let mut store = Store::new(100);
+        for target in [Target::Index(0), Target::AllPairs] {
+            let delete = owner.request(target, 1, PublishMode::Delete);
+            assert_eq!(store.accept(delete, MAX, now), Err(Rejected::NotFound));
+        }
+        let refresh = owner.request(Target::Single, 1, PublishMode::Refresh);
+        assert_eq!(store.accept(refresh, MAX, now), Err(Rejected::NotFound));
+        assert!(store.is_empty());
     }
 
     #[test]

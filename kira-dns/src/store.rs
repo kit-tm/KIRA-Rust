@@ -150,12 +150,18 @@ impl NameStore for Dht {
         let key = Key::name(dht_key(fqdn));
         let reply = self
             .connect()?
-            .delete(&key, EntryType::Dictionary, Some(&selector(owner)))
+            .delete(
+                &key,
+                EntryType::Dictionary,
+                Some(&selector(owner)),
+                None,
+                None,
+            )
             .await
             .map_err(connection_failed)?;
         match reply {
             // deleting a missing record succeeds (RFC 2136)
-            Ok(()) | Err(DhtError::NotFound) => Ok(()),
+            Ok(_) | Err(DhtError::NotFound) => Ok(()),
             Err(e) => Err(dht_failed(&e)),
         }
     }

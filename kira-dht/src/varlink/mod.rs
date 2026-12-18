@@ -238,6 +238,13 @@ pub struct PutReply {
     pub lifetime_secs: u64,
 }
 
+/// Reply of `Delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+#[allow(missing_docs)]
+pub struct DeleteReply {
+    pub lifetime_secs: u64,
+}
+
 /// Reply of `Get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 #[allow(missing_docs)]
@@ -359,7 +366,9 @@ pub trait DhtProxy {
         key: &Key,
         entry_type: EntryType,
         selector: Option<&Selector>,
-    ) -> zlink::Result<Result<(), DhtError>>;
+        lifetime_secs: Option<u64>,
+        keep_alive: Option<bool>,
+    ) -> zlink::Result<Result<DeleteReply, DhtError>>;
     /// The entries stored locally, see `DumpLocal` of the interface.
     async fn dump_local(&mut self) -> zlink::Result<Result<DumpLocalReply, DhtError>>;
 }
@@ -598,28 +607,43 @@ mod service {
             })
         }
 
-        /// Deletes an entry, or an element of it with a selector.
+        /// Deletes an entry, or an element of it with a selector: replaces it by a
+        /// tombstone, which keeps it deleted and reserved for this node until it expires.
         /// Only the data owner may delete an entry.
+        /// Deleting an element that doesn't exist creates its tombstone.
+        /// `lifetime_secs` is the requested lifetime of a new tombstone; null requests the
+        /// default lifetime.
+        /// With `keep_alive`, this node refreshes the tombstone before it expires.
+        /// Returns the remaining lifetime of the tombstone.
         async fn delete(
             &self,
             key: Key,
             entry_type: EntryType,
             selector: Option<Selector>,
-        ) -> Result<(), ServiceError> {
+            lifetime_secs: Option<u64>,
+            keep_alive: Option<bool>,
+        ) -> Result<DeleteReply, ServiceError> {
             let delete = (|| {
                 let entry_type = api::EntryType::from(entry_type);
                 let selector = Selector::parse(selector)?;
                 api::Selector::check(entry_type, selector.as_ref(), false)?;
+                let lifetime = match lifetime_secs {
+                    Some(0) => return Err(api::Error::invalid_argument("lifetime_secs")),
+                    lifetime => lifetime.map(Duration::from_secs),
+                };
                 Ok(api::Delete {
                     key: key.key_id()?,
                     entry_type,
                     selector,
+                    lifetime,
+                    keep_alive: keep_alive.unwrap_or(false),
                 })
             })()
             .map_err(|e| ServiceError::new("Delete", e))?;
-            // the interface doesn't return the lifetime of the tombstone
             match self.request("Delete", Request::Delete(delete)).await? {
-                Answer::Delete(_) => Ok(()),
+                Answer::Delete(remaining) => Ok(DeleteReply {
+                    lifetime_secs: secs(remaining),
+                }),
                 other => Err(mismatch("Delete", &other)),
             }
         }
@@ -850,7 +874,7 @@ mod tests {
 
                 // not implemented by the core
                 let error = conn
-                    .delete(&key, EntryType::Single, None)
+                    .delete(&key, EntryType::Single, None, None, None)
                     .await
                     .unwrap_err();
                 let zlink::Error::VarlinkService(error) = error else {

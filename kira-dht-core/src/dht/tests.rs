@@ -419,10 +419,23 @@ impl Sim {
         entry_type: EntryType,
         selector: Option<api::Selector>,
     ) -> Result<Duration, api::Error> {
+        self.delete_with(id, key, entry_type, selector, false)
+    }
+
+    fn delete_with(
+        &mut self,
+        id: u128,
+        key: u128,
+        entry_type: EntryType,
+        selector: Option<api::Selector>,
+        keep_alive: bool,
+    ) -> Result<Duration, api::Error> {
         let request = Request::Delete(api::Delete {
             key: NodeId::from(key),
             entry_type,
             selector,
+            lifetime: Some(Duration::from_secs(600)),
+            keep_alive,
         });
         match self.call(id, request)? {
             Answer::Delete(lifetime) => Ok(lifetime),
@@ -1201,6 +1214,37 @@ fn keep_alive_stores_a_lost_entry_again() {
 
     sim.advance(Duration::from_secs(400));
     assert_eq!(sim.values(4, KEY), Ok(vec![b"kept".to_vec()]));
+}
+
+/// A kept-alive delete keeps the element deleted and reserved for its owner beyond the
+/// lifetime of the tombstone, even if the root lost it, and a later put of the owner
+/// writes the value over it.
+#[test]
+fn kept_alive_deletes_keep_the_key_reserved() {
+    let mut sim = Sim::new();
+    let config = config3();
+    sim.mesh(&[1, 2, 3, 4, 5, 6], &config);
+    // a delete of a key that doesn't exist creates the tombstone
+    sim.delete_with(6, KEY, EntryType::Single, None, true)
+        .unwrap();
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+
+    // the root and its k closest contacts restart empty
+    for id in [1, 2, 3, 4] {
+        sim.spawn(id, &config);
+        let others: Vec<u128> = (1..=6).filter(|other| *other != id).collect();
+        sim.knows(id, &others);
+    }
+    // beyond the lifetime of the tombstone, the refreshes recreated it
+    sim.advance(Duration::from_secs(900));
+    assert_eq!(
+        sim.put(5, KEY, EntryType::Single, None, b"other"),
+        Err(api::Error::PermissionDenied)
+    );
+    assert_eq!(sim.values(4, KEY), Err(api::Error::NotFound));
+
+    sim.put(6, KEY, EntryType::Single, None, b"mine").unwrap();
+    assert_eq!(sim.values(4, KEY), Ok(vec![b"mine".to_vec()]));
 }
 
 #[test]

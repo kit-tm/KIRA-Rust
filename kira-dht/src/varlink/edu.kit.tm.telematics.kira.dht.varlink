@@ -107,9 +107,21 @@ method Stat(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
   element: ?ElementStat
 )
 
-# Deletes an entry, or an element of it with a selector.
+# Deletes an entry, or an element of it with a selector: replaces it by a tombstone,
+# which keeps it deleted and reserved for this node until it expires.
 # Only the data owner may delete an entry.
-method Delete(key: Key, entry_type: EntryType, selector: ?Selector) -> ()
+# Deleting an element that doesn't exist creates its tombstone.
+# `lifetime_secs` is the requested lifetime of a new tombstone; null requests the default
+# lifetime.
+# With `keep_alive`, this node refreshes the tombstone before it expires.
+# Returns the remaining lifetime of the tombstone.
+method Delete(
+  key: Key,
+  entry_type: EntryType,
+  selector: ?Selector,
+  lifetime_secs: ?int,
+  keep_alive: ?bool
+) -> (lifetime_secs: int)
 
 # The entries stored locally on this node for diagnostics.
 method DumpLocal() -> (entries: []LocalEntry)

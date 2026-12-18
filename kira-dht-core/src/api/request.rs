@@ -86,6 +86,11 @@ pub struct Delete {
     pub entry_type: EntryType,
     /// The element, or the whole entry.
     pub selector: Option<Selector>,
+    /// Requested lifetime of the tombstone of an element that doesn't exist; the default
+    /// lifetime if [`None`].
+    pub lifetime: Option<Duration>,
+    /// Refresh the tombstone before it expires, keeping the element deleted.
+    pub keep_alive: bool,
 }
 
 /// Arguments of a request to query the metadata of a value in the DHT.
