@@ -9,14 +9,11 @@ use std::{
     future::Future,
 };
 
-use futures::{
-    StreamExt,
-    channel::mpsc::UnboundedReceiver,
-};
 use kira_r2kad::domain::UnderlayNeighborUpdate;
 use netlink_packet_netfilter::NetfilterMessage;
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_proto::ConnectionHandle;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{
     Level,
     Span,
@@ -92,7 +89,7 @@ impl<I> NativeFwdTables<I> {
         let attaching_ips = {
             let netlink = netlink.clone();
             async move {
-                while let Some(update) = underlay_updates.next().await {
+                while let Some(update) = underlay_updates.recv().await {
                     if let UnderlayNeighborUpdate::InterfaceUp(id) = update
                         && let Err(e) = netlink.attach_node_id_ip(&root_id, id).await
                     {

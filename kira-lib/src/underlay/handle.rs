@@ -7,16 +7,13 @@ use derive_more::derive::{
     Error,
     From,
 };
-use futures::{
-    SinkExt,
-    channel::{
-        mpsc::UnboundedSender,
-        oneshot,
-    },
-};
 use kira_forwarding::underlay::{
     UnderlayInformationProvider,
     UnderlayNeighborInformation,
+};
+use tokio::sync::{
+    mpsc::UnboundedSender,
+    oneshot,
 };
 
 // docs
@@ -97,7 +94,6 @@ impl UnderlayObserverHandle {
     ) -> Result<(), UnderlayObserverStoppedError> {
         self.tx
             .send(request)
-            .await
             .map_err(|_| UnderlayObserverStoppedError)
     }
 
@@ -196,26 +192,23 @@ impl UnderlayInformationProvider for UnderlayObserverHandle {
 
 #[cfg(test)]
 mod tests {
-    use futures::{
-        StreamExt,
-        channel::mpsc::unbounded,
-    };
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
 
     #[tokio::test]
     async fn a_dropped_response_is_an_error() {
-        let (tx, mut requests) = unbounded();
+        let (tx, mut requests) = unbounded_channel();
         let mut handle = UnderlayObserverHandle::new(tx);
         // the connection stops while handling the request
-        let connection = tokio::spawn(async move { drop(requests.next().await) });
+        let connection = tokio::spawn(async move { drop(requests.recv().await) });
         assert!(handle.get_available().await.is_err());
         connection.await.unwrap();
     }
 
     #[tokio::test]
     async fn a_closed_connection_is_an_error() {
-        let (tx, requests) = unbounded();
+        let (tx, requests) = unbounded_channel();
         drop(requests);
         let mut handle = UnderlayObserverHandle::new(tx);
         assert!(handle.get_available().await.is_err());

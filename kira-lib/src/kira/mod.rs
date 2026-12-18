@@ -25,7 +25,6 @@ use channels::{
     R2KadOutputChannels,
     Received,
 };
-use futures::StreamExt;
 pub use kira_forwarding::AsyncForwardingTables;
 use kira_forwarding::{
     domain::r2kad::ForwardingTablesUpdate,
@@ -103,9 +102,6 @@ mod buffer_size {
     ///
     /// Large so we don't stall if e.g. a link-failure produces many updates.
     pub const FORWARDING: usize = 128;
-
-    /// Buffer size of underlay updates.
-    pub const UNDERLAY: usize = 16;
 }
 
 /// Main KIRA protocol instance.
@@ -146,7 +142,7 @@ where
     pub fn with_components(
         r2kad: R2Kad<C, BUCKET_SIZE>,
         mut forwarding_tables: FT,
-        mut underlay_updates: UnderlayNeighborUpdatesRx,
+        underlay_updates: UnderlayNeighborUpdatesRx,
         mut pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
         mut pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
     ) -> Self {
@@ -166,21 +162,6 @@ where
                 }
             }
         }).unwrap();
-
-        // underlay observer
-        let (underlay_tx, underlay_rx) = mpsc::channel(buffer_size::UNDERLAY);
-        // adapt stream
-        tokio::task::Builder::new()
-            .name("Underlay Observer channel")
-            .spawn(async move {
-                while let Some(update) = underlay_updates.next().await {
-                    log::trace!(target: "underlay_observer::update", "Update: {update:?}");
-                    if underlay_tx.send(update).await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .unwrap();
 
         let (pm_receiver_tx, pm_receiver_rx) = mpsc::channel(buffer_size::RECV_MESSAGE);
         tokio::task::Builder::new().name("KIRA: Protocol Message Receiver channel").spawn(async move {
@@ -223,7 +204,7 @@ where
 
         let rx_channels = R2KadInputChannels {
             protocol_input: pm_receiver_rx,
-            underlay: underlay_rx,
+            underlay: underlay_updates,
             northbound: None,
             dropped_packets: None,
         };

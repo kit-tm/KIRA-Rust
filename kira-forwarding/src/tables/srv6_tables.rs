@@ -35,16 +35,13 @@ use std::{
     future::Future,
 };
 
-use futures::{
-    StreamExt,
-    channel::mpsc::{
-        UnboundedReceiver,
-        UnboundedSender,
-    },
-};
 use kira_r2kad::domain::UnderlayNeighborUpdate;
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_proto::ConnectionHandle;
+use tokio::sync::mpsc::{
+    UnboundedReceiver,
+    UnboundedSender,
+};
 use tracing::Level;
 
 use crate::{
@@ -151,7 +148,7 @@ impl<I> Srv6FwdTables<I> {
         let attaching = {
             let routes = attach_routes;
             let attach = async move {
-                while let Some(update) = underlay_updates.next().await {
+                while let Some(update) = underlay_updates.recv().await {
                     if let UnderlayNeighborUpdate::InterfaceUp(id) = update {
                         if let Err(e) = routes.attach_node_id_ip(&root_id, id).await {
                             log::error!(target: "srv6_fwd_table", "Attaching NodeIP to interface {id:?} failed: {e}");
@@ -162,7 +159,7 @@ impl<I> Srv6FwdTables<I> {
                     }
                     // the receiver may be gone on shutdown, the program stays attached until
                     // this future is dropped
-                    let _ = prepared_updates.unbounded_send(update);
+                    let _ = prepared_updates.send(update);
                 }
             };
             async move {

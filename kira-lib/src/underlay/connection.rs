@@ -110,7 +110,7 @@ pub struct UnderlayObserverConnection {
     // channels
     rt_messages: Option<UnboundedReceiver<NetlinkMessage<RouteNetlinkMessage>>>,
     updates_tx: Option<UnderlayNeighborUpdatesTx>,
-    handle_rx: Option<UnboundedReceiver<UnderlayObserverHandleRequest>>,
+    handle_rx: Option<tokio::sync::mpsc::UnboundedReceiver<UnderlayObserverHandleRequest>>,
 }
 
 impl UnderlayObserverConnection {
@@ -120,7 +120,7 @@ impl UnderlayObserverConnection {
         rt_handle: ConnectionHandle<RouteNetlinkMessage>,
         mut rt_messages: RtNetlinkReceiver,
         updates_tx: UnderlayNeighborUpdatesTx,
-        handle_rx: UnboundedReceiver<UnderlayObserverHandleRequest>,
+        handle_rx: tokio::sync::mpsc::UnboundedReceiver<UnderlayObserverHandleRequest>,
     ) -> std::io::Result<Self> {
         // TODO: move futures into poll
         let (mut init_tx, mut init_rx) = unbounded();
@@ -314,9 +314,7 @@ impl UnderlayObserverConnection {
                                         .updates_tx
                                         .as_mut()
                                         .unwrap()
-                                        .unbounded_send(UnderlayNeighborUpdate::InterfaceUp(
-                                            interface_id,
-                                        ))
+                                        .send(UnderlayNeighborUpdate::InterfaceUp(interface_id))
                                         .is_err()
                                     {
                                         let _ = self.updates_tx.take();
@@ -339,9 +337,7 @@ impl UnderlayObserverConnection {
                                         .updates_tx
                                         .as_mut()
                                         .unwrap()
-                                        .unbounded_send(UnderlayNeighborUpdate::InterfaceDown(
-                                            interface_id,
-                                        ))
+                                        .send(UnderlayNeighborUpdate::InterfaceDown(interface_id))
                                         .is_err()
                                     {
                                         let _ = self.updates_tx.take();
@@ -354,11 +350,9 @@ impl UnderlayObserverConnection {
                                             .updates_tx
                                             .as_mut()
                                             .unwrap()
-                                            .unbounded_send(
-                                                UnderlayNeighborUpdate::UnderlayNeighborDown(
-                                                    affected,
-                                                ),
-                                            )
+                                            .send(UnderlayNeighborUpdate::UnderlayNeighborDown(
+                                                affected,
+                                            ))
                                             .is_err()
                                         {
                                             let _ = self.updates_tx.take();
@@ -386,7 +380,7 @@ impl UnderlayObserverConnection {
         if let Some(handle_rx) = self.handle_rx.as_mut() {
             log::trace!(target: "underlay_observer::connection", "polling UnderlayObserverHandle");
             loop {
-                let request = handle_rx.poll_next_unpin(cx);
+                let request = handle_rx.poll_recv(cx);
                 let _span =
                     trace_span!(target: "underlay_observer::connection", "processing handle request", ?request)
                         .entered();
@@ -417,9 +411,8 @@ impl UnderlayObserverConnection {
                                 .updates_tx
                                 .as_mut()
                                 .map(|updates_tx| {
-                                    updates_tx.unbounded_send(
-                                        UnderlayNeighborUpdate::UnderlayNeighborDown(ulnid),
-                                    )
+                                    updates_tx
+                                        .send(UnderlayNeighborUpdate::UnderlayNeighborDown(ulnid))
                                 })
                                 .is_some_and(|s| s.is_err())
                         {
