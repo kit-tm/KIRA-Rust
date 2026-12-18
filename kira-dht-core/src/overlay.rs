@@ -12,7 +12,10 @@ use std::{
     net::Ipv6Addr,
 };
 
-use kira_r2kad::domain::NodeId;
+use kira_r2kad::domain::{
+    Ipv6Prefix16,
+    NodeId,
+};
 
 /// This node as reported by kirad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +24,20 @@ pub struct Node {
     pub id: NodeId,
     /// IPv6 address of this node.
     pub address: Ipv6Addr,
+    /// Prefix of the KeyIPs if the fast forwarding tier of this node routes them
+    /// (key-based routing); [`None`] otherwise.
+    pub key_ip_prefix: Option<Ipv6Prefix16>,
+}
+
+impl Node {
+    /// The KeyIP of `key`, routed to the node closest to it, if this node supports
+    /// key-based routing.
+    pub fn key_ip(&self, key: &NodeId) -> Option<Ipv6Addr> {
+        const KEY_BITS: u32 = Ipv6Addr::BITS - Ipv6Prefix16::LENGTH as u32;
+        self.key_ip_prefix.map(|prefix| {
+            Ipv6Addr::from_bits((u128::from(prefix.bits()) << KEY_BITS) | u128::from(*key))
+        })
+    }
 }
 
 /// An overlay contact of the routing table of kirad.
@@ -192,6 +209,7 @@ mod tests {
         Node {
             id: NodeId::from(id),
             address: Ipv6Addr::from_bits(id),
+            key_ip_prefix: None,
         }
     }
 

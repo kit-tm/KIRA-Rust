@@ -232,8 +232,8 @@ async fn follow_kirad(address: &str, core: mpsc::UnboundedSender<KiraEvent>) {
 }
 
 /// Connects to kirad: this node and a client for monitoring the contacts.
-async fn connect_kirad(address: &str) -> Result<(kira::Node, KiraClient), kira::ClientError> {
-    let node = KiraClient::connect(address)?.node().await?;
+async fn connect_kirad(address: &str) -> Result<(kira::NodeInfo, KiraClient), kira::ClientError> {
+    let node = KiraClient::connect(address)?.node_info().await?;
     Ok((node, KiraClient::connect(address)?))
 }
 
@@ -250,11 +250,13 @@ async fn watch_overlay(
     Ok(())
 }
 
-/// This node in the types of the DHT core.
-fn node(node: kira::Node) -> dht::Node {
+/// This node in the types of the DHT core, with the KeyIP prefix if its forwarding tier
+/// routes KeyIPs.
+fn node(node: kira::NodeInfo) -> dht::Node {
     dht::Node {
         id: node.id,
         address: node.address,
+        key_ip_prefix: node.key_routing.then_some(node.key_ip_prefix),
     }
 }
 

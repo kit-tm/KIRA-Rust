@@ -64,10 +64,18 @@ impl Dht {
             return Routed::Answer(self.fetched(fetch));
         }
 
-        let next_hop = self
-            .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.next_hop(&key).map(|contact| contact.address));
+        // the origin sends a Publish to the KeyIP of its key if this node supports key-based
+        // routing: it reaches the node kirad considers closest without passing the DHT
+        // modules in between. That node decides again on its own view and forwards to the
+        // NodeIP of its next hop: a KeyIP would be delivered to itself again.
+        let next_hop = self.overlay.as_ref().and_then(|overlay| {
+            let contact = overlay.next_hop(&key)?;
+            let key_ip = overlay.local().key_ip(&key);
+            Some(match (&request, key_ip) {
+                (KeyRouted::Publish(publish), Some(key_ip)) if publish.hops == 0 => key_ip,
+                _ => contact.address,
+            })
+        });
         match next_hop {
             Some(_) if request.hops() >= self.config.max_hops => {
                 Routed::Answer(rpc::Response::Error(RpcError::HopLimit))

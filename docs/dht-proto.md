@@ -431,15 +431,18 @@ hop is the root and answers. Every forward by a DHT module, including the first 
 a **DHT hop**; a request that exceeds `max_hops` DHT hops is answered with `HopLimit`.
 Responses go straight to the origin.
 
-A module forwards
+The origin sends
 
 * a `Publish` to the KeyIP of the key ID if its fast forwarding tier supports key-based routing
   (K1, K4), and to the NodeIP of its next hop otherwise;
 * a `Fetch` to the NodeIP of its next hop, so that every module on the way can answer it.
 
+Every other module forwards a request to the NodeIP of its next hop.
+
 By key-based routing, a `Publish` reaches the node that kirad considers closest to the key without
 passing the DHT modules in between. Its DHT module still decides on its own overlay view: if it
-knows a closer contact, e.g. while its view lags behind kirad, it forwards the `Publish` again.
+knows a closer contact, e.g. while its view lags behind kirad, it forwards the `Publish` to that
+contact's NodeIP, as kirad would deliver the KeyIP to itself again.
 A module whose node supports key-based routing MUST receive datagrams to the KeyIPs delivered to its
 node. A datagram to a KeyIP is dropped by nodes without key-based routing on its path, so a module
 SHOULD use key-based routing only if all nodes of the KIRA domain support it; a lost `Publish` is

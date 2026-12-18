@@ -50,6 +50,9 @@ use crate::{
     token::Token,
 };
 
+/// Prefix of the KeyIPs of nodes with key-based routing.
+const KEY_IP_PREFIX: kira_r2kad::domain::Ipv6Prefix16 = kira_r2kad::domain::DEFAULT_KEY_IP_PREFIX;
+
 /// The address of the node `id`.
 fn address(id: u128) -> Ipv6Addr {
     Ipv6Addr::from_bits(0xfc00 << 112 | id)
@@ -92,6 +95,12 @@ struct Sim {
     /// Responses to the client by nonce.
     client: BTreeMap<u64, rpc::Response>,
     next_nonce: u64,
+    /// Whether nodes spawned from now on support key-based routing: datagrams to a KeyIP
+    /// are delivered to the running node closest to the key.
+    key_routing: bool,
+    /// The node KeyIPs are delivered to instead of the closest one, e.g. while kirad's view
+    /// lags behind.
+    key_owner: Option<Ipv6Addr>,
 }
 
 impl Sim {
@@ -108,6 +117,8 @@ impl Sim {
             next_request: 0,
             client: BTreeMap::new(),
             next_nonce: 0,
+            key_routing: false,
+            key_owner: None,
         }
     }
 
@@ -122,11 +133,13 @@ impl Sim {
     fn spawn_with(&mut self, id: u128, config: &Config, secret: Secret) {
         let dht = Dht::new(config.clone(), secret, id as u64, self.now);
         self.nodes.insert(address(id), dht);
+        let key_ip_prefix = self.key_routing.then_some(KEY_IP_PREFIX);
         self.event(
             id,
             KiraEvent::Connected(Node {
                 id: NodeId::from(id),
                 address: address(id),
+                key_ip_prefix,
             }),
         );
     }
@@ -166,6 +179,7 @@ impl Sim {
         while let Some((to, datagram)) = self.in_flight.pop_front() {
             delivered += 1;
             assert!(delivered < MAX_DELIVERIES, "the network doesn't settle");
+            let to = self.key_route(to);
             if to == address(Self::CLIENT) {
                 let message = rpc::Message::decode(&datagram).unwrap();
                 let rpc::Body::Response(response) = message.body else {
@@ -176,6 +190,23 @@ impl Sim {
                 self.input(to, Input::Datagram(datagram));
             }
         }
+    }
+
+    /// The node a datagram to `to` is delivered to: the running node closest to the key of
+    /// a KeyIP, like key-based routing of the forwarding tier with a complete view.
+    fn key_route(&self, to: Ipv6Addr) -> Ipv6Addr {
+        if !KEY_IP_PREFIX.contains(&to) {
+            return to;
+        }
+        if let Some(owner) = self.key_owner {
+            return owner;
+        }
+        let key = to.to_bits() & ((1 << 112) - 1);
+        self.nodes
+            .keys()
+            .min_by_key(|node| (node.to_bits() & ((1 << 112) - 1)) ^ key)
+            .copied()
+            .unwrap_or(to)
     }
 
     /// The earliest timeout of all cores.
@@ -569,6 +600,36 @@ fn replicas_forward_fetches_of_missing_elements() {
     assert_eq!(sim.sent_by(1) - sent_by_root, 2);
 }
 
+/// With key-based routing, the origin sends a Publish to the KeyIP of its key: it reaches
+/// the root without passing the DHT modules in between. A Fetch still goes hop by hop, so
+/// that replicas on the path can answer it.
+#[test]
+fn publish_is_routed_by_key_ip() {
+    let mut sim = Sim::new();
+    sim.key_routing = true;
+    chain(&mut sim, Config::default());
+    let sent = sim.sent_by(2);
+    sim.put(8, KEY, EntryType::Single, None, b"v").unwrap();
+    // 2 forwarded the Stat that learns the revision, but not the Publish
+    assert_eq!(sim.sent_by(2) - sent, 1);
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.values(8, KEY), Ok(vec![b"v".to_vec()]));
+}
+
+/// The node a KeyIP is delivered to forwards a Publish to the NodeIP of a closer contact it
+/// knows, e.g. while kirad's view lags behind: a KeyIP would be delivered to itself again.
+#[test]
+fn key_routed_publish_is_forwarded_by_node_ip() {
+    let mut sim = Sim::new();
+    sim.key_routing = true;
+    chain(&mut sim, Config::default());
+    // key-based routing delivers to 2, which knows 1, the root
+    sim.key_owner = Some(address(2));
+    sim.put(8, KEY, EntryType::Single, None, b"v").unwrap();
+    assert!(sim.holds(1, KEY));
+    assert_eq!(sim.values(8, KEY), Ok(vec![b"v".to_vec()]));
+}
+
 #[test]
 fn hop_limit_stops_routing() {
     let mut sim = Sim::new();
@@ -837,6 +898,7 @@ fn entries_stored_while_disconnected_reach_the_root() {
         KiraEvent::Connected(Node {
             id: NodeId::from(9),
             address: address(9),
+            key_ip_prefix: None,
         }),
     );
     // 1 is the root of KEY and appears first
@@ -859,6 +921,7 @@ fn rejoin_128(sim: &mut Sim, config: &Config) {
         KiraEvent::Connected(Node {
             id: NodeId::from(128),
             address: address(128),
+            key_ip_prefix: None,
         }),
     );
     sim.knows(128, &[1, 129, 130, 131]);
@@ -920,6 +983,7 @@ fn received_entries_of_no_replica_drain_to_the_root() {
         KiraEvent::Connected(Node {
             id: NodeId::from(32),
             address: address(32),
+            key_ip_prefix: None,
         }),
     );
     // 32 seeds the entry at 16, which it takes for the new root; 16 drains it on
@@ -1070,6 +1134,7 @@ fn dislodged_entries_answer_no_fetches() {
         KiraEvent::Connected(Node {
             id: NodeId::from(128),
             address: address(128),
+            key_ip_prefix: None,
         }),
     );
     // the replicas 1, 2 and 3 reject its sync: the entry has another owner
@@ -1740,6 +1805,7 @@ fn received_elements_are_forwarded_at_once() {
         KiraEvent::Connected(Node {
             id: NodeId::from(8),
             address: address(8),
+            key_ip_prefix: None,
         }),
     );
 

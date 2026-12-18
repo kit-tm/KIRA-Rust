@@ -252,6 +252,7 @@ mod tests {
         kira.send(KiraEvent::Connected(Node {
             id: NodeId::from(1),
             address: Ipv6Addr::LOCALHOST,
+            key_ip_prefix: None,
         }))
         .unwrap();
 
