@@ -14,7 +14,6 @@ pub mod northbound;
 use std::{
     collections::HashMap,
     fmt::Debug,
-    marker::PhantomData,
     ops::Deref,
     sync::Mutex,
     time::Instant,
@@ -113,24 +112,15 @@ mod buffer_size {
 /// 3. [underlay observer](crate::underlay).
 /// 4. i/o implementation for sending and receiving protocol messages: [io](crate::io).
 #[derive(Debug)]
-pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
+pub struct Kira<C, const BUCKET_SIZE: usize> {
     r2kad: R2Kad<C, BUCKET_SIZE>,
-    _forwarding_tables: PhantomData<FT>,
 
     rx_channels: R2KadInputChannels,
     tx_channels: R2KadOutputChannels,
     subscriptions: Subscriptions,
 }
 
-impl<C, const BUCKET_SIZE: usize, FT, FTE> Kira<C, BUCKET_SIZE, FT>
-where
-    FT: AsyncForwardingTables + 'static,
-    FT: AsyncNodeIdTable<Error = FTE>,
-    FT: AsyncPathIdTable<Error = FTE>,
-    FT: AsyncKeyTable<Error = FTE>,
-    FTE: std::error::Error,
-    C: UseCaseContext, // root-id for API -- should probably be queried explicitly by API
-{
+impl<C, const BUCKET_SIZE: usize> Kira<C, BUCKET_SIZE> {
     /// Create fully functional [Kira] instance.
     ///
     /// It sets up various [tasks][tokio::task] for driving progress
@@ -139,13 +129,20 @@ where
     /// This method needs to be spawned inside a [tokio] runtime or it will panic.
     ///
     /// If you want to connect custom components for debugging use [Self::with_channels]
-    pub fn with_components(
+    pub fn with_components<FT, FTE>(
         r2kad: R2Kad<C, BUCKET_SIZE>,
         mut forwarding_tables: FT,
         underlay_updates: UnderlayNeighborUpdatesRx,
         mut pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
         mut pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
-    ) -> Self {
+    ) -> Self
+    where
+        FT: AsyncForwardingTables + 'static,
+        FT: AsyncNodeIdTable<Error = FTE>,
+        FT: AsyncPathIdTable<Error = FTE>,
+        FT: AsyncKeyTable<Error = FTE>,
+        FTE: std::error::Error,
+    {
         // forwarding tables
         let (fwtables_tx, mut fwtables_rx) = mpsc::channel(buffer_size::FORWARDING);
         tokio::task::Builder::new()
@@ -216,8 +213,7 @@ where
 
         Self::with_channels(r2kad, rx_channels, tx_channels)
     }
-}
-impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
+
     /// Connects a receiver of [northbound interface](kira_r2kad::use_cases::northbound)
     /// requests of overlay applications (e.g. the DHT module).
     pub fn with_northbound(mut self, receiver: channels::NorthboundReceiver) -> Self {
@@ -257,7 +253,6 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
     ) -> Self {
         Self {
             r2kad,
-            _forwarding_tables: Default::default(),
             rx_channels,
             tx_channels,
             subscriptions: Subscriptions::default(),
@@ -265,7 +260,7 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
     }
 }
 
-impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT>
+impl<C, const BUCKET_SIZE: usize> Kira<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
     C::Runtime: Deref<Target = R2KadRuntime>,

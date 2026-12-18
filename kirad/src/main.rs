@@ -605,12 +605,12 @@ async fn main() {
 ///
 /// Exits the process if the varlink service cannot be started.
 #[cfg(feature = "varlink")]
-fn serve_varlink<C, const BUCKET_SIZE: usize, FT>(
-    kira: Kira<C, BUCKET_SIZE, FT>,
+fn serve_varlink<C, const BUCKET_SIZE: usize>(
+    kira: Kira<C, BUCKET_SIZE>,
     address: &str,
     ip_prefixes: IpPrefixes,
     key_routing: bool,
-) -> Kira<C, BUCKET_SIZE, FT> {
+) -> Kira<C, BUCKET_SIZE> {
     if address == "none" {
         return kira;
     }
