@@ -287,7 +287,7 @@ impl Sim {
     }
 
     /// A Publish of the client via `via`.
-    fn store(
+    fn accept(
         &mut self,
         via: u128,
         key: u128,
@@ -484,12 +484,12 @@ fn chain(sim: &mut Sim, config: Config) {
 }
 
 #[test]
-fn store_is_routed_to_root_and_replicated() {
+fn publish_is_routed_to_root_and_replicated() {
     let mut sim = Sim::new();
     chain(&mut sim, Config::default());
 
     let sent_by_root = sim.sent_by(1);
-    let response = sim.store(8, KEY, 1, WirePublishMode::Write(Bytes(b"v".to_vec())));
+    let response = sim.accept(8, KEY, 1, WirePublishMode::Write(Bytes(b"v".to_vec())));
     assert_eq!(
         response,
         rpc::Response::Published(PublishRsp {
@@ -500,7 +500,7 @@ fn store_is_routed_to_root_and_replicated() {
     // the response and one direct store to the other replica, no digest round trip
     assert_eq!(sim.sent_by(1) - sent_by_root, 2);
 
-    // the root replicated to 2, which answers fetches on the path (DHT-6)
+    // the root replicated to 2, which answers fetches on the path
     assert_eq!(value(sim.fetch(2, KEY)), b"v");
     sim.set_down(1, true);
     assert_eq!(value(sim.fetch(8, KEY)), b"v");
@@ -515,13 +515,13 @@ fn root_answers_not_found_and_errors() {
         sim.fetch(8, KEY),
         Some(rpc::Response::Error(RpcError::NotFound))
     );
-    sim.store(8, KEY, 5, WirePublishMode::Write(Bytes(b"v".to_vec())));
+    sim.accept(8, KEY, 5, WirePublishMode::Write(Bytes(b"v".to_vec())));
     assert_eq!(
-        sim.store(8, KEY, 4, WirePublishMode::Refresh),
+        sim.accept(8, KEY, 4, WirePublishMode::Refresh),
         rpc::Response::Error(RpcError::Outdated { revision: 5 })
     );
     assert_eq!(
-        sim.store(8, KEY, 6, WirePublishMode::Delete),
+        sim.accept(8, KEY, 6, WirePublishMode::Delete),
         rpc::Response::Published(PublishRsp {
             created: false,
             lifetime: Millis(60_000),
@@ -537,8 +537,7 @@ fn root_answers_not_found_and_errors() {
 
 /// A replica on the path answers from its live entry, the whole Single, Array or
 /// Dictionary, even if the selected element is missing: it eventually holds the state of
-/// the root (DHT-11), so lookups of missing elements are spread across the replicas
-/// (DHT-6).
+/// the root, so lookups of missing elements are spread across the replicas.
 #[test]
 fn replicas_answer_missing_elements_of_their_entries() {
     let mut sim = Sim::new();
@@ -691,11 +690,11 @@ fn only_the_owner_changes_an_entry() {
     );
 
     let granted = sim.put(owner, KEY, EntryType::Single, None, b"c").unwrap();
-    // the tombstone expires with the entry (DHT-5)
+    // the tombstone expires with the entry
     let tombstone = sim.delete(owner, KEY, EntryType::Single, None).unwrap();
     assert!(Duration::ZERO < tombstone && tombstone <= granted);
     assert_eq!(sim.values(other, KEY), Err(api::Error::NotFound));
-    // the tombstone keeps the key until it expires (APP-5)
+    // the tombstone keeps the key until it expires
     assert_eq!(
         sim.put(other, KEY, EntryType::Single, None, b"d"),
         Err(api::Error::PermissionDenied)
@@ -783,8 +782,7 @@ fn dictionaries_and_arrays() {
     assert_eq!(sim.values(reader, 7), Ok(vec![b"x".to_vec()]));
 }
 
-/// Without contacts or kirad, a node is the root of every key for its own operations
-/// (DHT-21).
+/// Without contacts or kirad, a node is the root of every key for its own operations.
 #[test]
 fn isolated_node_is_root_of_every_key() {
     let mut sim = Sim::new();
@@ -810,8 +808,7 @@ fn isolated_node_is_root_of_every_key() {
     assert_eq!(sim.sent(), 0);
 }
 
-/// An entry stored while disconnected reaches its root once the node reconnects
-/// (DHT-13, DHT-21).
+/// An entry stored while disconnected reaches its root once the node reconnects.
 #[test]
 fn entries_stored_while_disconnected_reach_the_root() {
     let mut sim = Sim::new();
@@ -836,7 +833,7 @@ fn entries_stored_while_disconnected_reach_the_root() {
 }
 
 /// The isolated node 128 stores KEY, then learns 1, the closest node to the key, and
-/// 129, 130 and 131, its own 3 closest contacts: it transfers the entry to 1 (DHT-13).
+/// 129, 130 and 131, its own 3 closest contacts: it transfers the entry to 1.
 fn transfer_from_128(sim: &mut Sim, config: &Config) {
     sim.mesh(&[129, 130, 131], config);
     sim.spawn(128, config);
@@ -853,7 +850,7 @@ fn transfer_from_128(sim: &mut Sim, config: &Config) {
 }
 
 /// A node that isn't a replica of a key anymore deletes its entry once the closest node
-/// it knows confirmed to hold it, and syncs it nowhere else (DHT-17, DHT-24).
+/// it knows confirmed to hold it, and syncs it nowhere else.
 #[test]
 fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
     let mut sim = Sim::new();
@@ -884,7 +881,7 @@ fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
 
 /// A node that received an entry without being root or replica of its key, e.g. by a
 /// transfer from a node that didn't know the root, keeps it until the root confirmed to
-/// hold it (DHT-24).
+/// hold it.
 #[test]
 fn received_entries_of_no_replica_drain_to_the_root() {
     let mut sim = Sim::new();
@@ -928,8 +925,7 @@ fn received_entries_of_no_replica_drain_to_the_root() {
 }
 
 /// A root never deletes an entry it didn't transfer: it drains, restoring it
-/// periodically, until the new root confirms that it holds it or the entry expires
-/// (DHT-24).
+/// periodically, until the new root confirms that it holds it or the entry expires.
 #[test]
 fn entries_drain_until_the_transfer_is_confirmed() {
     let mut sim = Sim::new();
@@ -954,7 +950,7 @@ fn entries_drain_until_the_transfer_is_confirmed() {
 
 impl Sim {
     /// Lets the node `id` sync its draining entry `key` now, like its re-replication
-    /// does after the transfer failed (DHT-24).
+    /// does after the transfer failed.
     fn sync_draining(&mut self, id: u128, key: u128) {
         let dht = self.nodes.get_mut(&address(id)).expect("running");
         dht.sync_draining(NodeId::from(key));
@@ -979,7 +975,7 @@ fn failed_transfer_from_128(sim: &mut Sim) {
 }
 
 /// The new root that lacks a draining entry pulls it and only then acknowledges the
-/// digest, which ends the draining; with the Pull lost, it isn't confirmed (DHT-24).
+/// digest, which ends the draining; with the Pull lost, it isn't confirmed.
 #[test]
 fn draining_ends_once_the_new_root_pulled_the_entry() {
     let mut sim = Sim::new();
@@ -1002,7 +998,7 @@ fn draining_ends_once_the_new_root_pulled_the_entry() {
 }
 
 /// The new root that already holds a draining entry acknowledges the digest right away,
-/// without pulling (DHT-24).
+/// without pulling.
 #[test]
 fn draining_ends_at_once_if_the_new_root_holds_the_entry() {
     let mut sim = Sim::new();
@@ -1024,7 +1020,7 @@ fn draining_ends_at_once_if_the_new_root_holds_the_entry() {
 }
 
 /// A draining node that becomes root again, as the closer contacts vanished, keeps the
-/// entry as root (DHT-24).
+/// entry as root.
 #[test]
 fn draining_entries_return_to_root() {
     let mut sim = Sim::new();
@@ -1037,7 +1033,7 @@ fn draining_entries_return_to_root() {
 }
 
 /// A dislodged entry may be outdated, so the node forwards Fetches instead of answering
-/// them with it (DHT-6, DHT-17).
+/// them with it.
 #[test]
 fn dislodged_entries_answer_no_fetches() {
     let mut sim = Sim::new();
@@ -1064,7 +1060,7 @@ fn dislodged_entries_answer_no_fetches() {
     sim.knows(200, &[128]);
 
     // 1 isn't among the 3 closest contacts of 128 (129, 130 and 131): it drains the
-    // entry until 1 confirmed to hold the key (DHT-24), then it is dislodged
+    // entry until 1 confirmed to hold the key, then it is dislodged
     assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
     assert_eq!(sim.values(128, KEY), Ok(vec![b"net".to_vec()]));
     sim.advance(Duration::from_secs(10));
@@ -1099,7 +1095,7 @@ fn entries_move_to_a_closer_new_node() {
     sim.mesh(&[2, 3, 4, 5, 6], &config);
     sim.put(6, KEY, EntryType::Single, None, b"v").unwrap();
 
-    // 1 is closer than the root 2 and gets the entry from it (DHT-13)
+    // 1 is closer than the root 2 and gets the entry from it
     sim.spawn(1, &config);
     sim.knows(1, &[2, 3, 4, 5, 6]);
     for id in 2..=6 {
@@ -1228,7 +1224,7 @@ fn keep_alive_stops_when_another_node_owns_the_key() {
 }
 
 /// The values of a large Dictionary don't fit into one proactive Sync: they are sent
-/// in chunks, each acknowledged before the next (DHT-13).
+/// in chunks, each acknowledged before the next.
 #[test]
 fn large_seedings_are_sent_in_chunks() {
     let mut sim = Sim::new();
@@ -1254,13 +1250,13 @@ fn large_seedings_are_sent_in_chunks() {
     }
     assert_eq!(sim.dump(1)[0].elements.len(), 8);
     // one acknowledgement per chunk and no Pull; as root, 1 knows no closer node and
-    // doesn't forward the received pairs (DHT-22)
+    // doesn't forward the received pairs
     sim.advance(Duration::from_secs(10));
     assert_eq!(sim.sent_by(1), 4);
 }
 
 /// The values of a large Dictionary don't fit into one Pulled response: the receiver of
-/// a digest pulls the remaining pairs again (DHT-15).
+/// a digest pulls the remaining pairs again.
 #[test]
 fn large_digests_are_pulled_in_rounds() {
     let mut sim = Sim::new();
@@ -1293,7 +1289,7 @@ fn large_digests_are_pulled_in_rounds() {
     assert!(!sim.holds(2, KEY));
 
     // the next re-replication of 1, a digest; the ones sent while 2 was down count as
-    // recent syncs (DHT-14)
+    // recent syncs
     let sent = sim.sent_by(2);
     let deadline = sim.now + config.restore_interval * 2;
     while sim
@@ -1308,7 +1304,7 @@ fn large_digests_are_pulled_in_rounds() {
     assert_eq!(sim.sent_by(2) - sent, 4);
 }
 
-/// The seeding (DHT-13) is acknowledged and repeated until the new contact's
+/// The seeding is acknowledged and repeated until the new contact's
 /// DHT module answers.
 #[test]
 fn seeding_reaches_a_contact_whose_dht_starts_late() {
@@ -1363,7 +1359,7 @@ fn simulations_repeat_exactly() {
 }
 
 /// An entry a replica received reaches the root the sender doesn't know, although the
-/// syncs of the sender suppress the re-replication of the replica (DHT-22).
+/// syncs of the sender suppress the re-replication of the replica.
 #[test]
 fn received_entries_reach_the_root_behind_the_sender() {
     let mut sim = Sim::new();
@@ -1392,7 +1388,7 @@ fn received_entries_reach_the_root_behind_the_sender() {
 }
 
 /// Under churn of its closest contacts, a root delays the seeding at a new
-/// contact (DHT-23) instead of dropping it (DHT-13).
+/// contact instead of dropping it.
 #[test]
 fn churn_delays_seeding() {
     let mut sim = Sim::new();
@@ -1426,7 +1422,7 @@ fn churn_delays_seeding() {
 }
 
 /// A seeding is attempted 5 times, each attempt waiting twice as long as the
-/// one before, from about 3 s (DHT-13).
+/// one before, from about 3 s.
 #[test]
 fn seeding_backs_off() {
     let mut sim = Sim::new();
@@ -1467,7 +1463,7 @@ fn seeding_backs_off() {
 }
 
 /// A new contact whose DHT module comes up half a minute late still gets the proactive
-/// sync (DHT-13).
+/// sync.
 #[test]
 fn seeding_reaches_a_contact_up_after_half_a_minute() {
     let mut sim = Sim::new();
@@ -1493,7 +1489,7 @@ fn seeding_reaches_a_contact_up_after_half_a_minute() {
 }
 
 /// A root that remains a replica after the transfer drains until the new root confirmed
-/// it, then is a replica (DHT-24).
+/// it, then is a replica.
 #[test]
 fn draining_entries_end_as_replica() {
     let mut sim = Sim::new();
@@ -1518,7 +1514,7 @@ fn draining_entries_end_as_replica() {
 }
 
 /// The late acknowledgement of an earlier transfer doesn't confirm a later one to
-/// another node (DHT-24).
+/// another node.
 #[test]
 fn only_the_new_root_confirms_a_transfer() {
     let mut sim = Sim::new();
@@ -1548,7 +1544,7 @@ fn only_the_new_root_confirms_a_transfer() {
     assert_eq!(sim.dump(4)[0].role, api::Role::Draining);
 }
 
-/// The elements of a key received in several datagrams are forwarded at once (DHT-22).
+/// The elements of a key received in several datagrams are forwarded at once.
 #[test]
 fn received_elements_are_forwarded_at_once() {
     let mut sim = Sim::new();
@@ -1590,7 +1586,7 @@ fn received_elements_are_forwarded_at_once() {
 }
 
 /// A node draining an entry it is no replica of keeps it as replica when it becomes one
-/// again (DHT-24).
+/// again.
 #[test]
 fn dislodged_entries_drain_back_to_replica() {
     let mut sim = Sim::new();
@@ -1630,7 +1626,7 @@ fn dislodged_entries_drain_back_to_replica() {
 }
 
 /// A dislodged entry that receives values again drains again before it is dislodged,
-/// as they may be newer than what the closest node confirmed (DHT-24).
+/// as they may be newer than what the closest node confirmed.
 #[test]
 fn dislodged_entries_receiving_values_drain_again() {
     let mut sim = Sim::new();

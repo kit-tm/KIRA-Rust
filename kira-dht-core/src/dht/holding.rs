@@ -257,7 +257,7 @@ impl Dht {
     /// The holding state of the held entry `key`, for diagnostics.
     pub(super) fn role(&self, key: &KeyId) -> Role {
         match (&self.overlay, self.holding.get(key)) {
-            // without kirad, this node is the root of every key (DHT-21)
+            // without kirad, this node is the root of every key
             (None, _) => Role::Root,
             (Some(overlay), _) if overlay.is_root(key) => Role::Root,
             (_, Some(Holding::Draining(_))) => Role::Draining,

@@ -44,15 +44,15 @@ use crate::{
 /// Attempts of a Pull without a response.
 const PULL_ATTEMPTS: usize = 3;
 
-/// Attempts of a seeding or transfer without an acknowledgement (DHT-13).
+/// Attempts of a seeding or transfer without an acknowledgement.
 const SEEDING_ATTEMPTS: u32 = 5;
 
-/// Attempts of the acknowledged fallback sync of a draining entry (DHT-24); the next
+/// Attempts of the acknowledged fallback sync of a draining entry; the next
 /// re-replication round tries again.
 const FALLBACK_ATTEMPTS: u32 = 3;
 
 /// How long the first attempt of an acknowledged sync waits for its acknowledgement;
-/// doubled for each further attempt (DHT-13).
+/// doubled for each further attempt.
 const ACK_WAIT: Duration = Duration::from_secs(3);
 
 /// Budget for the units of one Sync or Pulled datagram, below
@@ -62,13 +62,13 @@ const SYNC_BUDGET: usize = 48 * 1024;
 /// Why this node sends an acknowledged sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SyncReason {
-    /// The values for a contact that appeared among the replicas (DHT-13).
+    /// The values for a contact that appeared among the replicas.
     Seeding,
     /// The values for a closer contact that appeared, the new root: the transfer of a
-    /// draining entry (DHT-24).
+    /// draining entry.
     Transfer,
     /// A digest for the closest contact, whose acknowledgement confirms a draining entry
-    /// whose transfer failed or that drains as no replica (DHT-24).
+    /// whose transfer failed or that drains as no replica.
     Fallback,
 }
 
@@ -128,8 +128,7 @@ pub(super) struct AckedSync {
 }
 
 impl Dht {
-    /// Merges a received Sync and pulls the values this node needs from its sender
-    /// (DHT-15).
+    /// Merges a received Sync and pulls the values this node needs from its sender.
     ///
     /// A Sync asking for an acknowledgement is acknowledged once this node holds the units
     /// it takes: right away, or after pulling the values it lacks.
@@ -152,7 +151,7 @@ impl Dht {
     }
 
     /// This node obtained the values of `units` of `key` from `from`: a dislodged entry
-    /// drains again, and a replica forwards them (DHT-22, DHT-24).
+    /// drains again, and a replica forwards them.
     fn obtained(&mut self, from: Origin, key: KeyId, units: &Units) {
         self.obtained_values(key);
         self.forward_received(from, key, units);
@@ -213,7 +212,7 @@ impl Dht {
 
     /// Sends one attempt of the current Sync of `sync`.
     ///
-    /// The attempt waits `jitter(ACK_WAIT × 2^attempt)` plus the churn delay (DHT-23)
+    /// The attempt waits `jitter(ACK_WAIT × 2^attempt)` plus the churn delay
     /// for the acknowledgement.
     fn send_attempt(&mut self, sync: AckedSync) {
         let attempt = sync.attempt;
@@ -271,8 +270,7 @@ impl Dht {
         }
     }
 
-    /// An acknowledged sync failed for good: a transfer falls back to re-replication
-    /// (DHT-24).
+    /// An acknowledged sync failed for good: a transfer falls back to re-replication.
     fn sync_failed(&mut self, attempt: Attempt) {
         if attempt.reason == SyncReason::Transfer {
             self.transfer_failed(attempt.key, attempt.to);
@@ -320,7 +318,7 @@ impl Dht {
     }
 
     /// Pulls the `needed` units of `key` from `from`, the sender of a Sync, and merges
-    /// them (DHT-15).
+    /// them.
     ///
     /// A response holds as many units as fit into one datagram, so the remaining pairs are
     /// pulled again as long as some arrive ([Dht::pull_done]).

@@ -1,5 +1,5 @@
 //! [Varlink](https://varlink.org) service `edu.kit.tm.telematics.kira.dht` exposing the
-//! [application interface](kira_dht_core::api) of the DHT to locally running applications (APP-8).
+//! [application interface](kira_dht_core::api) of the DHT to locally running applications.
 //!
 //! See `edu.kit.tm.telematics.kira.dht.varlink` for the definition of the interface.
 //! The service validates and converts the arguments and forwards each call as a
@@ -63,7 +63,7 @@ pub const DEFAULT_ADDRESS: &str = "unix:/run/edu.kit.tm.telematics.kira.dht";
 // Types of the interface (see `edu.kit.tm.telematics.kira.dht.varlink`)
 // ---------------------------------------------------------------------------
 
-/// Identifies an entry (APP-DM-4). Exactly one field must be set.
+/// Identifies an entry. Exactly one field must be set.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct Key {
     /// Application key, mapped to a key ID by SHAKE-256 (ADR-0004).
@@ -92,7 +92,7 @@ impl Key {
     }
 }
 
-/// Type of an entry (APP-DM-1 to APP-DM-3).
+/// Type of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 #[serde(rename_all = "lowercase")]
 #[zlink(rename_all = "lowercase")]
@@ -123,7 +123,7 @@ impl From<api::EntryType> for EntryType {
     }
 }
 
-/// Selects an element of an entry (APP-DM-5). At most one field may be set.
+/// Selects an element of an entry. At most one field may be set.
 /// Single entries take no selector.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct Selector {
@@ -218,7 +218,7 @@ pub struct LocalElement {
     pub size: u64,
 }
 
-/// An entry stored locally on this node (APP-7).
+/// An entry stored locally on this node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct LocalEntry {
     /// Key ID as hexadecimal string.
@@ -264,7 +264,7 @@ pub struct DumpLocalReply {
     pub entries: Vec<LocalEntry>,
 }
 
-/// Errors of the interface (APP-OP-10).
+/// Errors of the interface.
 #[derive(Debug, Clone, PartialEq, Eq, zlink::ReplyError, introspect::ReplyError)]
 #[zlink(interface = "edu.kit.tm.telematics.kira.dht")]
 pub enum DhtError {
@@ -329,7 +329,7 @@ impl ServiceError {
 /// Each method returns the error of the connection, or the reply of the service.
 #[zlink::proxy("edu.kit.tm.telematics.kira.dht")]
 pub trait DhtProxy {
-    /// Stores a value (APP-OP-1), see `Put` of the interface.
+    /// Stores a value, see `Put` of the interface.
     async fn put(
         &mut self,
         key: &Key,
@@ -339,28 +339,28 @@ pub trait DhtProxy {
         lifetime_secs: Option<u64>,
         keep_alive: Option<bool>,
     ) -> zlink::Result<Result<PutReply, DhtError>>;
-    /// Fetches the value of an entry (APP-OP-2), see `Get` of the interface.
+    /// Fetches the value of an entry, see `Get` of the interface.
     async fn get(
         &mut self,
         key: &Key,
         entry_type: Option<EntryType>,
         selector: Option<&Selector>,
     ) -> zlink::Result<Result<GetReply, DhtError>>;
-    /// Fetches the metadata of an entry (APP-OP-3), see `Stat` of the interface.
+    /// Fetches the metadata of an entry, see `Stat` of the interface.
     async fn stat(
         &mut self,
         key: &Key,
         entry_type: Option<EntryType>,
         selector: Option<&Selector>,
     ) -> zlink::Result<Result<StatReply, DhtError>>;
-    /// Deletes an entry or an element of it (APP-OP-4), see `Delete` of the interface.
+    /// Deletes an entry or an element of it, see `Delete` of the interface.
     async fn delete(
         &mut self,
         key: &Key,
         entry_type: EntryType,
         selector: Option<&Selector>,
     ) -> zlink::Result<Result<(), DhtError>>;
-    /// The entries stored locally (APP-7), see `DumpLocal` of the interface.
+    /// The entries stored locally, see `DumpLocal` of the interface.
     async fn dump_local(&mut self) -> zlink::Result<Result<DumpLocalReply, DhtError>>;
 }
 
@@ -495,10 +495,10 @@ mod service {
         types = [Key, EntryType, Selector, Element, ElementStat, Role, LocalElement, LocalEntry]
     )]
     impl DhtVarlink {
-        /// Stores a value (APP-OP-1). Creates the entry or element, or overwrites it.
+        /// Stores a value. Creates the entry or element, or overwrites it.
         /// Only the data owner may update an existing entry.
         /// `lifetime_secs` is the requested lifetime; null requests the default lifetime.
-        /// With `keep_alive`, this node refreshes the entry before it expires (APP-3).
+        /// With `keep_alive`, this node refreshes the entry before it expires.
         /// Returns the granted lifetime, which may be shorter than requested.
         async fn put(
             &self,
@@ -539,7 +539,7 @@ mod service {
             })
         }
 
-        /// Fetches the value of an entry (APP-OP-2).
+        /// Fetches the value of an entry.
         /// Without a selector, all elements of an array or dictionary are returned.
         /// If `entry_type` is given, it must match the type of the entry.
         async fn get(
@@ -565,7 +565,7 @@ mod service {
             })
         }
 
-        /// Fetches the metadata of an entry (APP-OP-3).
+        /// Fetches the metadata of an entry.
         /// `owned` is set if this node is the data owner.
         /// `element` is only set for dictionaries with a selector.
         /// If `entry_type` is given, it must match the type of the entry.
@@ -598,7 +598,7 @@ mod service {
             })
         }
 
-        /// Deletes an entry, or an element of it with a selector (APP-OP-4).
+        /// Deletes an entry, or an element of it with a selector.
         /// Only the data owner may delete an entry.
         async fn delete(
             &self,
@@ -617,14 +617,14 @@ mod service {
                 })
             })()
             .map_err(|e| ServiceError::new("Delete", e))?;
-            // the interface doesn't return the lifetime of the tombstone (APP-OP-4)
+            // the interface doesn't return the lifetime of the tombstone
             match self.request("Delete", Request::Delete(delete)).await? {
                 Answer::Delete(_) => Ok(()),
                 other => Err(mismatch("Delete", &other)),
             }
         }
 
-        /// The entries stored locally on this node for diagnostics (APP-7).
+        /// The entries stored locally on this node for diagnostics.
         async fn dump_local(&self) -> Result<DumpLocalReply, ServiceError> {
             let entries = match self.request("DumpLocal", Request::DumpLocal).await? {
                 Answer::DumpLocal(entries) => entries,

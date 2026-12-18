@@ -1,4 +1,4 @@
-//! The churn signal (DHT-23): how much the closest contacts of this node change.
+//! The churn signal: how much the closest contacts of this node change.
 //!
 //! The contact changes of the innermost 4 buckets of kirad are counted per window,
 //! relative to the contacts these buckets hold (4 × bucket size). The relative churn of

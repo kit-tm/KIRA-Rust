@@ -7,7 +7,7 @@
 # Lifetimes are durations in seconds.
 interface edu.kit.tm.telematics.kira.dht
 
-# Identifies an entry (APP-DM-4). Exactly one field must be set.
+# Identifies an entry. Exactly one field must be set.
 type Key (
   # Application key, mapped to a key ID by SHAKE-256 (ADR-0004).
   name: ?string,
@@ -15,10 +15,10 @@ type Key (
   id: ?string
 )
 
-# Type of an entry (APP-DM-1 to APP-DM-3).
+# Type of an entry.
 type EntryType (single, array, dictionary)
 
-# Selects an element of an entry (APP-DM-5). At most one field may be set.
+# Selects an element of an entry. At most one field may be set.
 # Single entries take no selector.
 type Selector (
   # Index of an element of an array.
@@ -63,7 +63,7 @@ type LocalElement (
   size: int
 )
 
-# An entry stored locally on this node (APP-7).
+# An entry stored locally on this node.
 type LocalEntry (
   # Key ID as hexadecimal string.
   key_id: string,
@@ -72,10 +72,10 @@ type LocalEntry (
   elements: []LocalElement
 )
 
-# Stores a value (APP-OP-1). Creates the entry or element, or overwrites it.
+# Stores a value. Creates the entry or element, or overwrites it.
 # Only the data owner may update an existing entry.
 # `lifetime_secs` is the requested lifetime; null requests the default lifetime.
-# With `keep_alive`, this node refreshes the entry before it expires (APP-3).
+# With `keep_alive`, this node refreshes the entry before it expires.
 # Returns the granted lifetime, which may be shorter than requested.
 method Put(
   key: Key,
@@ -86,7 +86,7 @@ method Put(
   keep_alive: ?bool
 ) -> (lifetime_secs: int)
 
-# Fetches the value of an entry (APP-OP-2).
+# Fetches the value of an entry.
 # Without a selector, all elements of an array or dictionary are returned.
 # If `entry_type` is given, it must match the type of the entry.
 method Get(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
@@ -94,7 +94,7 @@ method Get(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
   elements: []Element
 )
 
-# Fetches the metadata of an entry (APP-OP-3).
+# Fetches the metadata of an entry.
 # `owned` is set if this node is the data owner.
 # `element` is only set for dictionaries with a selector.
 # If `entry_type` is given, it must match the type of the entry.
@@ -106,11 +106,11 @@ method Stat(key: Key, entry_type: ?EntryType, selector: ?Selector) -> (
   element: ?ElementStat
 )
 
-# Deletes an entry, or an element of it with a selector (APP-OP-4).
+# Deletes an entry, or an element of it with a selector.
 # Only the data owner may delete an entry.
 method Delete(key: Key, entry_type: EntryType, selector: ?Selector) -> ()
 
-# The entries stored locally on this node for diagnostics (APP-7).
+# The entries stored locally on this node for diagnostics.
 method DumpLocal() -> (entries: []LocalEntry)
 
 # There is no live entry or element under the key.

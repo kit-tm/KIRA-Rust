@@ -60,9 +60,9 @@ use crate::{
         RpcError,
     },
     store::{
+        Rejected,
         Sender,
         Store,
-        StoreError,
         Units,
     },
     token::Secret,
@@ -95,8 +95,7 @@ pub enum KiraEvent {
     Contact(ContactEvent),
     /// Lost the connection to kirad.
     ///
-    /// Until it reconnects, this node is the root of every key for its own operations
-    /// (DHT-21).
+    /// Until it reconnects, this node is the root of every key for its own operations.
     Disconnected,
 }
 
@@ -150,17 +149,15 @@ enum Purpose {
 }
 
 /// A task triggered by an event that waits for its time: a jittered delay plus the churn
-/// delay (DHT-23).
+/// delay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Scheduled {
-    /// Seeding `key` at the new contact `to`, or transferring it if `to` is closer
-    /// (DHT-13).
+    /// Seeding `key` at the new contact `to`, or transferring it if `to` is closer.
     Seed { to: Ipv6Addr, key: KeyId },
-    /// The first fallback sync of the entry `key` this node drains as no replica
-    /// (DHT-24).
+    /// The first fallback sync of the entry `key` this node drains as no replica.
     Dislodge { key: KeyId },
     /// A one-way Sync of the `units` of `key` this node received from the nodes `from`
-    /// at its closer contacts (DHT-22).
+    /// at its closer contacts.
     Forward {
         key: KeyId,
         units: Units,
@@ -218,11 +215,11 @@ pub struct Dht {
     responses: VecDeque<(RequestId, Response)>,
     next_collect: Instant,
     next_re_replication: Instant,
-    /// How much the closest contacts change (DHT-23).
+    /// How much the closest contacts change.
     churn: churn::Churn,
     /// Tasks triggered by events and when they are due.
     scheduled: Vec<(Instant, Scheduled)>,
-    /// The stored holding state of entries: draining or dislodged (DHT-24).
+    /// The stored holding state of entries: draining or dislodged.
     holding: BTreeMap<KeyId, Holding>,
 }
 
@@ -435,7 +432,7 @@ impl Dht {
         self.churn.clone()
     }
 
-    /// Runs `task` after `base` plus the churn delay (DHT-23); right away if both are zero.
+    /// Runs `task` after `base` plus the churn delay; right away if both are zero.
     fn schedule(&mut self, base: Duration, task: Scheduled) {
         let delay = base + self.churn.delay(self.now);
         if delay.is_zero() {
@@ -458,7 +455,7 @@ impl Dht {
         }
     }
 
-    /// Whether `event` changes the valid contacts among the innermost 4 buckets (DHT-23).
+    /// Whether `event` changes the valid contacts among the innermost 4 buckets.
     ///
     /// Notifications of contacts that stay valid or invalid change nothing.
     fn is_inner_change(&self, event: &ContactEvent) -> bool {
@@ -548,7 +545,7 @@ impl Dht {
         }
     }
 
-    /// Who `sender` is for `key` from this node's view (DHT-2).
+    /// Who `sender` is for `key` from this node's view.
     fn sender(&self, key: &KeyId, sender: &NodeId) -> Sender {
         if self
             .overlay
@@ -562,15 +559,15 @@ impl Dht {
     }
 }
 
-impl From<StoreError> for RpcError {
-    fn from(e: StoreError) -> Self {
+impl From<Rejected> for RpcError {
+    fn from(e: Rejected) -> Self {
         match e {
-            StoreError::Unsupported => Self::Unsupported,
-            StoreError::Token => Self::Token,
-            StoreError::Outdated { revision } => Self::Outdated { revision },
-            StoreError::NotFound => Self::NotFound,
-            StoreError::TooLarge => Self::TooLarge,
-            StoreError::Invalid => Self::Invalid,
+            Rejected::Unsupported => Self::Unsupported,
+            Rejected::Token => Self::Token,
+            Rejected::Outdated { revision } => Self::Outdated { revision },
+            Rejected::NotFound => Self::NotFound,
+            Rejected::TooLarge => Self::TooLarge,
+            Rejected::Invalid => Self::Invalid,
         }
     }
 }

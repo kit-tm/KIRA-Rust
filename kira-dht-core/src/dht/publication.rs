@@ -29,9 +29,9 @@ use crate::{
         WireOption,
     },
     store::{
+        Publication,
+        PublishMode,
         Sender,
-        StoreMode,
-        StoreRequest,
         Target,
         Units,
     },
@@ -47,8 +47,8 @@ impl Dht {
             tracing::warn!(?request, "Answering RPC while not connected to kirad");
         }
 
-        // every node on the path answers a Fetch or Stat if it holds a live entry as replica (DHT-6)
-        // a dislodged entry may be outdated, so it isn't used (DHT-17)
+        // every node on the path answers a Fetch or Stat if it holds a live entry as replica
+        // a dislodged entry may be outdated, so it isn't used
         if let KeyRouted::Fetch(fetch) = &request
             && self
                 .overlay
@@ -93,14 +93,14 @@ impl Dht {
             _ => Units::All,
         };
         let refresh = matches!(request.mode, crate::rpc::WirePublishMode::Refresh);
-        let result = self.store.store(
-            StoreRequest {
+        let result = self.store.accept(
+            Publication {
                 key: request.key,
                 target,
                 revision: request.revision,
                 lifetime: request.lifetime.into(),
                 token: request.token,
-                mode: StoreMode::from(request.mode.clone()),
+                mode: PublishMode::from(request.mode.clone()),
             },
             self.config.max_lifetime,
             self.now,
@@ -116,7 +116,7 @@ impl Dht {
                     });
                 }
                 rpc::Response::Published(PublishRsp {
-                    created: matches!(stored, crate::store::Stored::Created(_)),
+                    created: matches!(stored, crate::store::Accepted::Created(_)),
                     lifetime: stored.lifetime().into(),
                 })
             }
@@ -178,7 +178,7 @@ impl Dht {
     }
 
     /// Replicates a Write or Delete the root accepted directly to the *k* closest contacts
-    /// to the key, which store it without a digest round trip (DHT-11).
+    /// to the key, which store it without a digest round trip.
     ///
     /// `request` carries the granted lifetime.
     fn replicate(&mut self, request: PublishReq) {
@@ -199,7 +199,7 @@ impl Dht {
     }
 
     /// Syncs the refreshed `units` of `key` at the *k* closest contacts to it with a
-    /// digest: replicas with the current revision only take the new lifetime (DHT-15).
+    /// digest: replicas with the current revision only take the new lifetime.
     fn replicate_refresh(&mut self, key: KeyId, units: Units) {
         let replicas = self.other_replicas(&key);
         if replicas.is_empty() {
@@ -211,9 +211,9 @@ impl Dht {
         }
     }
 
-    /// Applies a Write or Delete replicated by the root (DHT-11).
+    /// Applies a Write or Delete replicated by the root.
     ///
-    /// Authoritative if no valid contact is closer to the key than the sender (DHT-2);
+    /// Authoritative if no valid contact is closer to the key than the sender;
     /// otherwise, e.g. while the overlay views differ, the rules of the root apply.
     pub(super) fn replicated(&mut self, request: PublishReq) {
         let sender = self.sender(&request.key, &request.origin.id);
@@ -225,23 +225,23 @@ impl Dht {
                 return;
             }
         };
-        let request = StoreRequest {
+        let request = Publication {
             key,
             target,
             revision: request.revision,
             lifetime: request.lifetime.into(),
             token: request.token,
-            mode: StoreMode::from(request.mode),
+            mode: PublishMode::from(request.mode),
         };
         let result = match sender {
-            Sender::Authoritative => self.store.store_authoritative(request, self.now),
+            Sender::Authoritative => self.store.apply_replicate(request, self.now),
             Sender::Peer => self
                 .store
-                .store(request, self.config.max_lifetime, self.now)
+                .accept(request, self.config.max_lifetime, self.now)
                 .map(|_| ()),
         };
         match result {
-            // a newer revision may reach a dislodged entry: it drains again (DHT-24)
+            // a newer revision may reach a dislodged entry: it drains again
             Ok(()) => self.obtained_values(key),
             Err(e) => {
                 tracing::debug!(%key, ?sender, error = ?e, "Replicated store not applied")

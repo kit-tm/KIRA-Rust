@@ -45,7 +45,7 @@ use crate::{
     store::{
         Content,
         Elements,
-        StoreMode,
+        PublishMode,
         SyncEntry,
         SyncUnit,
         UnitStat,
@@ -243,7 +243,7 @@ pub enum WirePublishMode {
     Refresh,
 }
 
-impl From<WirePublishMode> for StoreMode {
+impl From<WirePublishMode> for PublishMode {
     fn from(mode: WirePublishMode) -> Self {
         match mode {
             WirePublishMode::Write(value) => Self::Write(value.0),
@@ -253,12 +253,12 @@ impl From<WirePublishMode> for StoreMode {
     }
 }
 
-impl From<StoreMode> for WirePublishMode {
-    fn from(mode: StoreMode) -> Self {
+impl From<PublishMode> for WirePublishMode {
+    fn from(mode: PublishMode) -> Self {
         match mode {
-            StoreMode::Write(value) => Self::Write(Bytes(value)),
-            StoreMode::Delete => Self::Delete,
-            StoreMode::Refresh => Self::Refresh,
+            PublishMode::Write(value) => Self::Write(Bytes(value)),
+            PublishMode::Delete => Self::Delete,
+            PublishMode::Refresh => Self::Refresh,
         }
     }
 }

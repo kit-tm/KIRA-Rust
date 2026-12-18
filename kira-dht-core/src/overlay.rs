@@ -161,7 +161,7 @@ impl Overlay {
     }
 
     /// The `k` closest contacts to `key`, closest first: the nodes a replica syncs an
-    /// entry at (DHT-14).
+    /// entry at.
     ///
     /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).
     pub fn other_replicas(&self, key: &NodeId, k: usize) -> Vec<&Contact> {
@@ -172,7 +172,7 @@ impl Overlay {
     }
 
     /// The contacts closer to `key` than this node and the `k` closest contacts to `key`,
-    /// closest first: the nodes a replica forwards received elements to (DHT-22).
+    /// closest first: the nodes a replica forwards received elements to.
     ///
     /// Empty if this node isn't a replica of `key` ([Overlay::is_replica]).
     pub fn forward_targets(&self, key: &NodeId, k: usize) -> Vec<&Contact> {

@@ -34,17 +34,17 @@ use crate::{
     util::jitter,
 };
 
-/// Delay of forwarding received elements, jittered (DHT-22): the elements of a key that
+/// Delay of forwarding received elements, jittered: the elements of a key that
 /// arrive in several datagrams are forwarded at once.
 pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 
 impl Dht {
     /// A valid contact appeared: the root of an entry seeds it at the contact if the
-    /// contact is among the *k* closest contacts to the key (DHT-13).
+    /// contact is among the *k* closest contacts to the key.
     ///
     /// Nodes that weren't root don't push entries to appearing contacts. If the contact is
     /// closer, it is the new root: this node transfers the entry and keeps it until the
-    /// contact confirms that it holds it (DHT-24).
+    /// contact confirms that it holds it.
     pub(super) fn seed(&mut self, contact: &Contact) {
         let k = self.config.redundancy;
         let keys: Vec<(KeyId, bool)> = {
@@ -90,11 +90,11 @@ impl Dht {
     }
 
     /// Forwards the `units` of `key` this node received from `from` after
-    /// `jitter(FORWARD_DELAY)` plus the churn delay (DHT-22).
+    /// `jitter(FORWARD_DELAY)` plus the churn delay.
     ///
     /// The node that sent the entry may not know the root: otherwise the entry would wait
     /// for the re-replication of a node that knows it, which the syncs of the sender keep
-    /// suppressing (DHT-14). Elements of the key received meanwhile join the forward.
+    /// suppressing. Elements of the key received meanwhile join the forward.
     pub(super) fn forward_received(&mut self, from: Origin, key: KeyId, units: &Units) {
         let pending = self.scheduled.iter_mut().find_map(|(_, task)| match task {
             Scheduled::Forward {
@@ -126,10 +126,10 @@ impl Dht {
 
     /// Syncs the received `units` of `key` one-way at the contacts closer to the key and
     /// the *k* closest contacts, except the senders `from`, if this node is a replica and
-    /// knows a closer node to the key (DHT-22).
+    /// knows a closer node to the key.
     ///
     /// Nodes holding the revision pull nothing and stop the forwarding. A node that is no
-    /// replica of the key drains the entry instead (DHT-24).
+    /// replica of the key drains the entry instead.
     pub(super) fn forward(&mut self, key: KeyId, units: &Units, from: &BTreeSet<NodeId>) {
         let k = self.config.redundancy;
         let targets: Vec<Ipv6Addr> = match &self.overlay {
@@ -137,7 +137,7 @@ impl Dht {
                 tracing::debug!(%key, "Not forwarding received elements: no closer node known");
                 return;
             }
-            // it drains the entry instead (DHT-24)
+            // it drains the entry instead
             Some(overlay) if !overlay.is_replica(&key, k) => return,
             Some(overlay) => overlay
                 .forward_targets(&key, k)
@@ -155,10 +155,10 @@ impl Dht {
 
     /// Syncs every entry this node is a replica of at the other *k*−1 replicas with a
     /// digest, unless a sync with the current revision was sent or received within the
-    /// restore interval (DHT-14).
+    /// restore interval.
     ///
     /// Draining entries whose confirmation falls back to re-replication are synced
-    /// regardless, and the closest contact confirms that it holds them (DHT-24).
+    /// regardless, and the closest contact confirms that it holds them.
     pub(super) fn re_replicate(&mut self) {
         self.settle_holding();
         let fallbacks = self.draining_fallbacks();
@@ -198,8 +198,7 @@ impl Dht {
     }
 
     /// Syncs the draining entry `key` with a digest at the *k* closest contacts to it; the
-    /// closest acknowledges it once it holds the entry, which confirms the draining
-    /// (DHT-24).
+    /// closest acknowledges it once it holds the entry, which confirms the draining.
     ///
     /// A dislodged entry is only synced at the closest contact: this node is no replica.
     pub(super) fn sync_draining(&mut self, key: KeyId) {
@@ -226,9 +225,8 @@ impl Dht {
         }
     }
 
-    /// Removes expired entries (including tombstones) (DHT-16), and the dislodged entries:
-    /// those this node is no replica of and that a closer node confirmed to hold
-    /// (DHT-17).
+    /// Removes expired entries (including tombstones), and the dislodged entries:
+    /// those this node is no replica of and that a closer node confirmed to hold.
     pub(super) fn collect(&mut self) {
         let now = self.now;
         let expired = self.store.collect(now);

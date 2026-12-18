@@ -119,13 +119,13 @@ pub enum Role {
     /// One of the replicas of the key.
     Replica,
     /// Was root of the key; holds the entry until the new root confirmed that it holds
-    /// it (DHT-24).
+    /// it.
     Draining,
     /// No longer a replica of the key.
     ///
     /// Deleted by the next periodic collect; until then never synced or used to answer
-    /// a Fetch or Stat (DHT-17).
+    /// a Fetch or Stat.
     Dislodged,
-    /// Cached the entry (OFR-4).
+    /// Cached the entry.
     Cache,
 }

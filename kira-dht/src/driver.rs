@@ -241,7 +241,7 @@ mod tests {
         response.await.unwrap()
     }
 
-    /// A node without contacts stores its entries itself (DHT-21).
+    /// A node without contacts stores its entries itself.
     #[tokio::test]
     async fn drives_the_core() {
         let link = UdpLink::bind(0).unwrap();

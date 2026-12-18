@@ -195,25 +195,25 @@ pub enum Target {
     WholeArray,
     /// A pair of a Dictionary.
     Pair(String),
-    /// All pairs of a Dictionary, or of its requester for a Delete or Refresh (APP-1).
+    /// All pairs of a Dictionary, or of its requester for a Delete or Refresh.
     AllPairs,
 }
 
 impl Target {
     /// The target of `selector` in an entry of `entry_type`.
     ///
-    /// A Single entry takes no selector ([StoreError::Invalid]).
-    /// An index on a Dictionary or an identifier on an Array is [StoreError::Unsupported].
-    pub fn new(entry_type: EntryType, selector: Option<Selector>) -> Result<Self, StoreError> {
+    /// A Single entry takes no selector ([Rejected::Invalid]).
+    /// An index on a Dictionary or an identifier on an Array is [Rejected::Unsupported].
+    pub fn new(entry_type: EntryType, selector: Option<Selector>) -> Result<Self, Rejected> {
         match (entry_type, selector) {
             (EntryType::Single, None) => Ok(Self::Single),
             (EntryType::Array, None) => Ok(Self::WholeArray),
             (EntryType::Array, Some(Selector::Index(index))) => Ok(Self::Index(index)),
             (EntryType::Dictionary, None) => Ok(Self::AllPairs),
             (EntryType::Dictionary, Some(Selector::Identifier(id))) => Ok(Self::Pair(id)),
-            (EntryType::Single, Some(_)) => Err(StoreError::Invalid),
+            (EntryType::Single, Some(_)) => Err(Rejected::Invalid),
             (EntryType::Array, Some(Selector::Identifier(_)))
-            | (EntryType::Dictionary, Some(Selector::Index(_))) => Err(StoreError::Unsupported),
+            | (EntryType::Dictionary, Some(Selector::Index(_))) => Err(Rejected::Unsupported),
         }
     }
 
@@ -229,7 +229,7 @@ impl Target {
 
 /// Mode of a Store RPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StoreMode {
+pub enum PublishMode {
     /// Writes the value.
     Write(Vec<u8>),
     /// Replaces the value with a tombstone.
@@ -240,7 +240,7 @@ pub enum StoreMode {
 
 /// A Store, Delete or Refresh at the root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreRequest {
+pub struct Publication {
     /// The entry.
     pub key: KeyId,
     /// What the request applies to.
@@ -252,19 +252,19 @@ pub struct StoreRequest {
     /// Token of the data owner.
     pub token: Token,
     /// What to do.
-    pub mode: StoreMode,
+    pub mode: PublishMode,
 }
 
 /// Successful Store (`StoreRsp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stored {
+pub enum Accepted {
     /// Created a new entry, pair or index, with the granted lifetime.
     Created(Duration),
     /// Updated an existing one, with the granted lifetime.
     Updated(Duration),
 }
 
-impl Stored {
+impl Accepted {
     /// The granted lifetime.
     pub fn lifetime(self) -> Duration {
         match self {
@@ -275,7 +275,7 @@ impl Stored {
 
 /// Rejection of a Store or of a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StoreError {
+pub enum Rejected {
     /// The entry has another type, or the selector doesn't fit the type.
     Unsupported,
     /// The token differs from the stored one.
@@ -489,20 +489,20 @@ impl Store {
     /// Validates and applies a Store, Delete or Refresh at the root.
     ///
     /// The granted lifetime is `min(requested, max_lifetime)`.
-    pub fn store(
+    pub fn accept(
         &mut self,
-        request: StoreRequest,
+        request: Publication,
         max_lifetime: Duration,
         now: Instant,
-    ) -> Result<Stored, StoreError> {
+    ) -> Result<Accepted, Rejected> {
         let lifetime = request.lifetime.min(max_lifetime);
-        if let StoreMode::Write(value) = &request.mode {
+        if let PublishMode::Write(value) = &request.mode {
             // whole-entry writes only exist for Single entries
             if matches!(request.target, Target::WholeArray | Target::AllPairs) {
-                return Err(StoreError::Invalid);
+                return Err(Rejected::Invalid);
             }
             if value.len() > self.max_value_size {
-                return Err(StoreError::TooLarge);
+                return Err(Rejected::TooLarge);
             }
         }
 
@@ -516,7 +516,7 @@ impl Store {
             // a free key, also for another type; a rejected request leaves no entry behind
             let entry = change.create()?;
             self.entries.insert(request.key, entry);
-            return Ok(Stored::Created(lifetime));
+            return Ok(Accepted::Created(lifetime));
         };
         let result = match (&mut entry, &request.target) {
             (StoredEntry::Single(unit), Target::Single) => change.bytes(unit),
@@ -528,24 +528,20 @@ impl Store {
             },
             (StoredEntry::Dictionary(pairs), Target::AllPairs) => change.all_pairs(pairs),
             // 1. the entry exists and its type differs
-            _ => Err(StoreError::Unsupported),
+            _ => Err(Rejected::Unsupported),
         };
         self.entries.insert(request.key, entry);
         result
     }
 
-    /// Applies a Write or Delete replicated directly by the root (DHT-11) as an authoritative
-    /// store (DHT-2): regardless of token and revision, with the lifetime the root granted
-    /// instead of the lifetime policy (DHT-4). The token of the request replaces the stored
+    /// Applies a Write or Delete replicated directly by the root as an authoritative
+    /// store: regardless of token and revision, with the lifetime the root granted
+    /// instead of the lifetime policy. The token of the request replaces the stored
     /// one; another type replaces the entry.
     ///
     /// Refreshes are replicated as digest syncs instead.
-    pub fn store_authoritative(
-        &mut self,
-        request: StoreRequest,
-        now: Instant,
-    ) -> Result<(), StoreError> {
-        let StoreRequest {
+    pub fn apply_replicate(&mut self, request: Publication, now: Instant) -> Result<(), Rejected> {
+        let Publication {
             key,
             target,
             revision,
@@ -554,12 +550,12 @@ impl Store {
             mode,
         } = request;
         let value = match mode {
-            StoreMode::Refresh => return Err(StoreError::Invalid),
-            StoreMode::Write(value) if value.len() > self.max_value_size => {
-                return Err(StoreError::TooLarge);
+            PublishMode::Refresh => return Err(Rejected::Invalid),
+            PublishMode::Write(value) if value.len() > self.max_value_size => {
+                return Err(Rejected::TooLarge);
             }
-            StoreMode::Write(value) => Some(value),
-            StoreMode::Delete => None,
+            PublishMode::Write(value) => Some(value),
+            PublishMode::Delete => None,
         };
         let meta = Metadata {
             revision,
@@ -570,7 +566,7 @@ impl Store {
         let mut entry = self
             .take_live(&key, now)
             .filter(|entry| entry.entry_type() == target.entry_type());
-        let result = store_authoritative(&mut entry, target, value, meta, self.max_value_size);
+        let result = apply_replicate(&mut entry, target, value, meta, self.max_value_size);
         if let Some(entry) = entry {
             self.entries.insert(key, entry);
         }
@@ -587,8 +583,8 @@ impl Store {
         entry_type: Option<EntryType>,
         selector: Option<&Selector>,
         now: Instant,
-    ) -> Result<Entry, StoreError> {
-        let entry = self.get(key, now).ok_or(StoreError::NotFound)?;
+    ) -> Result<Entry, Rejected> {
+        let entry = self.get(key, now).ok_or(Rejected::NotFound)?;
         let target = check_read(entry, entry_type, selector)?;
 
         let element = |selector, value: &Vec<u8>, meta: &Metadata| Element {
@@ -630,7 +626,7 @@ impl Store {
         // a selected element must exist; a whole Array or Dictionary may be empty
         let all_tombstones = !entry.live(now).any(|unit| unit.exists);
         if (selector.is_some() && elements.is_empty()) || all_tombstones {
-            return Err(StoreError::NotFound);
+            return Err(Rejected::NotFound);
         }
         Ok(Entry {
             entry_type: entry.entry_type(),
@@ -649,8 +645,8 @@ impl Store {
         selector: Option<&Selector>,
         owner: &Fingerprint,
         now: Instant,
-    ) -> Result<EntryStat, StoreError> {
-        let entry = self.get(key, now).ok_or(StoreError::NotFound)?;
+    ) -> Result<EntryStat, Rejected> {
+        let entry = self.get(key, now).ok_or(Rejected::NotFound)?;
         let target = check_read(entry, entry_type, selector)?;
 
         let owns = |meta: &Metadata| meta.token.fingerprint() == *owner;
@@ -672,7 +668,7 @@ impl Store {
             let unit = pairs
                 .get(id)
                 .filter(|unit| unit.meta.is_live(now))
-                .ok_or(StoreError::NotFound)?;
+                .ok_or(Rejected::NotFound)?;
             stat.owned = owns(&unit.meta);
             stat.element = Some(UnitStat {
                 exists: unit.exists(),
@@ -718,7 +714,7 @@ impl Store {
         }
     }
 
-    /// Whether a sync of `key` was sent or received within `interval` (DHT-14).
+    /// Whether a sync of `key` was sent or received within `interval`.
     pub fn synced_within(&self, key: &KeyId, interval: Duration, now: Instant) -> bool {
         self.get(key, now).is_some_and(|entry| {
             entry.live(now).all(|unit| {
@@ -822,16 +818,16 @@ fn check_read(
     entry: &StoredEntry,
     entry_type: Option<EntryType>,
     selector: Option<&Selector>,
-) -> Result<Target, StoreError> {
+) -> Result<Target, Rejected> {
     if entry_type.is_some_and(|entry_type| entry_type != entry.entry_type()) {
-        return Err(StoreError::Unsupported);
+        return Err(Rejected::Unsupported);
     }
     Target::new(entry.entry_type(), selector.cloned())
 }
 
 /// A Store, Delete or Refresh at the root, applied to live units.
 struct Change<'a> {
-    request: &'a StoreRequest,
+    request: &'a Publication,
     /// The granted lifetime.
     lifetime: Duration,
     max_value_size: usize,
@@ -857,9 +853,9 @@ impl Change<'_> {
     }
 
     /// The entry created by a write to a free key.
-    fn create(&self) -> Result<StoredEntry, StoreError> {
-        let StoreMode::Write(value) = &self.request.mode else {
-            return Err(StoreError::NotFound);
+    fn create(&self) -> Result<StoredEntry, Rejected> {
+        let PublishMode::Write(value) = &self.request.mode else {
+            return Err(Rejected::NotFound);
         };
         let value = value.clone();
         match &self.request.target {
@@ -871,7 +867,7 @@ impl Change<'_> {
                 id.clone(),
                 self.unit(value),
             )]))),
-            Target::WholeArray | Target::AllPairs => Err(StoreError::Invalid),
+            Target::WholeArray | Target::AllPairs => Err(Rejected::Invalid),
         }
     }
 
@@ -880,58 +876,58 @@ impl Change<'_> {
         &self,
         pairs: &mut BTreeMap<String, Unit<Vec<u8>>>,
         id: &str,
-    ) -> Result<Stored, StoreError> {
-        let StoreMode::Write(value) = &self.request.mode else {
-            return Err(StoreError::NotFound);
+    ) -> Result<Accepted, Rejected> {
+        let PublishMode::Write(value) = &self.request.mode else {
+            return Err(Rejected::NotFound);
         };
         pairs.insert(id.to_string(), self.unit(value.clone()));
-        Ok(Stored::Created(self.lifetime))
+        Ok(Accepted::Created(self.lifetime))
     }
 
     /// Checks the token and the revision against `unit`.
     ///
     /// `current` is the value a write would replace.
-    fn check<V>(&self, unit: &Unit<V>, current: Option<&Vec<u8>>) -> Result<(), StoreError> {
+    fn check<V>(&self, unit: &Unit<V>, current: Option<&Vec<u8>>) -> Result<(), Rejected> {
         let request = self.request;
         // 2. the token differs
         if unit.meta.token != request.token {
-            return Err(StoreError::Token);
+            return Err(Rejected::Token);
         }
         let revision = unit.meta.revision;
         let outdated = match &request.mode {
             // 3. and 4. lower revision, or the same revision with another value
-            StoreMode::Write(value) => {
+            PublishMode::Write(value) => {
                 request.revision < revision
                     || (request.revision == revision && current != Some(value))
             }
             // 3. lower or equal revision
-            StoreMode::Delete => request.revision <= revision,
+            PublishMode::Delete => request.revision <= revision,
             // 3. lower revision
-            StoreMode::Refresh => request.revision < revision,
+            PublishMode::Refresh => request.revision < revision,
         };
         if outdated {
-            Err(StoreError::Outdated { revision })
+            Err(Rejected::Outdated { revision })
         } else {
             Ok(())
         }
     }
 
     /// Applies the request to a Single entry or a pair.
-    fn bytes(&self, unit: &mut Unit<Vec<u8>>) -> Result<Stored, StoreError> {
+    fn bytes(&self, unit: &mut Unit<Vec<u8>>) -> Result<Accepted, Rejected> {
         self.check(unit, unit.value.as_ref())?;
         match &self.request.mode {
-            StoreMode::Write(value) => {
+            PublishMode::Write(value) => {
                 let created = !unit.exists();
                 unit.value = Some(value.clone());
                 Ok(self.written(&mut unit.meta, created))
             }
-            StoreMode::Delete => Ok(self.deleted(unit)),
-            StoreMode::Refresh => Ok(self.refreshed(&mut unit.meta)),
+            PublishMode::Delete => Ok(self.deleted(unit)),
+            PublishMode::Refresh => Ok(self.refreshed(&mut unit.meta)),
         }
     }
 
     /// Applies the request to the element `index` of an Array, or to the whole Array.
-    fn array(&self, unit: &mut Unit<Elements>, index: Option<u32>) -> Result<Stored, StoreError> {
+    fn array(&self, unit: &mut Unit<Elements>, index: Option<u32>) -> Result<Accepted, Rejected> {
         let current = unit
             .value
             .as_ref()
@@ -940,33 +936,33 @@ impl Change<'_> {
         self.check(unit, current)?;
         let created = current.is_none();
         match (&self.request.mode, index) {
-            (StoreMode::Write(value), Some(index)) => {
+            (PublishMode::Write(value), Some(index)) => {
                 // the size limit holds for the whole array
                 let others = unit
                     .value
                     .as_ref()
                     .map_or(0, |elements| size_without(elements, index));
                 if others + value.len() > self.max_value_size {
-                    return Err(StoreError::TooLarge);
+                    return Err(Rejected::TooLarge);
                 }
                 unit.value
                     .get_or_insert_default()
                     .insert(index, value.clone());
                 Ok(self.written(&mut unit.meta, created))
             }
-            (StoreMode::Write(_), None) => Err(StoreError::Invalid),
-            (StoreMode::Delete, Some(index)) => {
+            (PublishMode::Write(_), None) => Err(Rejected::Invalid),
+            (PublishMode::Delete, Some(index)) => {
                 // deleting an index keeps the array
                 let elements = unit.value.as_mut();
                 if !elements.is_some_and(|elements| elements.remove(&index).is_some()) {
-                    return Err(StoreError::NotFound);
+                    return Err(Rejected::NotFound);
                 }
                 unit.meta.revision = self.request.revision;
                 unit.meta.last_sync = None;
-                Ok(Stored::Updated(unit.meta.remaining(self.now)))
+                Ok(Accepted::Updated(unit.meta.remaining(self.now)))
             }
-            (StoreMode::Delete, None) => Ok(self.deleted(unit)),
-            (StoreMode::Refresh, _) => Ok(self.refreshed(&mut unit.meta)),
+            (PublishMode::Delete, None) => Ok(self.deleted(unit)),
+            (PublishMode::Refresh, _) => Ok(self.refreshed(&mut unit.meta)),
         }
     }
 
@@ -974,14 +970,14 @@ impl Change<'_> {
     /// Dictionary owned by the requester.
     ///
     /// Pairs of other owners are left alone.
-    fn all_pairs(&self, pairs: &mut BTreeMap<String, Unit<Vec<u8>>>) -> Result<Stored, StoreError> {
+    fn all_pairs(&self, pairs: &mut BTreeMap<String, Unit<Vec<u8>>>) -> Result<Accepted, Rejected> {
         let owned: Vec<&mut Unit<Vec<u8>>> = pairs
             .values_mut()
             .filter(|unit| unit.meta.token == self.request.token)
             .collect();
         // the entry is live, so other owners hold its pairs
         if owned.is_empty() {
-            return Err(StoreError::Token);
+            return Err(Rejected::Token);
         }
         // check all pairs before changing any
         for unit in &owned {
@@ -990,52 +986,52 @@ impl Change<'_> {
         let mut remaining = Duration::ZERO;
         for unit in owned {
             let stored = match self.request.mode {
-                StoreMode::Delete => self.deleted(unit),
+                PublishMode::Delete => self.deleted(unit),
                 _ => self.refreshed(&mut unit.meta),
             };
             remaining = remaining.max(stored.lifetime());
         }
-        Ok(Stored::Updated(remaining))
+        Ok(Accepted::Updated(remaining))
     }
 
     /// Records a write of the request in `meta`.
-    fn written(&self, meta: &mut Metadata, created: bool) -> Stored {
+    fn written(&self, meta: &mut Metadata, created: bool) -> Accepted {
         meta.revision = self.request.revision;
         meta.deadline = self.deadline();
         meta.last_sync = None;
         if created {
-            Stored::Created(self.lifetime)
+            Accepted::Created(self.lifetime)
         } else {
-            Stored::Updated(self.lifetime)
+            Accepted::Updated(self.lifetime)
         }
     }
 
     /// Replaces the value of `unit` with a tombstone.
-    fn deleted<V>(&self, unit: &mut Unit<V>) -> Stored {
+    fn deleted<V>(&self, unit: &mut Unit<V>) -> Accepted {
         // the tombstone keeps the token and expires with the entry
         unit.value = None;
         unit.meta.revision = self.request.revision;
         unit.meta.last_sync = None;
-        Stored::Updated(unit.meta.remaining(self.now))
+        Accepted::Updated(unit.meta.remaining(self.now))
     }
 
     /// Extends the lifetime only.
-    fn refreshed(&self, meta: &mut Metadata) -> Stored {
+    fn refreshed(&self, meta: &mut Metadata) -> Accepted {
         // must not touch any other state
         meta.deadline = self.deadline();
-        Stored::Updated(self.lifetime)
+        Accepted::Updated(self.lifetime)
     }
 }
 
 /// Applies an authoritative Write (`value`) or Delete (`None`) to `entry`, which is live
 /// and of the type of `target` if present; leaves `None` if no unit is left.
-fn store_authoritative(
+fn apply_replicate(
     entry: &mut Option<StoredEntry>,
     target: Target,
     value: Option<Vec<u8>>,
     meta: Metadata,
     max_value_size: usize,
-) -> Result<(), StoreError> {
+) -> Result<(), Rejected> {
     match (target, value) {
         (Target::Single, value) => {
             let current = match entry.take() {
@@ -1055,7 +1051,7 @@ fn store_authoritative(
             let Some(StoredEntry::Array(unit)) = entry else {
                 let Some(value) = value else {
                     // the root holds the rest of the array; syncs bring it
-                    return Err(StoreError::NotFound);
+                    return Err(Rejected::NotFound);
                 };
                 *entry = Some(StoredEntry::Array(Unit {
                     meta,
@@ -1071,7 +1067,7 @@ fn store_authoritative(
                         .as_ref()
                         .map_or(0, |elements| size_without(elements, index));
                     if others + value.len() > max_value_size {
-                        return Err(StoreError::TooLarge);
+                        return Err(Rejected::TooLarge);
                     }
                     let mut elements = unit.value.take().unwrap_or_default();
                     elements.insert(index, value);
@@ -1113,7 +1109,7 @@ fn store_authoritative(
                 }
             }
         }
-        (Target::WholeArray | Target::AllPairs, Some(_)) => return Err(StoreError::Invalid),
+        (Target::WholeArray | Target::AllPairs, Some(_)) => return Err(Rejected::Invalid),
     }
     Ok(())
 }
@@ -1211,8 +1207,8 @@ mod tests {
             }
         }
 
-        fn request(&self, target: Target, revision: u64, mode: StoreMode) -> StoreRequest {
-            StoreRequest {
+        fn request(&self, target: Target, revision: u64, mode: PublishMode) -> Publication {
+            Publication {
                 key: KEY,
                 target,
                 revision,
@@ -1222,8 +1218,8 @@ mod tests {
             }
         }
 
-        fn write(&self, target: Target, revision: u64, value: &[u8]) -> StoreRequest {
-            self.request(target, revision, StoreMode::Write(value.to_vec()))
+        fn write(&self, target: Target, revision: u64, value: &[u8]) -> Publication {
+            self.request(target, revision, PublishMode::Write(value.to_vec()))
         }
     }
 
@@ -1255,21 +1251,21 @@ mod tests {
         let owner = Owner::new();
         let now = Instant::now();
 
-        let stored = store.store(owner.write(Target::Single, 1, b"a"), MAX, now);
-        assert_eq!(stored, Ok(Stored::Created(Duration::from_secs(100))));
-        let stored = store.store(owner.write(Target::Single, 2, b"b"), MAX, now);
-        assert_eq!(stored, Ok(Stored::Updated(Duration::from_secs(100))));
+        let stored = store.accept(owner.write(Target::Single, 1, b"a"), MAX, now);
+        assert_eq!(stored, Ok(Accepted::Created(Duration::from_secs(100))));
+        let stored = store.accept(owner.write(Target::Single, 2, b"b"), MAX, now);
+        assert_eq!(stored, Ok(Accepted::Updated(Duration::from_secs(100))));
 
         let entry = store.fetch(&KEY, None, None, now).unwrap();
         assert_eq!(entry.entry_type, EntryType::Single);
         assert_eq!(values(entry), vec![(None, b"b".to_vec())]);
         assert_eq!(
             store.fetch(&KEY, Some(EntryType::Array), None, now),
-            Err(StoreError::Unsupported)
+            Err(Rejected::Unsupported)
         );
         assert_eq!(
             store.fetch(&KeyId::from(1), None, None, now),
-            Err(StoreError::NotFound)
+            Err(Rejected::NotFound)
         );
     }
 
@@ -1280,33 +1276,33 @@ mod tests {
         let other = Owner::new();
         let now = Instant::now();
         store
-            .store(owner.write(Target::Single, 5, b"a"), MAX, now)
+            .accept(owner.write(Target::Single, 5, b"a"), MAX, now)
             .unwrap();
 
         // 1. type differs (checked before the token)
         assert_eq!(
-            store.store(other.write(Target::Index(0), 9, b"x"), MAX, now),
-            Err(StoreError::Unsupported)
+            store.accept(other.write(Target::Index(0), 9, b"x"), MAX, now),
+            Err(Rejected::Unsupported)
         );
         // 2. token differs
         assert_eq!(
-            store.store(other.write(Target::Single, 9, b"x"), MAX, now),
-            Err(StoreError::Token)
+            store.accept(other.write(Target::Single, 9, b"x"), MAX, now),
+            Err(Rejected::Token)
         );
         // 3. lower revision
         assert_eq!(
-            store.store(owner.write(Target::Single, 4, b"x"), MAX, now),
-            Err(StoreError::Outdated { revision: 5 })
+            store.accept(owner.write(Target::Single, 4, b"x"), MAX, now),
+            Err(Rejected::Outdated { revision: 5 })
         );
         // 4. same revision, other value
         assert_eq!(
-            store.store(owner.write(Target::Single, 5, b"x"), MAX, now),
-            Err(StoreError::Outdated { revision: 5 })
+            store.accept(owner.write(Target::Single, 5, b"x"), MAX, now),
+            Err(Rejected::Outdated { revision: 5 })
         );
         // same revision and value: a retransmission
         assert_eq!(
-            store.store(owner.write(Target::Single, 5, b"a"), MAX, now),
-            Ok(Stored::Updated(Duration::from_secs(100)))
+            store.accept(owner.write(Target::Single, 5, b"a"), MAX, now),
+            Ok(Accepted::Updated(Duration::from_secs(100)))
         );
     }
 
@@ -1318,23 +1314,23 @@ mod tests {
         let mut request = owner.write(Target::Single, 1, b"a");
         request.lifetime = HOUR;
 
-        let granted = store.store(request, Duration::from_secs(10), now).unwrap();
+        let granted = store.accept(request, Duration::from_secs(10), now).unwrap();
         assert_eq!(granted.lifetime(), Duration::from_secs(10));
 
         let later = now + Duration::from_secs(4);
         let entry = store.fetch(&KEY, None, None, later).unwrap();
         assert_eq!(entry.elements[0].lifetime, Duration::from_secs(6));
-        // reads don't extend the lifetime (DHT-9)
+        // reads don't extend the lifetime
         assert_eq!(
             store.fetch(&KEY, None, None, later).unwrap().elements[0].lifetime,
             Duration::from_secs(6)
         );
 
-        // no stale answers before cleanup (DHT-8)
+        // no stale answers before cleanup
         let expired = now + Duration::from_secs(10);
         assert_eq!(
             store.fetch(&KEY, None, None, expired),
-            Err(StoreError::NotFound)
+            Err(Rejected::NotFound)
         );
         assert_eq!(store.len(), 1);
         assert_eq!(store.collect(expired), 1);
@@ -1343,8 +1339,8 @@ mod tests {
         // others can create the key once it expired
         let other = Owner::new();
         assert!(matches!(
-            store.store(other.write(Target::Index(1), 1, b"x"), MAX, expired),
-            Ok(Stored::Created(_))
+            store.accept(other.write(Target::Index(1), 1, b"x"), MAX, expired),
+            Ok(Accepted::Created(_))
         ));
     }
 
@@ -1354,29 +1350,29 @@ mod tests {
         let owner = Owner::new();
         let now = Instant::now();
         store
-            .store(owner.write(Target::Single, 3, b"a"), MAX, now)
+            .accept(owner.write(Target::Single, 3, b"a"), MAX, now)
             .unwrap();
 
         let later = now + Duration::from_secs(50);
-        let refresh = owner.request(Target::Single, 3, StoreMode::Refresh);
+        let refresh = owner.request(Target::Single, 3, PublishMode::Refresh);
         assert_eq!(
-            store.store(refresh.clone(), MAX, later),
-            Ok(Stored::Updated(Duration::from_secs(100)))
+            store.accept(refresh.clone(), MAX, later),
+            Ok(Accepted::Updated(Duration::from_secs(100)))
         );
         let entry = store.fetch(&KEY, None, None, later).unwrap();
         assert_eq!(entry.elements[0].lifetime, Duration::from_secs(100));
         assert_eq!(entry.elements[0].value, b"a");
 
-        let outdated = owner.request(Target::Single, 2, StoreMode::Refresh);
+        let outdated = owner.request(Target::Single, 2, PublishMode::Refresh);
         assert_eq!(
-            store.store(outdated, MAX, later),
-            Err(StoreError::Outdated { revision: 3 })
+            store.accept(outdated, MAX, later),
+            Err(Rejected::Outdated { revision: 3 })
         );
-        let missing = StoreRequest {
+        let missing = Publication {
             key: KeyId::from(7),
             ..refresh
         };
-        assert_eq!(store.store(missing, MAX, later), Err(StoreError::NotFound));
+        assert_eq!(store.accept(missing, MAX, later), Err(Rejected::NotFound));
     }
 
     #[test]
@@ -1386,26 +1382,26 @@ mod tests {
         let other = Owner::new();
         let now = Instant::now();
         store
-            .store(owner.write(Target::Single, 1, b"a"), MAX, now)
+            .accept(owner.write(Target::Single, 1, b"a"), MAX, now)
             .unwrap();
 
         // the revision must be higher
-        let delete = |revision| owner.request(Target::Single, revision, StoreMode::Delete);
+        let delete = |revision| owner.request(Target::Single, revision, PublishMode::Delete);
         assert_eq!(
-            store.store(delete(1), MAX, now),
-            Err(StoreError::Outdated { revision: 1 })
+            store.accept(delete(1), MAX, now),
+            Err(Rejected::Outdated { revision: 1 })
         );
         let later = now + Duration::from_secs(30);
         assert_eq!(
-            store.store(delete(2), MAX, later),
-            Ok(Stored::Updated(Duration::from_secs(70)))
+            store.accept(delete(2), MAX, later),
+            Ok(Accepted::Updated(Duration::from_secs(70)))
         );
         assert_eq!(
             store.fetch(&KEY, None, None, later),
-            Err(StoreError::NotFound)
+            Err(Rejected::NotFound)
         );
 
-        // the tombstone keeps the key for its owner (APP-5)
+        // the tombstone keeps the key for its owner
         let stat = store
             .stat(&KEY, None, None, &owner.token.fingerprint(), later)
             .unwrap();
@@ -1413,12 +1409,12 @@ mod tests {
         assert_eq!(stat.revision, 2);
         assert_eq!(stat.lifetime, Duration::from_secs(70));
         assert_eq!(
-            store.store(other.write(Target::Single, 9, b"x"), MAX, later),
-            Err(StoreError::Token)
+            store.accept(other.write(Target::Single, 9, b"x"), MAX, later),
+            Err(Rejected::Token)
         );
         assert_eq!(
-            store.store(owner.write(Target::Single, 3, b"b"), MAX, later),
-            Ok(Stored::Created(Duration::from_secs(100)))
+            store.accept(owner.write(Target::Single, 3, b"b"), MAX, later),
+            Ok(Accepted::Created(Duration::from_secs(100)))
         );
     }
 
@@ -1429,21 +1425,21 @@ mod tests {
         let now = Instant::now();
 
         assert!(matches!(
-            store.store(owner.write(Target::Index(3), 1, b"c"), MAX, now),
-            Ok(Stored::Created(_))
+            store.accept(owner.write(Target::Index(3), 1, b"c"), MAX, now),
+            Ok(Accepted::Created(_))
         ));
         assert!(matches!(
-            store.store(owner.write(Target::Index(1), 2, b"a"), MAX, now),
-            Ok(Stored::Created(_))
+            store.accept(owner.write(Target::Index(1), 2, b"a"), MAX, now),
+            Ok(Accepted::Created(_))
         ));
         assert!(matches!(
-            store.store(owner.write(Target::Index(1), 3, b"b"), MAX, now),
-            Ok(Stored::Updated(_))
+            store.accept(owner.write(Target::Index(1), 3, b"b"), MAX, now),
+            Ok(Accepted::Updated(_))
         ));
         // a write needs an index
         assert_eq!(
-            store.store(owner.write(Target::WholeArray, 4, b"x"), MAX, now),
-            Err(StoreError::Invalid)
+            store.accept(owner.write(Target::WholeArray, 4, b"x"), MAX, now),
+            Err(Rejected::Invalid)
         );
 
         let entry = store.fetch(&KEY, None, None, now).unwrap();
@@ -1455,38 +1451,35 @@ mod tests {
         assert_eq!(values(entry), vec![(index(3), b"c".to_vec())]);
         assert_eq!(
             store.fetch(&KEY, None, index(2).as_ref(), now),
-            Err(StoreError::NotFound)
+            Err(Rejected::NotFound)
         );
         assert_eq!(
             store.fetch(&KEY, None, id("a").as_ref(), now),
-            Err(StoreError::Unsupported)
+            Err(Rejected::Unsupported)
         );
 
         // deleting an index keeps the array
-        let delete = owner.request(Target::Index(1), 4, StoreMode::Delete);
-        store.store(delete, MAX, now).unwrap();
+        let delete = owner.request(Target::Index(1), 4, PublishMode::Delete);
+        store.accept(delete, MAX, now).unwrap();
         let entry = store.fetch(&KEY, None, None, now).unwrap();
         assert_eq!(values(entry), vec![(index(3), b"c".to_vec())]);
-        let delete = owner.request(Target::Index(1), 5, StoreMode::Delete);
-        assert_eq!(store.store(delete, MAX, now), Err(StoreError::NotFound));
+        let delete = owner.request(Target::Index(1), 5, PublishMode::Delete);
+        assert_eq!(store.accept(delete, MAX, now), Err(Rejected::NotFound));
 
         // the size limit holds for the whole array
         assert_eq!(
-            store.store(owner.write(Target::Index(2), 6, &[0; 100]), MAX, now),
-            Err(StoreError::TooLarge)
+            store.accept(owner.write(Target::Index(2), 6, &[0; 100]), MAX, now),
+            Err(Rejected::TooLarge)
         );
         assert_eq!(
-            store.store(owner.write(Target::Index(2), 6, &[0; 101]), MAX, now),
-            Err(StoreError::TooLarge)
+            store.accept(owner.write(Target::Index(2), 6, &[0; 101]), MAX, now),
+            Err(Rejected::TooLarge)
         );
 
         // deleting the whole array
-        let delete = owner.request(Target::WholeArray, 7, StoreMode::Delete);
-        store.store(delete, MAX, now).unwrap();
-        assert_eq!(
-            store.fetch(&KEY, None, None, now),
-            Err(StoreError::NotFound)
-        );
+        let delete = owner.request(Target::WholeArray, 7, PublishMode::Delete);
+        store.accept(delete, MAX, now).unwrap();
+        assert_eq!(store.fetch(&KEY, None, None, now), Err(Rejected::NotFound));
         let local = store.local_elements(&KEY, now);
         assert_eq!(local.len(), 1);
         assert!(!local[0].exists);
@@ -1500,22 +1493,22 @@ mod tests {
         let now = Instant::now();
 
         store
-            .store(alice.write(pair("a"), 1, b"1"), MAX, now)
+            .accept(alice.write(pair("a"), 1, b"1"), MAX, now)
             .unwrap();
         store
-            .store(alice.write(pair("b"), 2, b"2"), MAX, now)
+            .accept(alice.write(pair("b"), 2, b"2"), MAX, now)
             .unwrap();
         store
-            .store(bob.write(pair("c"), 1, b"3"), MAX, now)
+            .accept(bob.write(pair("c"), 1, b"3"), MAX, now)
             .unwrap();
         assert_eq!(
-            store.store(bob.write(pair("a"), 9, b"x"), MAX, now),
-            Err(StoreError::Token)
+            store.accept(bob.write(pair("a"), 9, b"x"), MAX, now),
+            Err(Rejected::Token)
         );
         // pairs need an identifier
         assert_eq!(
-            store.store(alice.write(Target::AllPairs, 3, b"x"), MAX, now),
-            Err(StoreError::Invalid)
+            store.accept(alice.write(Target::AllPairs, 3, b"x"), MAX, now),
+            Err(Rejected::Invalid)
         );
 
         let entry = store
@@ -1541,34 +1534,34 @@ mod tests {
         assert_eq!(stat.revision, 2);
 
         // deleting the whole dictionary only deletes the own pairs
-        let delete = alice.request(Target::AllPairs, 2, StoreMode::Delete);
+        let delete = alice.request(Target::AllPairs, 2, PublishMode::Delete);
         assert_eq!(
-            store.store(delete, MAX, now),
-            Err(StoreError::Outdated { revision: 2 })
+            store.accept(delete, MAX, now),
+            Err(Rejected::Outdated { revision: 2 })
         );
-        let delete = alice.request(Target::AllPairs, 3, StoreMode::Delete);
-        store.store(delete, MAX, now).unwrap();
+        let delete = alice.request(Target::AllPairs, 3, PublishMode::Delete);
+        store.accept(delete, MAX, now).unwrap();
         let entry = store.fetch(&KEY, None, None, now).unwrap();
         assert_eq!(values(entry), vec![(id("c"), b"3".to_vec())]);
 
         let carol = Owner::new();
-        let delete = carol.request(Target::AllPairs, 1, StoreMode::Delete);
-        assert_eq!(store.store(delete, MAX, now), Err(StoreError::Token));
+        let delete = carol.request(Target::AllPairs, 1, PublishMode::Delete);
+        assert_eq!(store.accept(delete, MAX, now), Err(Rejected::Token));
     }
 
     #[test]
     fn selectors_must_fit_the_type() {
         assert_eq!(
             Target::new(EntryType::Single, id("a")),
-            Err(StoreError::Invalid)
+            Err(Rejected::Invalid)
         );
         assert_eq!(
             Target::new(EntryType::Array, id("a")),
-            Err(StoreError::Unsupported)
+            Err(Rejected::Unsupported)
         );
         assert_eq!(
             Target::new(EntryType::Dictionary, index(0)),
-            Err(StoreError::Unsupported)
+            Err(Rejected::Unsupported)
         );
         assert_eq!(Target::new(EntryType::Dictionary, id("a")), Ok(pair("a")));
         assert_eq!(Target::new(EntryType::Array, None), Ok(Target::WholeArray));
@@ -1577,11 +1570,11 @@ mod tests {
         let owner = Owner::new();
         let now = Instant::now();
         store
-            .store(owner.write(Target::Single, 1, b"x"), MAX, now)
+            .accept(owner.write(Target::Single, 1, b"x"), MAX, now)
             .unwrap();
         assert_eq!(
             store.fetch(&KEY, None, index(0).as_ref(), now),
-            Err(StoreError::Invalid)
+            Err(Rejected::Invalid)
         );
     }
 
@@ -1592,13 +1585,13 @@ mod tests {
         let now = Instant::now();
         let mut replica = Store::new(100);
         replica
-            .store(squatter.write(Target::Single, 9, b"old"), MAX, now)
+            .accept(squatter.write(Target::Single, 9, b"old"), MAX, now)
             .unwrap();
 
         // a lower revision with another token, and a lifetime above the policy
         let mut write = owner.write(Target::Single, 1, b"new");
         write.lifetime = HOUR;
-        replica.store_authoritative(write, now).unwrap();
+        replica.apply_replicate(write, now).unwrap();
         let entry = replica.fetch(&KEY, None, None, now).unwrap();
         assert_eq!(entry.elements[0].value, b"new");
         assert_eq!(entry.elements[0].lifetime, HOUR);
@@ -1612,8 +1605,8 @@ mod tests {
 
         // deleting keeps the deadline of the entry
         let later = now + Duration::from_secs(10);
-        let delete = owner.request(Target::Single, 2, StoreMode::Delete);
-        replica.store_authoritative(delete, later).unwrap();
+        let delete = owner.request(Target::Single, 2, PublishMode::Delete);
+        replica.apply_replicate(delete, later).unwrap();
         let stat = replica
             .stat(&KEY, None, None, &owner.token.fingerprint(), later)
             .unwrap();
@@ -1621,10 +1614,10 @@ mod tests {
         assert_eq!(stat.lifetime, HOUR - Duration::from_secs(10));
 
         // refreshes are replicated as digests
-        let refresh = owner.request(Target::Single, 2, StoreMode::Refresh);
+        let refresh = owner.request(Target::Single, 2, PublishMode::Refresh);
         assert_eq!(
-            replica.store_authoritative(refresh, later),
-            Err(StoreError::Invalid)
+            replica.apply_replicate(refresh, later),
+            Err(Rejected::Invalid)
         );
     }
 
@@ -1636,9 +1629,9 @@ mod tests {
         let mut replica = Store::new(100);
 
         // a missing tombstone is created with the root's remaining lifetime
-        let mut delete = alice.request(pair("a"), 3, StoreMode::Delete);
+        let mut delete = alice.request(pair("a"), 3, PublishMode::Delete);
         delete.lifetime = Duration::from_secs(50);
-        replica.store_authoritative(delete, now).unwrap();
+        replica.apply_replicate(delete, now).unwrap();
         let stat = replica
             .stat(
                 &KEY,
@@ -1658,13 +1651,13 @@ mod tests {
         );
 
         replica
-            .store_authoritative(alice.write(pair("b"), 4, b"1"), now)
+            .apply_replicate(alice.write(pair("b"), 4, b"1"), now)
             .unwrap();
         replica
-            .store_authoritative(bob.write(pair("c"), 1, b"2"), now)
+            .apply_replicate(bob.write(pair("c"), 1, b"2"), now)
             .unwrap();
-        let delete = alice.request(Target::AllPairs, 5, StoreMode::Delete);
-        replica.store_authoritative(delete, now).unwrap();
+        let delete = alice.request(Target::AllPairs, 5, PublishMode::Delete);
+        replica.apply_replicate(delete, now).unwrap();
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(id("c"), b"2".to_vec())]
@@ -1672,17 +1665,17 @@ mod tests {
 
         // another type replaces the entry; arrays need the rest from syncs
         replica
-            .store_authoritative(alice.write(Target::Index(2), 6, b"x"), now)
+            .apply_replicate(alice.write(Target::Index(2), 6, b"x"), now)
             .unwrap();
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
             vec![(index(2), b"x".to_vec())]
         );
-        let delete = alice.request(Target::Index(7), 7, StoreMode::Delete);
-        replica.store_authoritative(delete, now).unwrap();
+        let delete = alice.request(Target::Index(7), 7, PublishMode::Delete);
+        replica.apply_replicate(delete, now).unwrap();
         assert_eq!(
-            replica.store_authoritative(alice.write(Target::Index(3), 8, &[0; 100]), now),
-            Err(StoreError::TooLarge)
+            replica.apply_replicate(alice.write(Target::Index(3), 8, &[0; 100]), now),
+            Err(Rejected::TooLarge)
         );
         assert_eq!(
             values(replica.fetch(&KEY, None, None, now).unwrap()),
@@ -1725,7 +1718,7 @@ mod tests {
         let now = Instant::now();
         let mut root = Store::new(100);
         let mut replica = Store::new(100);
-        root.store(owner.write(Target::Single, 1, b"a"), MAX, now)
+        root.accept(owner.write(Target::Single, 1, b"a"), MAX, now)
             .unwrap();
 
         // a digest of an unknown entry asks for the value
@@ -1750,7 +1743,7 @@ mod tests {
         assert_eq!(replica.merge(KEY, digest, Sender::Peer, now), None);
 
         // a newer revision is needed and taken
-        root.store(owner.write(Target::Single, 2, b"b"), MAX, now)
+        root.accept(owner.write(Target::Single, 2, b"b"), MAX, now)
             .unwrap();
         let newer = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
         assert_eq!(
@@ -1779,7 +1772,7 @@ mod tests {
         let now = Instant::now();
         let mut root = Store::new(100);
         let mut replica = Store::new(100);
-        root.store(owner.write(Target::Single, 1, b"a"), MAX, now)
+        root.accept(owner.write(Target::Single, 1, b"a"), MAX, now)
             .unwrap();
         let unit = single(root.sync_entry(&KEY, &Units::All, now).unwrap());
         replica.merge(KEY, SyncEntry::Single(unit.clone()), Sender::Peer, now);
@@ -1818,7 +1811,7 @@ mod tests {
             EntryType::Single
         );
 
-        // an authoritative sender prevails (DHT-2)
+        // an authoritative sender prevails
         replica.merge(KEY, longer, Sender::Authoritative, now);
         assert_eq!(lifetime(&replica), HOUR);
         replica.merge(KEY, foreign, Sender::Authoritative, now);
@@ -1834,14 +1827,14 @@ mod tests {
         let now = Instant::now();
         let mut root = Store::new(100);
         let mut replica = Store::new(100);
-        root.store(alice.write(pair("a"), 1, b"1"), MAX, now)
+        root.accept(alice.write(pair("a"), 1, b"1"), MAX, now)
             .unwrap();
-        root.store(alice.write(pair("b"), 2, b"2"), MAX, now)
+        root.accept(alice.write(pair("b"), 2, b"2"), MAX, now)
             .unwrap();
         let full = root.sync_entry(&KEY, &Units::All, now).unwrap();
         replica.merge(KEY, full, Sender::Peer, now);
 
-        root.store(alice.write(pair("b"), 3, b"3"), MAX, now)
+        root.accept(alice.write(pair("b"), 3, b"3"), MAX, now)
             .unwrap();
         let digest = digest_of(root.sync_entry(&KEY, &Units::All, now).unwrap());
         let needed = replica.merge(KEY, digest, Sender::Peer, now).unwrap();
@@ -1865,7 +1858,7 @@ mod tests {
         let now = Instant::now();
         let mut store = Store::new(100);
         store
-            .store(owner.write(Target::Single, 1, b"a"), MAX, now)
+            .accept(owner.write(Target::Single, 1, b"a"), MAX, now)
             .unwrap();
         let interval = Duration::from_secs(10);
         assert!(!store.synced_within(&KEY, interval, now));
@@ -1874,7 +1867,7 @@ mod tests {
         assert!(!store.synced_within(&KEY, interval, now + Duration::from_secs(10)));
         // a new revision needs a sync
         store
-            .store(owner.write(Target::Single, 2, b"b"), MAX, now)
+            .accept(owner.write(Target::Single, 2, b"b"), MAX, now)
             .unwrap();
         assert!(!store.synced_within(&KEY, interval, now));
     }

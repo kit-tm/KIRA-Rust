@@ -40,15 +40,15 @@ pub struct Config {
     pub max_value_size: usize,
     /// Maximum number of overlay hops of a key-based routed RPC before it's dropped.
     pub max_hops: u8,
-    /// Window the churn of the closest contacts is measured over (DHT-23).
+    /// Window the churn of the closest contacts is measured over.
     ///
     /// The probing interval of kirad's close contacts.
     pub churn_window: Duration,
-    /// Weight of a window with more churn than the average (DHT-23).
+    /// Weight of a window with more churn than the average.
     pub churn_alpha_up: f64,
-    /// Weight of a window with less churn than the average (DHT-23).
+    /// Weight of a window with less churn than the average.
     pub churn_alpha_down: f64,
-    /// Maximum delay of seeding and forwarding due to churn (DHT-23).
+    /// Maximum delay of seeding and forwarding due to churn.
     pub max_churn_delay: Duration,
 }
 
