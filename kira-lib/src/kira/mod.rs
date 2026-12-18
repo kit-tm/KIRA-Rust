@@ -24,20 +24,18 @@ use channels::{
     Received,
 };
 pub use kira_forwarding::AsyncForwardingTables;
-use kira_forwarding::{
-    domain::r2kad::ForwardingTablesUpdate,
-    tables::{
-        AsyncKeyTable,
-        AsyncNodeIdTable,
-        AsyncPathIdTable,
-        handle_r2kad_request,
-    },
+use kira_forwarding::tables::{
+    AsyncKeyTable,
+    AsyncNodeIdTable,
+    AsyncPathIdTable,
+    handle_r2kad_request,
 };
 pub use kira_r2kad::r2kad::R2Kad;
 use kira_r2kad::{
     Input,
     context::UseCaseContext,
     domain::{
+        ForwardingTablesUpdate,
         InsertionStrategy,
         NodeId,
         RoutingTable,

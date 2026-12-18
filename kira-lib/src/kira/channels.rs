@@ -24,8 +24,8 @@
 
 use std::time::Instant;
 
-use kira_forwarding::domain::r2kad::ForwardingTablesUpdate;
 use kira_r2kad::domain::{
+    ForwardingTablesUpdate,
     ProtocolMessage,
     UnderlayNeighborDestination,
     protocol_event::DroppedPacket,
