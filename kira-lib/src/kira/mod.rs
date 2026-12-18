@@ -210,7 +210,7 @@ where
             // process output firstly to capture startup output
             // TRACE: a span for every iteration
             let collect_output = trace_span!(target: "kira", parent: &cause, "collect_output");
-            async {
+            let delivered = async {
                 while let Some(output) = r2kad.poll_output() {
                     let output_processing = debug_span!(target: "kira", "process_output", ?output);
                     if channels::output_fan_out(output, tx_channels, subscriptions)
@@ -218,13 +218,17 @@ where
                         .await
                         .is_none()
                     {
-                        log::debug!(target: "kira", "Stopping KIRA as output channel is closed");
-                        return;
+                        return false;
                     }
                 }
+                true
             }
             .instrument(collect_output)
             .await;
+            if !delivered {
+                log::debug!(target: "kira", "Stopping KIRA as output channel is closed");
+                return;
+            }
 
             for id in subscriptions.take_gone() {
                 if let Err(e) = r2kad.handle_input(Input::Unsubscribe(id), Instant::now()) {
@@ -330,5 +334,55 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kira_r2kad::{
+        context::SyncContext,
+        domain::{
+            InterfaceId,
+            UnderlayNeighborUpdate,
+        },
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn stops_when_an_output_channel_is_closed() {
+        let r2kad = R2Kad::<SyncContext<_, _, _, _, _>, 20>::builder()
+            .current_time(Instant::now())
+            .build();
+        let (_messages_tx, messages_rx) = mpsc::channel(1);
+        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
+        let (protocol_tx, protocol_rx) = mpsc::channel(1);
+        drop(protocol_rx);
+        let kira = Kira::with_channels(
+            r2kad,
+            R2KadInputChannels {
+                protocol_input: messages_rx,
+                underlay: underlay_rx,
+                northbound: None,
+                dropped_packets: None,
+            },
+            R2KadOutputChannels {
+                protocol: protocol_tx,
+                forwarding: None,
+            },
+        );
+        // an interface coming up makes R²/KAD greet its underlay neighbors
+        underlay_tx
+            .send(UnderlayNeighborUpdate::InterfaceUp(
+                InterfaceId::try_from(1).unwrap(),
+            ))
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), kira.start())
+            .await
+            .expect("KIRA should stop as its messages can't be sent");
     }
 }
