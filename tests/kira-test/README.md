@@ -133,7 +133,7 @@ uv --project=tests/kira-test run alter_gml_config tests/topos/tiny.gml randomize
 All network namespaces share the kernel's neighbor tables, whose size is limited
 host-wide by the sysctls `net.ipv6.neigh.default.gc_thresh{1,2,3}` of the initial
 namespace (defaults 128/512/1024 entries). Every interface needs neighbor entries,
-including one for the multicast address `ff02::1`, so topologies with more than about
+including one for kirad's multicast address `ff12::6b69:7261`, so topologies with more than about
 1000 interface ends exceed the limit. For example, 200 nodes with about six links each
 fail, while 100 such nodes work.
 

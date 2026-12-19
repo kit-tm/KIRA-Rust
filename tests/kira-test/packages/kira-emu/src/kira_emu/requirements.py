@@ -56,7 +56,8 @@ def neighbor_limits(
     NEIGHBOR_CHECK_MIN_NODES nodes with `interface_ends` ends of links.
 
     All network namespaces share the table, limited by `gc_thresh3` of the initial
-    namespace; every interface needs about two entries, its neighbor and `ff02::1`.
+    namespace; every interface needs about two entries, its neighbor and
+    kirad's multicast group `ff12::6b69:7261`.
     Beyond the limit, kirad's sends fail with `EINVAL` and the network doesn't converge
     (README.md, "Large topologies").
     """
