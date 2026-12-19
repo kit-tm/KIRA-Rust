@@ -397,6 +397,8 @@ impl RouteNetlink {
         let (node_ip, prefix_length) = self.ip_prefixes.node_ip_subnet(node_id);
 
         let mut nl_hdr = NetlinkHeader::default();
+        // Replacing keeps a single route per destination (all routes of KIRA are in the same
+        // table at the default metric), so the route can be deleted by its destination alone.
         nl_hdr.flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
 
         let mut rt_msg = RouteMessage::default();
@@ -437,13 +439,9 @@ impl RouteNetlink {
         level = "trace",
         target = "native_fwd_table::netlink",
         skip_all,
-        fields(%node_id, interface=%interface_id)
+        fields(%node_id)
     )]
-    pub async fn delete_neighbor_route(
-        &self,
-        node_id: &NodeIdSubnet,
-        interface_id: InterfaceId,
-    ) -> Result<()> {
+    pub async fn delete_neighbor_route(&self, node_id: &NodeIdSubnet) -> Result<()> {
         let (node_ip, prefix_length) = self.ip_prefixes.node_ip_subnet(node_id);
 
         let mut nl_hdr = NetlinkHeader::default();
@@ -459,9 +457,6 @@ impl RouteNetlink {
         rt_msg
             .attributes
             .push(RouteAttribute::Destination(RouteAddress::Inet6(node_ip)));
-        rt_msg
-            .attributes
-            .push(RouteAttribute::Oif(interface_id.into()));
 
         let msg = NetlinkMessage::new(nl_hdr, RouteNetlinkMessage::DelRoute(rt_msg).into());
 
@@ -469,7 +464,7 @@ impl RouteNetlink {
         // so the route may be gone already.
         request_ignoring(&self.handle_rtnetlink, msg, &[ESRCH]).await?;
 
-        log::debug!(target: "native_fwd_table::netlink", "route deleted: {} dev {}", node_id, interface_id);
+        log::debug!(target: "native_fwd_table::netlink", "route deleted: {node_id}");
 
         Ok(())
     }

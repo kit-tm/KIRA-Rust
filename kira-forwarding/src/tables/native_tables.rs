@@ -23,7 +23,6 @@ use tracing::{
 use crate::{
     domain::{
         DecapsulationDestination,
-        InterfaceId,
         IpPrefixes,
         KeyAction,
         KeyEntry,
@@ -35,7 +34,6 @@ use crate::{
         PathId,
         PathIdDecapsulationEntry,
         PathIdForwardingEntry,
-        UnderlayNeighborId,
     },
     netlink::ForwardingNetlink,
     tables::{
@@ -64,7 +62,6 @@ pub struct NativeFwdTables<I> {
     key_table: HashMap<KeySubnet, KeyEntry>,
 
     netlink: ForwardingNetlink,
-    interface_id_table: HashMap<UnderlayNeighborId, InterfaceId>,
     underlay_information_provider: I,
 }
 
@@ -106,7 +103,6 @@ impl<I> NativeFwdTables<I> {
                 node_id_table: Default::default(),
                 path_id_table: Default::default(),
                 key_table: Default::default(),
-                interface_id_table: Default::default(),
                 underlay_information_provider: underlay_information,
             },
             attaching_ips,
@@ -126,19 +122,6 @@ impl<I> NativeFwdTables<I> {
                 Ok(self.netlink.delete_via_route(&out_path_id).await?)
             }
             _ => Ok(()),
-        }
-    }
-
-    /// Forgets the interface of `next_hop`, the next hop of a NodeId entry that was removed or
-    /// replaced, once no NodeId entry forwards to it anymore.
-    fn release_interface_id(&mut self, next_hop: Option<UnderlayNeighborId>) {
-        if let Some(next_hop) = next_hop
-            && !self
-                .node_id_table
-                .values()
-                .any(|entry| entry.next_hop() == Some(next_hop))
-        {
-            self.interface_id_table.remove(&next_hop);
         }
     }
 
@@ -214,7 +197,6 @@ where
             return Ok(());
         }
         let replaced_out_path_id = previous.and_then(NodeIdEntry::out_path_id).cloned();
-        let replaced_next_hop = previous.and_then(NodeIdEntry::next_hop);
 
         match &entry {
             NodeIdEntry::Forward(NodeIdForwardingEntry {
@@ -229,8 +211,6 @@ where
                     .map_err(|e| error::FwdTableError::UnderlayInformationProviderErr(Box::new(e)))?
                     .ok_or_else(|| error::FwdTableError::UnknownUnderlayNeighborId(*next_hop))?
                     .interface_id;
-                let _ = self.interface_id_table.insert(*next_hop, out_interface);
-
                 self.netlink
                     .replace_neighbor_route(destination, out_interface)
                     .await?;
@@ -289,7 +269,6 @@ where
         }
 
         self.node_id_table.insert(destination, entry);
-        self.release_interface_id(replaced_next_hop);
         self.release_via_route(replaced_out_path_id).await
     }
 
@@ -305,13 +284,7 @@ where
                 // only delete routes to subnets and not our neighbors
                 if node_id.ipv6_subnet_prefix_length() != 128 {
                     log::trace!(target: "native_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
-                    let interface_id = *self
-                        .interface_id_table
-                        .get(next_hop)
-                        .expect("interface id of underlay neighbor should be known");
-                    self.netlink
-                        .delete_neighbor_route(node_id, interface_id)
-                        .await?;
+                    self.netlink.delete_neighbor_route(node_id).await?;
                 }
             }
             NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { out_path_id, .. }) => {
@@ -322,7 +295,6 @@ where
             }
         }
         self.node_id_table.remove(node_id);
-        self.release_interface_id(removed.next_hop());
         self.release_via_route(removed.out_path_id().cloned())
             .await?;
         Ok(Some(removed))

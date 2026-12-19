@@ -47,7 +47,6 @@ use tracing::Level;
 use crate::{
     domain::{
         DecapsulationDestination,
-        InterfaceId,
         IpPrefixes,
         KeyAction,
         KeyEntry,
@@ -101,7 +100,6 @@ pub struct Srv6FwdTables<I> {
     path_table: PathTable,
     /// Reports of packets dropped because of an unknown PathIP, until taken.
     drop_events: Option<DropEvents>,
-    interface_id_table: HashMap<UnderlayNeighborId, InterfaceId>,
     underlay_information_provider: I,
 }
 
@@ -180,7 +178,6 @@ impl<I> Srv6FwdTables<I> {
                 node_id_table: Default::default(),
                 path_id_table: Default::default(),
                 key_table: Default::default(),
-                interface_id_table: Default::default(),
                 underlay_information_provider: underlay_information,
             },
             attaching,
@@ -252,7 +249,6 @@ where
             }) => {
                 log::trace!(target: "srv6_fwd_table", "Trying to replace neighbor route {destination} dst {next_hop:?}");
                 let out_interface = self.underlay_information(next_hop).await?.interface_id;
-                let _ = self.interface_id_table.insert(*next_hop, out_interface);
 
                 self.routes
                     .replace_neighbor_route(destination, out_interface)
@@ -296,13 +292,9 @@ where
         match &removed {
             NodeIdEntry::Forward(NodeIdForwardingEntry { next_hop, .. }) => {
                 // only delete routes to subnets and not our neighbors
-                if node_id.ipv6_subnet_prefix_length() != 128
-                    && let Some(interface_id) = self.interface_id_table.get(next_hop)
-                {
+                if node_id.ipv6_subnet_prefix_length() != 128 {
                     log::trace!(target: "srv6_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
-                    self.routes
-                        .delete_neighbor_route(node_id, *interface_id)
-                        .await?;
+                    self.routes.delete_neighbor_route(node_id).await?;
                 }
             }
             NodeIdEntry::Encapsulate(_) => {
@@ -427,9 +419,6 @@ where
             KeyAction::Local => self.routes.replace_key_local_route(&subnet).await?,
             KeyAction::Forward { next_hop } => {
                 let neighbor = self.underlay_information(next_hop).await?;
-                let _ = self
-                    .interface_id_table
-                    .insert(*next_hop, neighbor.interface_id);
                 self.routes
                     .replace_key_neighbor_route(&subnet, &neighbor)
                     .await?;
