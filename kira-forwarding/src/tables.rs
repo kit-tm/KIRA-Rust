@@ -23,6 +23,24 @@ use crate::domain::{
     },
 };
 
+/// Whether an entry of the tables forwards packets via the route to the PathIP of
+/// `out_path_id`: each out PathId of an entry needs such a via route.
+#[cfg(feature = "nft")]
+fn uses_via_route(
+    node_id_table: &std::collections::HashMap<NodeIdSubnet, NodeIdEntry>,
+    path_id_table: &std::collections::HashMap<PathId, PathIdEntry>,
+    key_table: &std::collections::HashMap<KeySubnet, KeyEntry>,
+    out_path_id: &PathId,
+) -> bool {
+    let node_ids = node_id_table.values().filter_map(NodeIdEntry::out_path_id);
+    let path_ids = path_id_table.values().filter_map(PathIdEntry::out_path_id);
+    let keys = key_table.values().filter_map(KeyEntry::out_path_id);
+    node_ids
+        .chain(path_ids)
+        .chain(keys)
+        .any(|used| used == out_path_id)
+}
+
 /// CRUD access interface to the forwarding table based on [NodeIds](crate::domain::NodeId).
 #[trait_variant::make(AsyncNodeIdTable: Send)]
 pub trait LocalAsyncNodeIdTable {

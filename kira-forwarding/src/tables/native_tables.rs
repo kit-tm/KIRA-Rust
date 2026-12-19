@@ -121,31 +121,18 @@ impl<I> NativeFwdTables<I> {
         out_path_id: Option<PathId>,
     ) -> Result<(), error::FwdTableError> {
         match out_path_id {
-            Some(out_path_id) if !self.uses_via_route(&out_path_id) => {
+            Some(out_path_id)
+                if !super::uses_via_route(
+                    &self.node_id_table,
+                    &self.path_id_table,
+                    &self.key_table,
+                    &out_path_id,
+                ) =>
+            {
                 Ok(self.netlink.delete_via_route(&out_path_id).await?)
             }
             _ => Ok(()),
         }
-    }
-
-    /// Whether an entry still forwards packets via the PathIP of `out_path_id`, whose route
-    /// was set up by a NodeId or PathId entry.
-    fn uses_via_route(&self, out_path_id: &PathId) -> bool {
-        self.out_path_ids().any(|used| used == out_path_id)
-    }
-
-    /// The out PathIds of all entries: Each one forwards via the route to its PathIP.
-    fn out_path_ids(&self) -> impl Iterator<Item = &PathId> {
-        let node_ids = self
-            .node_id_table
-            .values()
-            .filter_map(NodeIdEntry::out_path_id);
-        let path_ids = self
-            .path_id_table
-            .values()
-            .filter_map(PathIdEntry::out_path_id);
-        let keys = self.key_table.values().filter_map(KeyEntry::out_path_id);
-        node_ids.chain(path_ids).chain(keys)
     }
 }
 
