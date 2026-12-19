@@ -70,6 +70,9 @@ impl<I> NativeFwdTables<I> {
     ///
     /// The returned future is responsible for attaching IPv6s on upcoming interfaces.
     /// NodeIPs and PathIPs are derived using the given `ip_prefixes`.
+    ///
+    /// The forwarding state stays in the kernel when the instance is dropped; it is removed
+    /// by [remove_forwarding_state](crate::netlink::remove_forwarding_state).
     pub async fn new(
         root_id: NodeId,
         ip_prefixes: IpPrefixes,
@@ -146,12 +149,6 @@ impl<I> NativeFwdTables<I> {
     }
 }
 
-impl<I> Drop for NativeFwdTables<I> {
-    fn drop(&mut self) {
-        // TODO: cleanup interfaces and routes
-    }
-}
-
 impl<I> AsyncNodeIdTable for NativeFwdTables<I>
 where
     I: UnderlayInformationProvider<Information = UnderlayNeighborInformation> + Send + Debug,
@@ -165,8 +162,7 @@ where
 
         let destination = entry.destination();
         if self.node_id_table.contains_key(destination) {
-            //return Err(error::FwdTableError::EntryAlreadyExists(destination.to_string()));
-            log::error!(target: "native_fwd_table", "entry already exists {entry:?}");
+            return Err(error::FwdTableError::EntryAlreadyExists(entry.to_string()));
         }
 
         AsyncNodeIdTable::create_or_update(self, entry).await
@@ -178,8 +174,7 @@ where
 
         let destination = entry.destination();
         if !self.node_id_table.contains_key(destination) {
-            //return Err(error::FwdTableError::EntryMissing(destination.to_string()));
-            log::error!(target: "native_fwd_table", "entry missing {entry:?}");
+            return Err(error::FwdTableError::EntryMissing(entry.to_string()));
         }
 
         AsyncNodeIdTable::create_or_update(self, entry).await

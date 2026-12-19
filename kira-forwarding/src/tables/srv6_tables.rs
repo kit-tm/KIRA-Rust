@@ -220,7 +220,7 @@ where
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(destination = %entry.destination()))]
     async fn create(&mut self, entry: NodeIdEntry) -> Result<(), Self::Error> {
         if self.node_id_table.contains_key(entry.destination()) {
-            log::error!(target: "srv6_fwd_table", "entry already exists {entry:?}");
+            return Err(FwdTableError::EntryAlreadyExists(entry.to_string()));
         }
 
         AsyncNodeIdTable::create_or_update(self, entry).await
@@ -229,7 +229,7 @@ where
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(destination = %entry.destination()))]
     async fn update(&mut self, entry: NodeIdEntry) -> Result<(), Self::Error> {
         if !self.node_id_table.contains_key(entry.destination()) {
-            log::error!(target: "srv6_fwd_table", "entry missing {entry:?}");
+            return Err(FwdTableError::EntryMissing(entry.to_string()));
         }
 
         AsyncNodeIdTable::create_or_update(self, entry).await
