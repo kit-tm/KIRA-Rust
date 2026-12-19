@@ -12,6 +12,13 @@ from kira_common.node_config import NodeConfig
 from networkx import Graph
 from networkx.classes.reportviews import OutEdgeView
 
+from kira_emu.domain.segments import (
+    PointToPoint,
+    Segment,
+    SegmentPath,
+    edge_links,
+    split_switches,
+)
 from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
 from kira_emu.topology import KIRATopologyNode
@@ -189,10 +196,22 @@ class KIRALinkView[T: str | int]:
 
 @dataclass
 class KIRATopology[T: str | int]:
+    """The topology of the kirad nodes and their links.
+
+    `topology` is the graph as kirad should see it: given a graph with switches (see
+    `kira_emu.domain.segments`), the members of each segment are connected to each
+    other and the switches are left out. `physical` is the graph as given.
+    """
+
     _CONFIG_ID: ClassVar[str] = "config"
     topology: Graph
+    physical: Graph = field(init=False, repr=False, compare=False)
+    segments: dict[str, Segment[T]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
+        self.physical = self.topology
+        self.topology, segments = split_switches(self.physical)
+        self.segments = {segment.name: segment for segment in segments}
         # init config
         for tid, raw_cfg in self.topology.nodes(data=self._CONFIG_ID, default={}):
             cfg = NodeConfig(**raw_cfg)
@@ -227,6 +246,10 @@ class KIRATopology[T: str | int]:
 
     def edges(self) -> OutEdgeView:
         return self.topology.edges
+
+    def physical_links(self, x: T, y: T) -> list[PointToPoint | SegmentPath[T]]:
+        """The point-to-point links and segment paths connecting x and y."""
+        return edge_links(self.topology.edges[x, y])
 
     def name(self, tid: T) -> str:
         """Name of the node, also of nodes emulated on other hosts."""
