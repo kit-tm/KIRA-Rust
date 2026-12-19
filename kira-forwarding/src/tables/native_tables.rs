@@ -281,11 +281,8 @@ where
         };
         match &removed {
             NodeIdEntry::Forward(NodeIdForwardingEntry { next_hop, .. }) => {
-                // only delete routes to subnets and not our neighbors
-                if node_id.ipv6_subnet_prefix_length() != 128 {
-                    log::trace!(target: "native_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
-                    self.netlink.delete_neighbor_route(node_id).await?;
-                }
+                log::trace!(target: "native_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
+                self.netlink.delete_neighbor_route(node_id).await?;
             }
             NodeIdEntry::Encapsulate(NodeIdEncapsulationEntry { out_path_id, .. }) => {
                 log::trace!(target: "native_fwd_table", "Trying to delete encap route {node_id} dst {out_path_id:?}");
