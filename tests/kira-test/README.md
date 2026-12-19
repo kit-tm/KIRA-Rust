@@ -31,6 +31,10 @@ shell. To start the shell on the minimal topology (20 nodes):
 ```sh
 uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 ```
+The shell uses the binaries of the debug build (`target/debug`) by default. With
+`--release`, it uses those of `cargo build --release` (`target/release`) instead. Paths
+given explicitly (`--binary`, `--dht-binary`, `--dns-binary`, `--kellyd PATH`) take
+precedence.
 
 It is recommended to automatically create the directory `/var/run/netns` on boot.
 Otherwise, you have to manually create the directory once before running

@@ -28,6 +28,9 @@ ERR_CMD_FAILED = 1
 ERR_UNSHARE_FAILED = 2
 ERR_PERM = 3
 
+# `--kellyd` without a path: the binary of the selected build profile
+_PROFILE_KELLYD = Path("kellyd")
+
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -56,20 +59,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-b",
         "--binary",
-        default=REPO_ROOT / "target" / "debug" / "kirad",
+        default=None,
         type=Path,
-        help="path to kirad binary",
+        help="path to kirad binary (default: target/debug/kirad)",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help=(
+            "use the binaries of the release build (target/release) for all paths"
+            " that aren't given, instead of target/debug"
+        ),
     )
     parser.add_argument(
         "--kellyd",
         nargs="?",
-        const=REPO_ROOT / "target" / "debug" / "kellyd",
+        const=_PROFILE_KELLYD,
         default=None,
         type=Path,
         metavar="PATH",
         help=(
             "start the KeLLy daemon next to kirad on every node"
-            " (default path: target/debug/kellyd), see the command kelly_gui"
+            " (default path: target/debug/kellyd, with --release"
+            " target/release/kellyd), see the command kelly_gui"
         ),
     )
     parser.add_argument(
@@ -82,9 +94,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dht-binary",
-        default=REPO_ROOT / "target" / "debug" / "kira-dht",
+        default=None,
         type=Path,
-        help="path to the binary of the DHT module (kira-dht) started on every node",
+        help=(
+            "path to the binary of the DHT module (kira-dht) started on every node"
+            " (default: target/debug/kira-dht)"
+        ),
     )
     parser.add_argument(
         "--no-dht",
@@ -93,11 +108,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dns-binary",
-        default=REPO_ROOT / "target" / "debug" / "kira-dns",
+        default=None,
         type=Path,
         help=(
             "path to the binary of the DNS resolver (kira-dns) started on every node,"
             " which resolves the names of the nodes (`<name>.kira.internal`)"
+            " (default: target/debug/kira-dns)"
         ),
     )
     parser.add_argument(
@@ -181,6 +197,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_binaries(args: argparse.Namespace) -> None:
+    """Fills the binary paths that weren't given with those of the build profile
+    (`--release` or debug) in the target directory of the repository.
+    """
+    target = REPO_ROOT / "target" / ("release" if args.release else "debug")
+    if args.binary is None:
+        args.binary = target / "kirad"
+    if args.dht_binary is None:
+        args.dht_binary = target / "kira-dht"
+    if args.dns_binary is None:
+        args.dns_binary = target / "kira-dns"
+    if args.kellyd is _PROFILE_KELLYD:
+        args.kellyd = target / "kellyd"
+
+
 def cluster_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace, graph: nx.Graph
 ) -> "Cluster | None":
@@ -227,12 +258,18 @@ def ip_prefixes_from_args(
 def run_shell() -> None:  # noqa: PLR0912, PLR0915
     parser = build_arg_parser()
     args = parser.parse_args()
+    resolve_binaries(args)
+    build_hint = "`cargo build --release`" if args.release else "`cargo build`"
+    if not args.binary.is_file():
+        parser.error(
+            f"kirad binary '{args.binary}' not found: build it with {build_hint}"
+        )
     ip_prefixes = ip_prefixes_from_args(parser, args)
     dht_binary: Path | None = None if args.no_dht else args.dht_binary
     if dht_binary is not None and not dht_binary.is_file():
         parser.error(
             f"kira-dht binary '{dht_binary}' not found:"
-            " build it with `cargo build` or pass --no-dht"
+            f" build it with {build_hint} or pass --no-dht"
         )
     # kira-dns stores the names in the DHT
     dns_binary: Path | None = (
@@ -241,7 +278,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
     if dns_binary is not None and not dns_binary.is_file():
         parser.error(
             f"kira-dns binary '{dns_binary}' not found:"
-            " build it with `cargo build` or pass --no-dns"
+            f" build it with {build_hint} or pass --no-dns"
         )
     if args.seed is not None:
         random.seed(args.seed)

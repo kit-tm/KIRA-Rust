@@ -77,7 +77,7 @@ links, tracing paths:
 
 ```sh
 cargo build --release
-sudo uv --project=tests/kira-test run kiratest -b target/release/kirad tests/topos/large-100.gml
+sudo uv --project=tests/kira-test run kiratest --release tests/topos/large-100.gml
 ```
 
 `kirabench` measures convergence, recovery from link failures and node crashes, path
@@ -98,8 +98,7 @@ In the emulation, start it on all nodes and open the GUI of one of them:
 
 ```sh
 cargo build --release
-sudo uv --project=tests/kira-test run kiratest -b target/release/kirad \
-    --kellyd target/release/kellyd tests/topos/large-100.gml
+sudo uv --project=tests/kira-test run kiratest --release --kellyd tests/topos/large-100.gml
 kiratest@host $ kelly_gui k0          # then open http://127.0.0.1:8081/
 ```
 
