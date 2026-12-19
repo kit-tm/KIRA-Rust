@@ -35,22 +35,18 @@ use std::{
     future::Future,
 };
 
-use futures::{
-    StreamExt,
-    channel::mpsc::{
-        UnboundedReceiver,
-        UnboundedSender,
-    },
-};
 use kira_r2kad::domain::UnderlayNeighborUpdate;
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_proto::ConnectionHandle;
+use tokio::sync::mpsc::{
+    UnboundedReceiver,
+    UnboundedSender,
+};
 use tracing::Level;
 
 use crate::{
     domain::{
         DecapsulationDestination,
-        InterfaceId,
         IpPrefixes,
         KeyAction,
         KeyEntry,
@@ -104,7 +100,6 @@ pub struct Srv6FwdTables<I> {
     path_table: PathTable,
     /// Reports of packets dropped because of an unknown PathIP, until taken.
     drop_events: Option<DropEvents>,
-    interface_id_table: HashMap<UnderlayNeighborId, InterfaceId>,
     underlay_information_provider: I,
 }
 
@@ -151,7 +146,7 @@ impl<I> Srv6FwdTables<I> {
         let attaching = {
             let routes = attach_routes;
             let attach = async move {
-                while let Some(update) = underlay_updates.next().await {
+                while let Some(update) = underlay_updates.recv().await {
                     if let UnderlayNeighborUpdate::InterfaceUp(id) = update {
                         if let Err(e) = routes.attach_node_id_ip(&root_id, id).await {
                             log::error!(target: "srv6_fwd_table", "Attaching NodeIP to interface {id:?} failed: {e}");
@@ -162,7 +157,7 @@ impl<I> Srv6FwdTables<I> {
                     }
                     // the receiver may be gone on shutdown, the program stays attached until
                     // this future is dropped
-                    let _ = prepared_updates.unbounded_send(update);
+                    let _ = prepared_updates.send(update);
                 }
             };
             async move {
@@ -183,7 +178,6 @@ impl<I> Srv6FwdTables<I> {
                 node_id_table: Default::default(),
                 path_id_table: Default::default(),
                 key_table: Default::default(),
-                interface_id_table: Default::default(),
                 underlay_information_provider: underlay_information,
             },
             attaching,
@@ -216,6 +210,29 @@ where
     }
 }
 
+impl<I> Srv6FwdTables<I> {
+    /// Deletes the via route of `out_path_id`, the out PathId of an entry that was removed or
+    /// replaced, once no entry uses it anymore.
+    async fn release_via_route(
+        &mut self,
+        out_path_id: Option<PathId>,
+    ) -> Result<(), FwdTableError> {
+        match out_path_id {
+            Some(out_path_id)
+                if !super::uses_via_route(
+                    &self.node_id_table,
+                    &self.path_id_table,
+                    &self.key_table,
+                    &out_path_id,
+                ) =>
+            {
+                Ok(self.routes.delete_via_route(&out_path_id).await?)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl<I> AsyncNodeIdTable for Srv6FwdTables<I>
 where
     I: UnderlayInformationProvider<Information = UnderlayNeighborInformation> + Send + Debug,
@@ -226,7 +243,7 @@ where
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(destination = %entry.destination()))]
     async fn create(&mut self, entry: NodeIdEntry) -> Result<(), Self::Error> {
         if self.node_id_table.contains_key(entry.destination()) {
-            log::error!(target: "srv6_fwd_table", "entry already exists {entry:?}");
+            return Err(FwdTableError::EntryAlreadyExists(entry.to_string()));
         }
 
         AsyncNodeIdTable::create_or_update(self, entry).await
@@ -235,7 +252,7 @@ where
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(destination = %entry.destination()))]
     async fn update(&mut self, entry: NodeIdEntry) -> Result<(), Self::Error> {
         if !self.node_id_table.contains_key(entry.destination()) {
-            log::error!(target: "srv6_fwd_table", "entry missing {entry:?}");
+            return Err(FwdTableError::EntryMissing(entry.to_string()));
         }
 
         AsyncNodeIdTable::create_or_update(self, entry).await
@@ -244,9 +261,11 @@ where
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(destination = %entry.destination()))]
     async fn create_or_update(&mut self, entry: NodeIdEntry) -> Result<(), Self::Error> {
         let destination = entry.destination().clone();
-        if self.node_id_table.get(&destination) == Some(&entry) {
+        let previous = self.node_id_table.get(&destination);
+        if previous == Some(&entry) {
             return Ok(());
         }
+        let replaced_out_path_id = previous.and_then(NodeIdEntry::out_path_id).cloned();
 
         match &entry {
             NodeIdEntry::Forward(NodeIdForwardingEntry {
@@ -255,7 +274,6 @@ where
             }) => {
                 log::trace!(target: "srv6_fwd_table", "Trying to replace neighbor route {destination} dst {next_hop:?}");
                 let out_interface = self.underlay_information(next_hop).await?.interface_id;
-                let _ = self.interface_id_table.insert(*next_hop, out_interface);
 
                 self.routes
                     .replace_neighbor_route(destination, out_interface)
@@ -286,36 +304,30 @@ where
         }
 
         self.node_id_table.insert(destination, entry);
-
-        Ok(())
+        self.release_via_route(replaced_out_path_id).await
     }
 
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", skip(node_id), fields(destination=%node_id))]
     async fn remove(&mut self, node_id: &NodeIdSubnet) -> Result<Option<NodeIdEntry>, Self::Error> {
-        let Some(removed) = self.node_id_table.remove(node_id) else {
+        // the entry is forgotten only once its routes are gone, so that a failed removal can
+        // be repeated
+        let Some(removed) = self.node_id_table.get(node_id).cloned() else {
             return Ok(None);
         };
 
         match &removed {
             NodeIdEntry::Forward(NodeIdForwardingEntry { next_hop, .. }) => {
-                // only delete routes to subnets and not our neighbors
-                if node_id.ipv6_subnet_prefix_length() != 128
-                    && let Some(interface_id) = self.interface_id_table.get(next_hop)
-                {
-                    log::trace!(target: "srv6_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
-                    self.routes
-                        .delete_neighbor_route(node_id, *interface_id)
-                        .await?;
-                }
+                log::trace!(target: "srv6_fwd_table", "Trying to delete neighbor route {node_id} dst {next_hop:?}");
+                self.routes.delete_neighbor_route(node_id).await?;
             }
             NodeIdEntry::Encapsulate(_) => {
                 log::trace!(target: "srv6_fwd_table", "Trying to delete seg6 route {node_id}");
                 self.routes.delete_seg6_route(node_id).await?;
-
-                // TODO: delete via routes
             }
         }
-
+        self.node_id_table.remove(node_id);
+        self.release_via_route(removed.out_path_id().cloned())
+            .await?;
         Ok(Some(removed))
     }
 }
@@ -348,9 +360,11 @@ where
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(in_path_id = %entry.in_path_id()))]
     async fn create_or_update(&mut self, entry: PathIdEntry) -> Result<(), Self::Error> {
         let in_path_id = entry.in_path_id().clone();
-        if self.path_id_table.get(&in_path_id) == Some(&entry) {
+        let previous = self.path_id_table.get(&in_path_id);
+        if previous == Some(&entry) {
             return Ok(());
         }
+        let replaced_out_path_id = previous.and_then(PathIdEntry::out_path_id).cloned();
         let ip_prefixes = *self.routes.ip_prefixes();
         let in_ip = ip_prefixes.path_ip(&in_path_id);
 
@@ -389,18 +403,21 @@ where
         }
 
         self.path_id_table.insert(in_path_id, entry);
-        Ok(())
+        self.release_via_route(replaced_out_path_id).await
     }
 
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", skip(path_id), fields(in_path_id=%path_id))]
     async fn remove(&mut self, path_id: &PathId) -> Result<Option<PathIdEntry>, Self::Error> {
-        let Some(removed) = self.path_id_table.remove(path_id) else {
+        let Some(removed) = self.path_id_table.get(path_id).cloned() else {
             return Ok(None);
         };
 
         log::trace!(target: "srv6_fwd_table", "Trying to remove entry from path table: {removed:?}");
         let in_ip = self.routes.ip_prefixes().path_ip(path_id);
         self.path_table.remove(in_ip)?;
+        self.path_id_table.remove(path_id);
+        self.release_via_route(removed.out_path_id().cloned())
+            .await?;
         Ok(Some(removed))
     }
 }
@@ -419,6 +436,7 @@ where
         if previous == Some(&entry) {
             return Ok(());
         }
+        let replaced_out_path_id = previous.and_then(KeyEntry::out_path_id).cloned();
         // a local route can't be replaced by a unicast route and vice versa
         if previous.is_some_and(|previous| {
             (previous.action == KeyAction::Local) != (entry.action == KeyAction::Local)
@@ -430,9 +448,6 @@ where
             KeyAction::Local => self.routes.replace_key_local_route(&subnet).await?,
             KeyAction::Forward { next_hop } => {
                 let neighbor = self.underlay_information(next_hop).await?;
-                let _ = self
-                    .interface_id_table
-                    .insert(*next_hop, neighbor.interface_id);
                 self.routes
                     .replace_key_neighbor_route(&subnet, &neighbor)
                     .await?;
@@ -456,15 +471,18 @@ where
         }
 
         self.key_table.insert(subnet, entry);
-        Ok(())
+        self.release_via_route(replaced_out_path_id).await
     }
 
     #[tracing::instrument(level = Level::TRACE, target = "srv6_fwd_table", fields(%subnet))]
     async fn remove(&mut self, subnet: &KeySubnet) -> Result<Option<KeyEntry>, Self::Error> {
-        let Some(removed) = self.key_table.remove(subnet) else {
+        let Some(removed) = self.key_table.get(subnet).cloned() else {
             return Ok(None);
         };
         self.routes.delete_key_route(subnet).await?;
+        self.key_table.remove(subnet);
+        self.release_via_route(removed.out_path_id().cloned())
+            .await?;
         Ok(Some(removed))
     }
 }

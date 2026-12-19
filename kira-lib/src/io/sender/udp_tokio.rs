@@ -32,7 +32,7 @@ use crate::{
     },
     underlay::{
         UnderlayObserverHandle,
-        handle::UnderlayObserverSenderClosedError,
+        handle::UnderlayObserverStoppedError,
     },
 };
 
@@ -169,7 +169,7 @@ impl UdpSender {
                             ulnid,
                         ))));
                     }
-                    Err(UnderlayObserverSenderClosedError) => return Err(SenderError::Closed),
+                    Err(UnderlayObserverStoppedError) => return Err(SenderError::Closed),
                 };
 
                 Some(

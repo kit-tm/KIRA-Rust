@@ -9,14 +9,13 @@
 //! For further information see the module documentation of [channels].
 
 pub mod channels;
+mod components;
 pub mod northbound;
 
 use std::{
     collections::HashMap,
     fmt::Debug,
-    marker::PhantomData,
     ops::Deref,
-    sync::Mutex,
     time::Instant,
 };
 
@@ -25,16 +24,12 @@ use channels::{
     R2KadOutputChannels,
     Received,
 };
-use futures::StreamExt;
+pub use components::ChannelConfig;
 pub use kira_forwarding::AsyncForwardingTables;
-use kira_forwarding::{
-    domain::r2kad::ForwardingTablesUpdate,
-    tables::{
-        AsyncKeyTable,
-        AsyncNodeIdTable,
-        AsyncPathIdTable,
-        handle_r2kad_request,
-    },
+use kira_forwarding::tables::{
+    AsyncKeyTable,
+    AsyncNodeIdTable,
+    AsyncPathIdTable,
 };
 pub use kira_r2kad::r2kad::R2Kad;
 use kira_r2kad::{
@@ -61,7 +56,6 @@ use northbound::{
     Subscriptions,
 };
 use tokio::{
-    sync::mpsc,
     task::yield_now,
     time,
 };
@@ -76,37 +70,11 @@ use tracing::{
 
 use crate::{
     io::{
-        receiver::{
-            AsyncProtocolMessageReceiver,
-            error::RecvError,
-        },
-        sender::{
-            AsyncProtocolMessageSender,
-            error::SenderError,
-        },
+        receiver::AsyncProtocolMessageReceiver,
+        sender::AsyncProtocolMessageSender,
     },
     underlay::UnderlayNeighborUpdatesRx,
 };
-
-/// Buffer sizes of channels used to connect components.
-mod buffer_size {
-    /// Buffer size of received messages.
-    pub const RECV_MESSAGE: usize = 16;
-
-    /// Buffer size of messages to send.
-    ///
-    /// Kept small to induce back-pressure to R²/KAD if message sender can't
-    /// cope with the amount.
-    pub const SEND_MESSAGE: usize = 16;
-
-    /// Buffer size of update to the forwarding tables.
-    ///
-    /// Large so we don't stall if e.g. a link-failure produces many updates.
-    pub const FORWARDING: usize = 128;
-
-    /// Buffer size of underlay updates.
-    pub const UNDERLAY: usize = 16;
-}
 
 /// Main KIRA protocol instance.
 ///
@@ -117,126 +85,15 @@ mod buffer_size {
 /// 3. [underlay observer](crate::underlay).
 /// 4. i/o implementation for sending and receiving protocol messages: [io](crate::io).
 #[derive(Debug)]
-pub struct Kira<C, const BUCKET_SIZE: usize, FT> {
+pub struct Kira<C, const BUCKET_SIZE: usize> {
     r2kad: R2Kad<C, BUCKET_SIZE>,
-    _forwarding_tables: PhantomData<FT>,
 
     rx_channels: R2KadInputChannels,
     tx_channels: R2KadOutputChannels,
     subscriptions: Subscriptions,
 }
 
-impl<C, const BUCKET_SIZE: usize, FT, FTE> Kira<C, BUCKET_SIZE, FT>
-where
-    FT: AsyncForwardingTables + 'static,
-    FT: AsyncNodeIdTable<Error = FTE>,
-    FT: AsyncPathIdTable<Error = FTE>,
-    FT: AsyncKeyTable<Error = FTE>,
-    FTE: std::error::Error,
-    C: UseCaseContext, // root-id for API -- should probably be queried explicitly by API
-{
-    /// Create fully functional [Kira] instance.
-    ///
-    /// It sets up various [tasks][tokio::task] for driving progress
-    /// of the individual components (fast forwarding table, R²/KAD instance, ...)
-    /// individually in an async manner.
-    /// This method needs to be spawned inside a [tokio] runtime or it will panic.
-    ///
-    /// If you want to connect custom components for debugging use [Self::with_channels]
-    pub fn with_components(
-        r2kad: R2Kad<C, BUCKET_SIZE>,
-        mut forwarding_tables: FT,
-        mut underlay_updates: UnderlayNeighborUpdatesRx,
-        mut pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
-        mut pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
-    ) -> Self {
-        // forwarding tables
-        let (fwtables_tx, mut fwtables_rx) = mpsc::channel(buffer_size::FORWARDING);
-        tokio::task::Builder::new()
-            .name("KIRA: Forwarding Tables Channel").spawn(async move {
-            loop {
-                let Some((req, kira_span)): Option<(ForwardingTablesUpdate, tracing::Span)> =
-                    fwtables_rx.recv().await
-                else {
-                    break;
-                };
-                let update = req.to_string();
-                if let Err(e) = handle_r2kad_request(&mut forwarding_tables, req).instrument(kira_span).await {
-                    log::error!(target: "forwarding_tables", "Handling a ForwardingTablesUpdate failed: {e} [{update}]");
-                }
-            }
-        }).unwrap();
-
-        // underlay observer
-        let (underlay_tx, underlay_rx) = mpsc::channel(buffer_size::UNDERLAY);
-        // adapt stream
-        tokio::task::Builder::new()
-            .name("Underlay Observer channel")
-            .spawn(async move {
-                while let Some(update) = underlay_updates.next().await {
-                    log::trace!(target: "underlay_observer::update", "Update: {update:?}");
-                    if underlay_tx.send(update).await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .unwrap();
-
-        let (pm_receiver_tx, pm_receiver_rx) = mpsc::channel(buffer_size::RECV_MESSAGE);
-        tokio::task::Builder::new().name("KIRA: Protocol Message Receiver channel").spawn(async move {
-            while let Some(recv) = pm_receiver.recv().await {
-                match recv {
-                    Ok(msg) => {
-                        let _ = pm_receiver_tx.send(msg).await;
-                    }
-                    Err(RecvError::Closed) => {
-                        log::debug!(target: "kira", "Protocol message receiver closed");
-                        break;
-                    }
-                    Err(other_error) => {
-                        log::error!(target: "kira", "Error on receiving protocol messages: {other_error}")
-                    }
-                }
-            }
-            log::debug!(target: "kira", "Protocol message receiver finished: {pm_receiver:?}");
-        }).unwrap();
-
-        let (pm_sender_tx, mut pm_sender_rx) = mpsc::channel(buffer_size::SEND_MESSAGE);
-        tokio::task::Builder::new().name("KIRA: Protocol Message Sender channel").spawn(async move {
-            while let Some((msg, dest, kira_span)) = pm_sender_rx.recv().await {
-                match pm_sender.send_message(msg, dest).instrument(kira_span).await {
-                    Ok(()) => {}
-                    Err(SenderError::Closed) => {
-                        log::debug!(target: "kira", "Protocol message sender closed: {}", SenderError::Closed);
-                        break;
-                    }
-                    Err(other_error) => {
-                        kira_r2kad::rate_limited!(|suppressed| log::error!(
-                            target: "kira",
-                            "Sending protocol message failed: {other_error} ({suppressed} similar messages suppressed)"
-                        ))
-                    }
-                }
-            }
-            log::warn!(target: "kira", "Channel for sending protocol messages closed");
-        }).unwrap();
-
-        let rx_channels = R2KadInputChannels {
-            protocol_input: pm_receiver_rx,
-            underlay: underlay_rx,
-            northbound: None,
-            dropped_packets: None,
-        };
-
-        let tx_channels = R2KadOutputChannels {
-            protocol: pm_sender_tx,
-            forwarding: Some(fwtables_tx),
-        };
-
-        Self::with_channels(r2kad, rx_channels, tx_channels)
-    }
-}
-impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
+impl<C, const BUCKET_SIZE: usize> Kira<C, BUCKET_SIZE> {
     /// Connects a receiver of [northbound interface](kira_r2kad::use_cases::northbound)
     /// requests of overlay applications (e.g. the DHT module).
     pub fn with_northbound(mut self, receiver: channels::NorthboundReceiver) -> Self {
@@ -266,7 +123,44 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
         self
     }
 
-    /// Create a new [Kira] instance.
+    /// Creates a [Kira] instance driving its components.
+    ///
+    /// Spawns a [tokio] task per component, connected to R²/KAD by channels with the sizes of
+    /// `buffers`, so it needs to be called inside a [tokio] runtime. Start the instance with
+    /// [Kira::start].
+    pub fn with_components<FT, FTE>(
+        r2kad: R2Kad<C, BUCKET_SIZE>,
+        forwarding_tables: FT,
+        underlay_updates: UnderlayNeighborUpdatesRx,
+        pm_receiver: impl AsyncProtocolMessageReceiver + Debug + 'static,
+        pm_sender: impl AsyncProtocolMessageSender + Debug + 'static,
+        buffers: ChannelConfig,
+    ) -> Self
+    where
+        FT: AsyncForwardingTables + 'static,
+        FT: AsyncNodeIdTable<Error = FTE>,
+        FT: AsyncPathIdTable<Error = FTE>,
+        FT: AsyncKeyTable<Error = FTE>,
+        FTE: std::error::Error,
+    {
+        let inputs = R2KadInputChannels {
+            protocol_input: components::spawn_message_receiver(pm_receiver, buffers.recv_message),
+            underlay: underlay_updates,
+            northbound: None,
+            dropped_packets: None,
+        };
+        let outputs = R2KadOutputChannels {
+            protocol: components::spawn_message_sender(pm_sender, buffers.send_message),
+            forwarding: Some(components::spawn_forwarding_tables(
+                forwarding_tables,
+                buffers.forwarding,
+            )),
+        };
+        Self::with_channels(r2kad, inputs, outputs)
+    }
+
+    /// Creates a [Kira] instance whose components are driven behind `rx_channels` and
+    /// `tx_channels` by the caller, e.g. to connect test doubles.
     ///
     /// This instance can be started using [Kira::start].
     pub fn with_channels(
@@ -276,7 +170,6 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
     ) -> Self {
         Self {
             r2kad,
-            _forwarding_tables: Default::default(),
             rx_channels,
             tx_channels,
             subscriptions: Subscriptions::default(),
@@ -284,7 +177,7 @@ impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT> {
     }
 }
 
-impl<C, const BUCKET_SIZE: usize, FT> Kira<C, BUCKET_SIZE, FT>
+impl<C, const BUCKET_SIZE: usize> Kira<C, BUCKET_SIZE>
 where
     C: UseCaseContext,
     C::Runtime: Deref<Target = R2KadRuntime>,
@@ -306,23 +199,18 @@ where
             ..
         } = self;
 
-        let span = Mutex::new(info_span!(target: "kira", "startup_r2kad"));
-        {
-            let _startup = span.lock().unwrap();
-            let _startup = _startup.enter();
-            let now = Instant::now();
-            if let Err(e) = r2kad.startup(now) {
-                log::error!(target: "kira", "Error on startup of R²/KAD: {e}");
-                return;
-            }
+        // the span of the last startup, input or timeout: the parent of the outputs it caused
+        let mut cause = info_span!(target: "kira", "startup_r2kad");
+        if let Err(e) = cause.in_scope(|| r2kad.startup(Instant::now())) {
+            log::error!(target: "kira", "Error on startup of R²/KAD: {e}");
+            return;
         }
 
         loop {
             // process output firstly to capture startup output
             // TRACE: a span for every iteration
-            let collect_output =
-                trace_span!(target: "kira", parent: span.lock().unwrap().deref(), "collect_output");
-            async {
+            let collect_output = trace_span!(target: "kira", parent: &cause, "collect_output");
+            let delivered = async {
                 while let Some(output) = r2kad.poll_output() {
                     let output_processing = debug_span!(target: "kira", "process_output", ?output);
                     if channels::output_fan_out(output, tx_channels, subscriptions)
@@ -330,13 +218,17 @@ where
                         .await
                         .is_none()
                     {
-                        log::debug!(target: "kira", "Stopping KIRA as output channel is closed");
-                        return;
+                        return false;
                     }
                 }
+                true
             }
             .instrument(collect_output)
             .await;
+            if !delivered {
+                log::debug!(target: "kira", "Stopping KIRA as output channel is closed");
+                return;
+            }
 
             for id in subscriptions.take_gone() {
                 if let Err(e) = r2kad.handle_input(Input::Unsubscribe(id), Instant::now()) {
@@ -357,11 +249,8 @@ where
                     log::info!(target: "kira", "Fan in channel closed and no timers left");
                     return;
                 };
-                *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?received);
-                let span = span.lock().unwrap();
-                let _process_input = span.enter();
-
-                if let Err(e) = Self::process(r2kad, subscriptions, received) {
+                cause = debug_span!(target: "kira", "process_input", ?received);
+                if let Err(e) = cause.in_scope(|| Self::process(r2kad, subscriptions, received)) {
                     log::error!(target: "kira", "Error on handle_input: {e}");
                     return;
                 }
@@ -375,22 +264,15 @@ where
                 biased; // poll in order since we check timers on handling input regardlessly
 
                 Some(received) = channels::input_fan_in(rx_channels) => {
-                    *span.lock().unwrap() = debug_span!(target: "kira", "process_input", ?received);
-                    let span = span.lock().unwrap();
-                    let _process_input = span.enter();
-
-                    if let Err(e) = Self::process(r2kad, subscriptions, received) {
+                    cause = debug_span!(target: "kira", "process_input", ?received);
+                    if let Err(e) = cause.in_scope(|| Self::process(r2kad, subscriptions, received)) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_input");
                         return;
                     }
                 }
                 _ = time::sleep_until(timer_due.into()) => {
-                    *span.lock().unwrap() = debug_span!(target: "kira", "process_timeout");
-                    let span = span.lock().unwrap();
-                    let _process_timeout = span.enter();
-
-                    let now = Instant::now();
-                    if let Err(e) = r2kad.handle_timeout(now) {
+                    cause = debug_span!(target: "kira", "process_timeout");
+                    if let Err(e) = cause.in_scope(|| r2kad.handle_timeout(Instant::now())) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_timeout");
                         return;
                     }
@@ -452,5 +334,55 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kira_r2kad::{
+        context::SyncContext,
+        domain::{
+            InterfaceId,
+            UnderlayNeighborUpdate,
+        },
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn stops_when_an_output_channel_is_closed() {
+        let r2kad = R2Kad::<SyncContext<_, _, _, _, _>, 20>::builder()
+            .current_time(Instant::now())
+            .build();
+        let (_messages_tx, messages_rx) = mpsc::channel(1);
+        let (underlay_tx, underlay_rx) = mpsc::unbounded_channel();
+        let (protocol_tx, protocol_rx) = mpsc::channel(1);
+        drop(protocol_rx);
+        let kira = Kira::with_channels(
+            r2kad,
+            R2KadInputChannels {
+                protocol_input: messages_rx,
+                underlay: underlay_rx,
+                northbound: None,
+                dropped_packets: None,
+            },
+            R2KadOutputChannels {
+                protocol: protocol_tx,
+                forwarding: None,
+            },
+        );
+        // an interface coming up makes R²/KAD greet its underlay neighbors
+        underlay_tx
+            .send(UnderlayNeighborUpdate::InterfaceUp(
+                InterfaceId::try_from(1).unwrap(),
+            ))
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), kira.start())
+            .await
+            .expect("KIRA should stop as its messages can't be sent");
     }
 }

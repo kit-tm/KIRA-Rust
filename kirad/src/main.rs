@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fmt::Debug,
     num::NonZeroU32,
 };
 
@@ -29,7 +30,11 @@ use kira_forwarding::{
 use kira_lib::{
     Kira,
     io::udp::async_channel,
-    underlay::observe_underlay,
+    kira::ChannelConfig,
+    underlay::{
+        fan_out,
+        observe_underlay,
+    },
 };
 use kira_r2kad::{
     R2Kad,
@@ -44,6 +49,7 @@ use kira_r2kad::{
         PathSegmentation,
         UnderlayNeighborUpdate,
     },
+    use_cases::vicinity_discovery::VicinityDiscoveryConfig,
 };
 use kirad_lib::{
     ForwardingMode,
@@ -57,6 +63,7 @@ use signal_hook::consts::{
     SIGTERM,
 };
 use signal_hook_tokio::Signals;
+use tokio::sync::mpsc::unbounded_channel;
 
 #[cfg(feature = "small_buckets")]
 const BUCKET_SIZE: usize = 3;
@@ -326,8 +333,10 @@ async fn main() {
     );
 
     // start underlay observation
-    let (connection, handle, mut underlay_updates, _) =
-        observe_underlay(excluded_interfaces.clone())
+    // R²/KAD probes a neighbor silent for this interval, so a live one is heard from in time
+    let neighbor_timeout = VicinityDiscoveryConfig::default().uln_max_interval * 4;
+    let (connection, handle, underlay_updates, _) =
+        observe_underlay(excluded_interfaces.clone(), neighbor_timeout)
             .expect("observing underlay neighborhood failed");
     tokio::task::Builder::new()
         .name("Underlay Connection")
@@ -357,38 +366,29 @@ async fn main() {
     let addr = pm_sender.local_addr().expect("failed to get bind addr");
     tracing::info!(socket_address = %addr, "Bound to socket");
 
-    // duplicate mpsc underlay updates channel for fwd_tables and R²/KAD
-    let (tx1, underlay_updates1) = futures::channel::mpsc::unbounded();
-    let (tx2, underlay_updates2) = futures::channel::mpsc::unbounded();
+    // underlay updates for the forwarding tables and R²/KAD
+    let (tx1, underlay_updates1) = unbounded_channel();
+    let (tx2, underlay_updates2) = unbounded_channel();
+    let mut forks = vec![tx1];
     // With SRv6 forwarding, R²/KAD gets the updates from the forwarding tables after they
     // prepared the interfaces (see Srv6FwdTables::new).
-    let fork_to_r2kad = match args.forwarding {
-        ForwardingMode::Gre => Some(tx2.clone()),
+    match args.forwarding {
+        ForwardingMode::Gre => forks.push(tx2.clone()),
         #[cfg(feature = "srv6")]
-        ForwardingMode::Srv6 => None,
-    };
+        ForwardingMode::Srv6 => {}
+    }
     // joins the multicast group on every interface that comes up
     let multicast_sender = pm_sender.clone();
+    let join_multicast_group = move |update: &UnderlayNeighborUpdate| {
+        if let UnderlayNeighborUpdate::InterfaceUp(id) = *update
+            && let Err(err) = multicast_sender.join_all_kira_nodes(id)
+        {
+            tracing::error!(%err, interface = %id, "Joining ALL-KIRA-NODES failed");
+        }
+    };
     tokio::task::Builder::new()
         .name("fork underlay updates")
-        .spawn(async move {
-            while let Some(update) = underlay_updates.next().await {
-                if let UnderlayNeighborUpdate::InterfaceUp(id) = update
-                    && let Err(err) = multicast_sender.join_all_kira_nodes(id)
-                {
-                    tracing::error!(%err, interface = %id, "Joining ALL-KIRA-NODES failed");
-                }
-                if fork_to_r2kad
-                    .as_ref()
-                    .is_some_and(|tx2| tx2.unbounded_send(update.clone()).is_err())
-                    || tx1.unbounded_send(update).is_err()
-                {
-                    break;
-                }
-            }
-
-            log::debug!("fork underlay updates finished");
-        })
+        .spawn(fan_out(underlay_updates, forks, join_multicast_group))
         .unwrap();
 
     let stats = pm_sender.stats();
@@ -464,9 +464,15 @@ async fn main() {
                 })
                 .unwrap();
 
-            let kira =
-                Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender)
-                    .with_dropped_packets(dropped_rx);
+            let kira = Kira::with_components(
+                r2kad,
+                fwd_tables,
+                underlay_updates2,
+                pm_receiver,
+                pm_sender,
+                ChannelConfig::default(),
+            )
+            .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
@@ -526,9 +532,15 @@ async fn main() {
                 })
                 .unwrap();
 
-            let kira =
-                Kira::with_components(r2kad, fwd_tables, underlay_updates2, pm_receiver, pm_sender)
-                    .with_dropped_packets(dropped_rx);
+            let kira = Kira::with_components(
+                r2kad,
+                fwd_tables,
+                underlay_updates2,
+                pm_receiver,
+                pm_sender,
+                ChannelConfig::default(),
+            )
+            .with_dropped_packets(dropped_rx);
             #[cfg(feature = "varlink")]
             let kira = serve_varlink(kira, &args.varlink, ip_prefixes, !args.no_key_routing);
             let kira = tokio::task::Builder::new()
@@ -611,12 +623,12 @@ async fn main() {
 ///
 /// Exits the process if the varlink service cannot be started.
 #[cfg(feature = "varlink")]
-fn serve_varlink<C, const BUCKET_SIZE: usize, FT>(
-    kira: Kira<C, BUCKET_SIZE, FT>,
+fn serve_varlink<C, const BUCKET_SIZE: usize>(
+    kira: Kira<C, BUCKET_SIZE>,
     address: &str,
     ip_prefixes: IpPrefixes,
     key_routing: bool,
-) -> Kira<C, BUCKET_SIZE, FT> {
+) -> Kira<C, BUCKET_SIZE> {
     if address == "none" {
         return kira;
     }

@@ -81,6 +81,7 @@ use zlink::Reply;
 use crate::kira::northbound::{
     NorthboundRequest,
     Responder,
+    subscriber_channel,
 };
 
 /// Buffer size of the channel forwarding requests to R²/KAD.
@@ -358,7 +359,7 @@ mod service {
             if !more {
                 return stream::iter([Err(KiraError::ExpectedMore)]).boxed();
             }
-            let (subscriber, mut events) = mpsc::unbounded_channel();
+            let (subscriber, mut events) = subscriber_channel();
             let request = NorthboundRequest::MonitorRoutingTable {
                 initial,
                 selection: MonitorSelection {
@@ -601,22 +602,22 @@ mod tests {
                         assert!(initial);
                         if selection.buckets {
                             let table = MonitorEvent::RoutingTable(routing_table());
-                            subscriber.send(table).unwrap();
+                            subscriber.try_send(table).unwrap();
                         }
                         if selection.underlay {
                             let table = underlay_neighbor_table();
                             let table = MonitorEvent::UnderlayNeighborTable(table);
-                            subscriber.send(table).unwrap();
+                            subscriber.try_send(table).unwrap();
                         }
                         if selection.contacts {
                             for event in &monitor_events {
                                 subscriber
-                                    .send(MonitorEvent::Contact(event.clone()))
+                                    .try_send(MonitorEvent::Contact(event.clone()))
                                     .unwrap();
                             }
                         }
                         if selection.buckets {
-                            subscriber.send(MonitorEvent::Bucket(3)).unwrap();
+                            subscriber.try_send(MonitorEvent::Bucket(3)).unwrap();
                         }
                         subscribers.push(subscriber);
                     }

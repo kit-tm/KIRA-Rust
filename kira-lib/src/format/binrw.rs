@@ -594,55 +594,10 @@ fn parse_req_rsp_payload_from_bytes(
         // TODO: Refactor into separate methods or dedicated structs
         match object_type {
             ProtocolObjectType::SourceRoute => {
-                if object_length < 2 {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        "source route object too short",
-                    )));
-                }
-
-                let index =
-                    u16::read_options(&mut payload_cursor, binrw::Endian::Big, ())? as usize;
-                payload_consumed += 2;
-
-                let remaining = object_length - 2;
-                if !remaining.is_multiple_of(NodeId::SIZE) {
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        "source route object has invalid length",
-                    )));
-                }
-
-                let hop_count = remaining / NodeId::SIZE;
-                if hop_count < 2 {
-                    // Reject SourceRoutes with bogus lengths
-                    return Err(Box::new(IoError::new(
-                        ErrorKind::InvalidData,
-                        "source route without hops",
-                    )));
-                }
-
-                let mut hops = Vec::with_capacity(hop_count);
-                for _ in 0..hop_count {
-                    let mut nid_bytes = [0u8; NodeId::SIZE];
-                    payload_cursor.read_exact(&mut nid_bytes)?;
-                    hops.push(NodeId::from(nid_bytes));
-                }
-                payload_consumed += remaining;
-
-                let path = hops
-                    .clone()
-                    .into_iter()
-                    .collect::<Result<_, _>>()
-                    .expect("hop count verified >= 2");
-                let mut sr = SourceRoute::try_from(path).expect("hop count verified >= 2");
-
-                for _ in 1..index {
-                    sr.advance();
-                }
-                debug_assert_eq!(index, sr.traveled_hop_count());
-
-                *source_route = Some(sr);
+                let object = &payload[payload_consumed..payload_consumed + object_length];
+                *source_route = Some(parse_source_route_object(object)?);
+                payload_cursor.set_position((payload_consumed + object_length) as u64);
+                payload_consumed += object_length;
             }
             ProtocolObjectType::NotViaList => {
                 if !object_length.is_multiple_of(32) {
@@ -1066,6 +1021,40 @@ fn write_source_route_object<W: Write>(
     Ok(3 + object_length)
 }
 
+/// Parses the content of a source route object.
+fn parse_source_route_object(object: &[u8]) -> Result<SourceRoute, IoError> {
+    let invalid = |reason: String| IoError::new(ErrorKind::InvalidData, reason);
+    let Some((index, hops)) = object.split_first_chunk::<2>() else {
+        return Err(invalid("source route object too short".into()));
+    };
+    let index = usize::from(u16::from_be_bytes(*index));
+    if !hops.len().is_multiple_of(NodeId::SIZE) {
+        return Err(invalid("source route object has invalid length".into()));
+    }
+    let hop_count = hops.len() / NodeId::SIZE;
+    if hop_count < 2 {
+        return Err(invalid("source route without hops".into()));
+    }
+    // the source is never the current hop, and the index can't point beyond the last hop
+    if !(1..hop_count).contains(&index) {
+        return Err(invalid(format!(
+            "source route index {index} out of range for {hop_count} hops"
+        )));
+    }
+
+    let (hops, _) = hops.as_chunks::<{ NodeId::SIZE }>();
+    let path: Path = hops
+        .iter()
+        .map(|hop| NodeId::from(*hop))
+        .collect::<Result<_, _>>()
+        .map_err(|e| invalid(format!("invalid source route: {e}")))?;
+    let mut route = SourceRoute::try_from(path).map_err(|e| invalid(e.to_string()))?;
+    for _ in 1..index {
+        route.advance();
+    }
+    Ok(route)
+}
+
 fn source_route_index(source_route: &SourceRoute) -> Result<u16, IoError> {
     let idx = source_route.traveled_hop_count();
     if idx > 1023 {
@@ -1473,6 +1462,34 @@ mod tests {
 
         apply_info_age(&mut contact, 60_000);
         assert!(contact.age() >= Age::from(60_000));
+    }
+
+    #[test]
+    fn source_route_index_out_of_range_is_rejected() {
+        let hops = [
+            NodeId::with_lsb(1),
+            NodeId::with_lsb(2),
+            NodeId::with_lsb(3),
+        ];
+        let route = SourceRoute::try_from(Path::from(hops)).unwrap();
+        let mut object = Vec::new();
+        write_source_route_object(&mut object, &route).unwrap();
+        // without the common object header
+        let content = &mut object[3..];
+
+        for index in [1u16, 2] {
+            content[..2].copy_from_slice(&index.to_be_bytes());
+            let parsed = parse_source_route_object(content).unwrap();
+            assert_eq!(parsed.traveled_hop_count(), usize::from(index));
+            assert_eq!(parsed.current_hop(), &hops[usize::from(index)]);
+        }
+        for index in [0u16, 3, u16::MAX] {
+            content[..2].copy_from_slice(&index.to_be_bytes());
+            assert!(
+                parse_source_route_object(content).is_err(),
+                "index {index} should be rejected"
+            );
+        }
     }
 
     #[test]

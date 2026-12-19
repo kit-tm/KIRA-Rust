@@ -26,7 +26,10 @@ use kira_r2kad::{
     },
 };
 use tokio::sync::{
-    mpsc,
+    mpsc::{
+        self,
+        error::TrySendError,
+    },
     oneshot,
 };
 
@@ -37,8 +40,20 @@ pub type Responder<T> = oneshot::Sender<T>;
 
 /// Channel notifying a subscriber of [MonitorRoutingTable](NorthboundRequest::MonitorRoutingTable).
 ///
-/// The subscription ends as soon as the receiver is dropped.
-pub type Subscriber = mpsc::UnboundedSender<MonitorEvent>;
+/// The subscription ends as soon as the receiver is dropped, or if the subscriber falls
+/// [SUBSCRIBER_BUFFER] notifications behind. Create it with [subscriber_channel].
+pub type Subscriber = mpsc::Sender<MonitorEvent>;
+
+/// Notifications a subscriber may fall behind before its subscription ends.
+///
+/// Holds the initial state of the routing table, one notification per valid contact, so a
+/// subscriber that stops reading can't grow the memory of kirad without bound.
+pub const SUBSCRIBER_BUFFER: usize = 4096;
+
+/// Creates the channel of a [Subscriber].
+pub fn subscriber_channel() -> (Subscriber, mpsc::Receiver<MonitorEvent>) {
+    mpsc::channel(SUBSCRIBER_BUFFER)
+}
 
 /// Requests of overlay applications to KIRA.
 #[derive(Debug)]
@@ -103,7 +118,8 @@ impl Subscriptions {
         id
     }
 
-    /// Notifies the subscriber of `id`, which is gone if its receiver was dropped.
+    /// Notifies the subscriber of `id`, which is gone if its receiver was dropped or it fell
+    /// [SUBSCRIBER_BUFFER] notifications behind.
     ///
     /// Notifications of unknown subscriptions are dropped: R²/KAD may notify a gone
     /// subscription until it handled its end.
@@ -111,10 +127,18 @@ impl Subscriptions {
         let Some(subscriber) = self.subscribers.get(&id) else {
             return;
         };
-        if subscriber.send(event).is_err() {
-            self.subscribers.remove(&id);
-            self.gone.push(id);
+        match subscriber.try_send(event) {
+            Ok(()) => return,
+            Err(TrySendError::Full(_)) => tracing::warn!(
+                target: "kira",
+                subscription_id=%id,
+                reason="the subscriber fell {SUBSCRIBER_BUFFER} notifications behind",
+                "Ending subscription"
+            ),
+            Err(TrySendError::Closed(_)) => {}
         }
+        self.subscribers.remove(&id);
+        self.gone.push(id);
     }
 
     /// The subscriptions that are gone since the last call.
@@ -130,7 +154,7 @@ mod tests {
     #[test]
     fn subscriptions_get_unique_ids() {
         let mut subscriptions = Subscriptions::default();
-        let (subscriber, _events) = mpsc::unbounded_channel();
+        let (subscriber, _events) = subscriber_channel();
         let a = subscriptions.subscribe(subscriber.clone());
         let b = subscriptions.subscribe(subscriber);
         assert_ne!(a, b);
@@ -139,7 +163,7 @@ mod tests {
     #[test]
     fn notifies_until_the_receiver_is_dropped() {
         let mut subscriptions = Subscriptions::default();
-        let (subscriber, mut events) = mpsc::unbounded_channel();
+        let (subscriber, mut events) = subscriber_channel();
         let id = subscriptions.subscribe(subscriber);
 
         subscriptions.notify(id, MonitorEvent::Bucket(1));
@@ -152,6 +176,26 @@ mod tests {
         // ended only once
         subscriptions.notify(id, MonitorEvent::Bucket(3));
         assert!(subscriptions.take_gone().is_empty());
+    }
+
+    #[test]
+    fn a_subscriber_falling_behind_is_gone() {
+        let mut subscriptions = Subscriptions::default();
+        let (subscriber, mut events) = subscriber_channel();
+        let id = subscriptions.subscribe(subscriber);
+
+        for _ in 0..SUBSCRIBER_BUFFER {
+            subscriptions.notify(id, MonitorEvent::Bucket(1));
+        }
+        assert!(subscriptions.take_gone().is_empty());
+        subscriptions.notify(id, MonitorEvent::Bucket(2));
+        assert_eq!(subscriptions.take_gone(), [id]);
+        // the notifications before stay readable, then the stream ends
+        let mut received = 0;
+        while events.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, SUBSCRIBER_BUFFER);
     }
 
     #[test]

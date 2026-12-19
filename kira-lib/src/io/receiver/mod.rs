@@ -1,12 +1,6 @@
 //! Traits and implementations for receiving [ProtocolMessages](kira_r2kad::domain::ProtocolMessage).
 
-use std::task::Poll;
-
 use error::*;
-use futures::{
-    FutureExt,
-    Stream,
-};
 pub use kira_r2kad::domain::{
     InterfaceId,
     ProtocolMessage,
@@ -40,23 +34,6 @@ pub trait LocalAsyncProtocolMessageReceiver {
 /// receive buffer of the socket.
 pub type ReceivedMessage = (ProtocolMessage, UnderlayNeighborId, std::time::Instant);
 
-/// Struct wrapping an [AsyncProtocolMessageReceiver] for implementing [Stream] and
-/// [TryStream](futures::prelude::TryStream).
-pub struct ProtocolMessageReceiverStream<R>(R);
-
-impl<R: AsyncProtocolMessageReceiver + Unpin> Stream for ProtocolMessageReceiverStream<R> {
-    type Item = Result<ReceivedMessage, RecvError>;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let Self(rx) = self.get_mut();
-        let mut rx = Box::pin(rx.recv());
-        rx.poll_unpin(cx)
-    }
-}
-
 /// Errors for message receivers
 pub mod error {
     use std::{
@@ -73,11 +50,6 @@ pub mod error {
     /// Error type for [AsyncProtocolMessageReceiver::recv](super::AsyncProtocolMessageReceiver::recv)
     #[derive(Debug, Display, Error)]
     pub enum RecvError {
-        /// Returned if no interface for a message was found.
-        ///
-        /// This may signal an inconsistency in the interface configuration.
-        #[display("No interface for message was found; Network configuration may be inconsistent")]
-        NoInterfaceFound,
         /// Signals that one or many interfaces stopped working.
         ///
         /// This doesn't signal that the receiver stops operating.
@@ -88,9 +60,6 @@ pub mod error {
         Closed,
         /// The I/O-Layer returned some error.
         IoError(io::Error),
-        /// Other Error for custom error types of the implementations.
-        #[display("Received IO Error: {_0}")]
-        Other(Box<dyn Error + Send>),
     }
 
     impl From<io::Error> for RecvError {

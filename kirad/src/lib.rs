@@ -54,13 +54,13 @@ pub enum R2KadMessageFormat {
     /// [Concise Binary Object Representation (CBOR)](https://datatracker.ietf.org/doc/html/rfc8949) message format.
     ///
     /// CBOR is very efficient and a platform independent encoding, esp. used in IoT contexts
-    CBOR,
+    Cbor,
     #[cfg(feature = "format-mp")]
     /// [MessagePack](https://msgpack.org/) message format.
     ///
     /// MessagePack is similar to JSON but more compact and
     /// should be preferred unless readability is a concern.
-    MP,
+    Mp,
 }
 
 impl Default for R2KadMessageFormat {
@@ -68,13 +68,13 @@ impl Default for R2KadMessageFormat {
         #[cfg(feature = "format-binrw")]
         return Self::Binrw;
         #[cfg(all(not(feature = "format-binrw"), feature = "format-cbor"))]
-        return Self::CBOR;
+        return Self::Cbor;
         #[cfg(all(
             not(feature = "format-binrw"),
             not(feature = "format-cbor"),
             feature = "format-mp"
         ))]
-        return Self::MP;
+        return Self::Mp;
         #[cfg(all(
             not(feature = "format-binrw"),
             not(feature = "format-cbor"),
@@ -102,9 +102,9 @@ impl From<R2KadMessageFormat> for ProtocolMessageFormat {
             #[cfg(feature = "format-json")]
             R2KadMessageFormat::Json => ProtocolMessageFormat::Json,
             #[cfg(feature = "format-cbor")]
-            R2KadMessageFormat::CBOR => ProtocolMessageFormat::CBOR,
+            R2KadMessageFormat::Cbor => ProtocolMessageFormat::Cbor,
             #[cfg(feature = "format-mp")]
-            R2KadMessageFormat::MP => ProtocolMessageFormat::MessagePack,
+            R2KadMessageFormat::Mp => ProtocolMessageFormat::MessagePack,
         }
     }
 }

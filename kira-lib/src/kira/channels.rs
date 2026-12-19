@@ -24,11 +24,10 @@
 
 use std::time::Instant;
 
-use kira_forwarding::domain::r2kad::ForwardingTablesUpdate;
 use kira_r2kad::domain::{
+    ForwardingTablesUpdate,
     ProtocolMessage,
     UnderlayNeighborDestination,
-    UnderlayNeighborUpdate,
     protocol_event::DroppedPacket,
 };
 pub use kira_r2kad::{
@@ -54,13 +53,11 @@ use crate::io::receiver::ReceivedMessage;
 /// See [crate::io::receiver] for implementations of message receivers.
 /// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::Message] events.
 pub type MessageReceiver = Receiver<ReceivedMessage>;
-/// [Receiver] of [UnderlayNeighborUpdates](UnderlayNeighborUpdate).
+/// Receiver of [UnderlayNeighborUpdates](kira_r2kad::domain::UnderlayNeighborUpdate), e.g. of
+/// [observe_underlay](crate::underlay::observe_underlay).
 ///
-/// [UnderlayNeighborUpdates](UnderlayNeighborUpdate) can be obtained using the
-/// [UnderlayNeighborUpdatesRx](crate::underlay::UnderlayNeighborUpdatesRx) stream
-/// constructed using [crate::underlay::observe_underlay].
-/// This [Receiver] is used in the [R2KadInputChannels] to construct [Input::UnderlayUpdate] events.
-pub type UnderlayReceiver = Receiver<UnderlayNeighborUpdate>;
+/// This receiver is used in the [R2KadInputChannels] to construct [Input::UnderlayUpdate] events.
+pub type UnderlayReceiver = crate::underlay::UnderlayNeighborUpdatesRx;
 /// [Receiver] of [NorthboundRequests](NorthboundRequest) of overlay applications.
 ///
 /// Queries are answered by the methods of [R2Kad](kira_r2kad::R2Kad), subscriptions become
