@@ -162,3 +162,11 @@ internal examples and documentations by the IANA, which is OK here,
 since we don't use them anyway.
 
 Afterwards restart docker with `systemctl restart docker.service`.
+
+## GML scenarios
+
+[`gml-scenarios`](gml-scenarios) holds older scripts that construct topologies
+(`construct_gml.py`) and networks (`create_net.py`) with their own copy of `kira_net`,
+which differs from the one in this folder. Run them from inside `gml-scenarios`, so
+they import that copy. Today's topologies are made with the tools of `kira-gml`
+(`generate_random_gml`, `alter_gml_config`, see `tests/kira-test/README.md`).
