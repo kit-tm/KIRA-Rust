@@ -59,7 +59,7 @@ class KIRALink:
         return self._is_up
 
     def is_down(self) -> bool:
-        return not self._is_up
+        return not self.is_up()
 
     def is_local(self) -> bool:
         """Whether this host emulates both ends of the link."""
