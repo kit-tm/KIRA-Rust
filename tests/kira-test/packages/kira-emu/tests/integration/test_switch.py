@@ -1,6 +1,6 @@
 """kirad on switched segments: several nodes behind one "physical" link.
 
-The topologies (`tests/topos/switch-*.gml`) have L2 switches (see
+The topologies (`SEGMENT_TOPOS` and the ones named by the tests) have L2 switches (see
 `kira_emu.domain.segments`); the generic tests run on them as well (`KIRA_TOPOS`).
 These tests check what is special about segments: a node has several neighbors on one
 interface, frames to one neighbor reach the switch shared with others, and most

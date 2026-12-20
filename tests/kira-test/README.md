@@ -93,7 +93,11 @@ KIRA_FORWARDING=srv6 KIRAD_BIN=... KIRAD_BIN_SMALL-K=... uv --project=tests/kira
 ## Topology files (GML)
 
 Topologies are defined in the [GML format].
-You can find preexisting topology files in [`./tests/topos`] ending with `.gml`.
+[`./tests/topos`] holds only the topologies the tests name: the generic tests run on
+`tiny.gml`, `triangle.gml`, `minimal.gml` and `large-100.gml` (or the files listed in
+`KIRA_TOPOS`), the other tests name theirs, and `large.gml` is a fixture of the
+cluster unit tests. Nothing picks topologies by pattern, so a new one has to be listed
+where it is used.
 
 There are several tools provided to generate, alter and show topologies.
 All tools are capable of reading from `stdin` and writing to `stdout` as applicable.
@@ -167,8 +171,10 @@ fails in between; `link.down()` takes both ends down. kirad notices a silent fai
 only by the missing messages, after 34–47 s (`test_silent.py`).
 
 `generate_random_gml --switches N --ports K` adds N switches with ports to K random
-nodes. The topologies `tests/topos/switch-*.gml` and `multilink.gml` are used by the
-tests `test_switch.py`, `test_switch_snooping.py` and `test_multilink.py`.
+nodes. `test_switch.py` uses `switch-star.gml`, `switch-line.gml`,
+`switch-cascade.gml`, `switch-mixed-20.gml` and `switch-30.gml`,
+`test_switch_snooping.py` uses `switch-star-snoop.gml`, and `test_multilink.py` uses
+`multilink.gml`.
 
 ## Large topologies
 
