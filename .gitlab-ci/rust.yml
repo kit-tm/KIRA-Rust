@@ -219,8 +219,8 @@ kirad (release):
     - rustup target add $TARGET_TRIPLE
   script:
     - cargo build --release --package kirad --target $TARGET_TRIPLE
-    - m4 -D BIN_DIR=/usr/local/bin pkg/kirad.service.m4 > kirad.service
-    - m4 -D BIN_DIR=/usr/local/bin pkg/kirad@.service.m4 > kirad@.service
+    - m4 -D BIN_DIR=/usr/local/bin pkg/kirad/kirad.service.m4 > kirad.service
+    - m4 -D BIN_DIR=/usr/local/bin pkg/kirad/kirad@.service.m4 > kirad@.service
     - tar -czvf kirad_$TARGET_TRIPLE.tar.gz LICENSE kirad.service kirad@.service pkg/kira-resolved.conf -C target/$TARGET_TRIPLE/release kirad
 
   parallel:
