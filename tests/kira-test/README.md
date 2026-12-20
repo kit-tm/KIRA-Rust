@@ -128,6 +128,42 @@ uv --project=tests/kira-test run alter_gml_config tests/topos/tiny.gml prune 1 >
 uv --project=tests/kira-test run alter_gml_config tests/topos/tiny.gml randomize > tiny_random.gml
 ```
 
+### Switches and parallel links
+
+Edges between nodes are point-to-point links (veth pairs). A node with `switch 1`
+and without `config` is an L2 switch instead: it runs no `kirad`. The emulation creates
+a Linux bridge for it in its own network namespace. Its edges to nodes are switch
+ports, so several nodes share one "physical" link, and kirad sees all of them as
+direct neighbors. Edges between switches are trunks that join the switches to one
+segment (one broadcast domain). STP is off, so the switches must not form a loop.
+```
+node [ id 10 label "s0" switch 1 ]
+node [ id 11 label "s1" switch 1 snooping 1 querier 1 membership_interval 6 ]
+edge [ source 0 target 10 ]   # port of node 0 at s0
+edge [ source 10 target 11 ]  # trunk s0 - s1
+```
+By default, a switch floods multicast like an unmanaged one. With `snooping 1` it
+forwards kirad's discovery only to ports that joined its group (MLD snooping).
+`querier`, `query_interval`, `query_response_interval`, `membership_interval`,
+`querier_interval`, `startup_query_interval` and `last_member_interval` (in seconds)
+set the MLD timers of the bridge.
+
+Two nodes may be connected more than once. They can have parallel point-to-point links
+(the file then needs `multigraph 1`), a link next to a segment, several segments, or
+several ports in one segment. The test sees one link between them in its topology,
+which fails or repairs all of them (`LinkBundle`); the single links are in
+`link.links`.
+
+In the shell, `switches` lists the switches with their ports and the groups learned by
+snooping. `switch s0 down` powers a switch off, so its ports lose the carrier. `switch
+s0 hang` stops it forwarding, while the ports keep the carrier. `switch s0 down k3`
+pulls the cable of k3. `down k0 k1` on two members of a segment drops only the frames
+between them. Switches and parallel links aren't supported with `--cluster`.
+
+`generate_random_gml --switches N --ports K` adds N switches with ports to K random
+nodes. The topologies `tests/topos/switch-*.gml` and `multilink.gml` are used by the
+tests `test_switch.py`, `test_switch_snooping.py` and `test_multilink.py`.
+
 ## Large topologies
 
 All network namespaces share the kernel's neighbor tables, whose size is limited

@@ -97,7 +97,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Lower bound of separate components to generate (all same graph model)",
     )
 
+    parser.add_argument(
+        "--switches",
+        type=int,
+        default=0,
+        help=(
+            "Number of L2 switches to add (in addition to the links), each with ports"
+            " to --ports random nodes"
+        ),
+    )
+    parser.add_argument(
+        "--ports",
+        type=int,
+        default=4,
+        help="Number of nodes connected to each switch (see --switches)",
+    )
+
     return parser
+
+
+def add_switches(graph: nx.Graph, switches: int, ports: int) -> None:
+    """Adds switches (`switch 1`) with ports to random nodes, none twice at a switch.
+
+    A node at two switches makes their segments parallel to its links; that's
+    intended, the emulation supports it.
+    """
+    nodes = list(graph)
+    if ports > len(nodes):
+        raise ValueError(f"--ports {ports} exceeds the {len(nodes)} nodes")
+    for i in range(switches):
+        switch = f"s{i}"
+        graph.add_node(switch, switch=1)
+        graph.add_edges_from((switch, n) for n in random.sample(nodes, ports))
 
 
 def generate_random_gml() -> None:
@@ -108,16 +139,22 @@ def generate_random_gml() -> None:
 
     graphs = generate_graphs(args)
     graph = nx.disjoint_union_all(graphs)
+    try:
+        add_switches(graph, args.switches, args.ports)
+    except ValueError as e:
+        parser.error(str(e))
     nx.write_gml(graph, sys.stdout.buffer)
 
     # Print quick summary statistics
     eprint("Graph generated successfully!")
     eprint(f" - Nodes: {graph.number_of_nodes()}")
     eprint(f" - Edges: {graph.number_of_edges()}")
+    if args.switches:
+        eprint(f" - Switches: {args.switches} with {args.ports} ports each")
     is_connected = nx.is_connected(graph)
     eprint(f" - Is connected: {is_connected}")
     for i, comp in enumerate(nx.connected_components(graph)):
-        eprint(f" - Component {i}: {sorted(comp)}")
+        eprint(f" - Component {i}: {sorted(comp, key=str)}")
 
 
 if __name__ == "__main__":
