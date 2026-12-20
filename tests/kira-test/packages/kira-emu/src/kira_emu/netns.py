@@ -88,6 +88,13 @@ class Namespace:
         with self.entered():
             return _run(["ip", *args], check=check)
 
+    def run(
+        self, *args: str, stdin: str | None = None, check: bool = True
+    ) -> subprocess.CompletedProcess:
+        """Runs the command (e.g. `nft`, `bridge`) in the namespace, with `stdin`."""
+        with self.entered():
+            return _run(list(args), check=check, stdin=stdin)
+
     def set_sysctls(self, values: dict[str, str | int]) -> None:
         """Sets the sysctls (e.g. `net.ipv4.ip_forward`) of the namespace.
 
@@ -268,8 +275,12 @@ def pids(namespaces: Iterable[Namespace]) -> dict[str, list[int]]:
     return result
 
 
-def _run(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(args, text=True, capture_output=True, check=False)
+def _run(
+    args: list[str], check: bool = True, stdin: str | None = None
+) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        args, input=stdin, text=True, capture_output=True, check=False
+    )
     if check and proc.returncode != 0:
         raise NetnsError(f"{' '.join(args)} failed: {proc.stderr.strip()}")
     return proc

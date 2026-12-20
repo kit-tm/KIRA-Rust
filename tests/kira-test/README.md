@@ -31,6 +31,10 @@ shell. To start the shell on the minimal topology (20 nodes):
 ```sh
 uv --project=./tests/kira-test run kiratest tests/topos/minimal.gml
 ```
+The shell uses the binaries of the debug build (`target/debug`) by default. With
+`--release`, it uses those of `cargo build --release` (`target/release`) instead. Paths
+given explicitly (`--binary`, `--dht-binary`, `--dns-binary`, `--kellyd PATH`) take
+precedence.
 
 It is recommended to automatically create the directory `/var/run/netns` on boot.
 Otherwise, you have to manually create the directory once before running
@@ -89,7 +93,11 @@ KIRA_FORWARDING=srv6 KIRAD_BIN=... KIRAD_BIN_SMALL-K=... uv --project=tests/kira
 ## Topology files (GML)
 
 Topologies are defined in the [GML format].
-You can find preexisting topology files in [`./tests/topos`] ending with `.gml`.
+[`./tests/topos`] holds only the topologies the tests name: the generic tests run on
+`tiny.gml`, `triangle.gml`, `minimal.gml` and `large-100.gml` (or the files listed in
+`KIRA_TOPOS`), the other tests name theirs, and `large.gml` is a fixture of the
+cluster unit tests. Nothing picks topologies by pattern, so a new one has to be listed
+where it is used.
 
 There are several tools provided to generate, alter and show topologies.
 All tools are capable of reading from `stdin` and writing to `stdout` as applicable.
@@ -124,12 +132,56 @@ uv --project=tests/kira-test run alter_gml_config tests/topos/tiny.gml prune 1 >
 uv --project=tests/kira-test run alter_gml_config tests/topos/tiny.gml randomize > tiny_random.gml
 ```
 
+### Switches and parallel links
+
+Edges between nodes are point-to-point links (veth pairs). A node with `switch 1`
+and without `config` is an L2 switch instead: it runs no `kirad`. The emulation creates
+a Linux bridge for it in its own network namespace. Its edges to nodes are switch
+ports, so several nodes share one "physical" link, and kirad sees all of them as
+direct neighbors. Edges between switches are trunks that join the switches to one
+segment (one broadcast domain). STP is off, so the switches must not form a loop.
+```
+node [ id 10 label "s0" switch 1 ]
+node [ id 11 label "s1" switch 1 snooping 1 querier 1 membership_interval 6 ]
+edge [ source 0 target 10 ]   # port of node 0 at s0
+edge [ source 10 target 11 ]  # trunk s0 - s1
+```
+By default, a switch floods multicast like an unmanaged one. With `snooping 1` it
+forwards kirad's discovery only to ports that joined its group (MLD snooping).
+`querier`, `query_interval`, `query_response_interval`, `membership_interval`,
+`querier_interval`, `startup_query_interval` and `last_member_interval` (in seconds)
+set the MLD timers of the bridge.
+
+Two nodes may be connected more than once. They can have parallel point-to-point links
+(the file then needs `multigraph 1`), a link next to a segment, several segments, or
+several ports in one segment. The test sees one link between them in its topology,
+which fails or repairs all of them (`LinkBundle`); the single links are in
+`link.links`.
+
+In the shell, `switches` lists the switches with their ports and the groups learned by
+snooping. `switch s0 down` powers a switch off, so its ports lose the carrier. `switch
+s0 hang` stops it forwarding, while the ports keep the carrier. `switch s0 down k3`
+pulls the cable of k3. `down k0 k1` on two members of a segment drops only the frames
+between them. Switches and parallel links aren't supported with `--cluster`.
+
+Point-to-point links can fail silently as well: `link.down(silent=True)` (in the shell
+`down k0 k1 --silent`) keeps the carrier of both ends up and drops every frame arriving
+at them (nftables, `netdev` ingress hook), like a link over a medium or switch that
+fails in between; `link.down()` takes both ends down. kirad notices a silent failure
+only by the missing messages, after 34–47 s (`test_silent.py`).
+
+`generate_random_gml --switches N --ports K` adds N switches with ports to K random
+nodes. `test_switch.py` uses `switch-star.gml`, `switch-line.gml`,
+`switch-cascade.gml`, `switch-mixed-20.gml` and `switch-30.gml`,
+`test_switch_snooping.py` uses `switch-star-snoop.gml`, and `test_multilink.py` uses
+`multilink.gml`.
+
 ## Large topologies
 
 All network namespaces share the kernel's neighbor tables, whose size is limited
 host-wide by the sysctls `net.ipv6.neigh.default.gc_thresh{1,2,3}` of the initial
 namespace (defaults 128/512/1024 entries). Every interface needs neighbor entries,
-including one for the multicast address `ff02::1`, so topologies with more than about
+including one for kirad's multicast address `ff12::6b69:7261`, so topologies with more than about
 1000 interface ends exceed the limit. For example, 200 nodes with about six links each
 fail, while 100 such nodes work.
 

@@ -849,10 +849,80 @@ class DebugShell[T](Cmd):
             if mode:
                 link.up()
             else:
-                link.down()
+                link.down(silent=getattr(args, "silent", False))
 
             if not self.quiet:
                 print(f"{node_x:>3} -{mode_sym}- {node_y:>3} ...")
+
+    @property
+    def _switch_parser(self) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(
+            description=(
+                "Fails or repairs a switch, or the ports of a node at it. down: the"
+                " switch loses power or the port its cable, so the carrier is lost;"
+                " hang: the switch or port stops forwarding, the carrier stays."
+            )
+        )
+        parser.add_argument("switch", choices=[str(t) for t in self.test.switches])
+        parser.add_argument("action", choices=["up", "down", "hang"])
+        parser.add_argument(
+            "node",
+            nargs="?",
+            action=StoreNode,
+            node_view=self.test.topology.nodes,
+            help="only the ports of this node at the switch",
+        )
+        return parser
+
+    @with_argparser("_switch_parser")
+    def do_switch(self, args: argparse.Namespace) -> None:
+        switch = self.test.switches[args.switch]
+        if args.node is not None:
+            ports = [p for p in switch.ports.values() if p.node == args.node]
+            if not ports:
+                print(f"{args.node} has no port at {switch}")
+                self.failure = True
+                return
+            for port in ports:
+                if args.action == "up":
+                    port.up()
+                else:
+                    port.down(silent=args.action == "hang")
+                if not self.quiet:
+                    print(f"{port}: {args.action}")
+            return
+        if args.action == "up":
+            switch.up()
+        else:
+            switch.down(carrier=args.action == "down")
+        if not self.quiet:
+            print(f"{switch}: {args.action}")
+
+    def do_switches(self, _: str) -> None:
+        """Lists the switches with their ports, and the multicast groups the switches
+        learned by MLD snooping.
+        """
+        if not self.test.switches:
+            print("no switches")
+            return
+        for switch in self.test.switches.values():
+            state = "up" if switch.is_up() else "down"
+            if not switch.is_up() and switch.powered():
+                state = "hung"
+            print(f"{switch} ({state}):")
+            for port in switch.ports.values():
+                mark = "✔" if port.is_up() else "✗"
+                hung = " (hung)" if port.hung() else ""
+                print(
+                    f"  {mark} {port.bridge_ifname:>4} - {port.node}/{port.node_ifname}"
+                    f"{hung}"
+                )
+            for trunk in switch.trunks:
+                mark = "✔" if trunk.is_up() else "✗"
+                x, y = trunk.switches
+                print(f"  {mark} trunk {x.tid} - {y.tid}")
+            for entry in switch.mdb():
+                print(f"  group {entry.get('grp')} at {entry.get('port')}")
 
     @property
     def _down_parser(self) -> argparse.ArgumentParser:
@@ -867,6 +937,11 @@ class DebugShell[T](Cmd):
             nargs="?",
             action=StoreNode,
             node_view=self.test.topology.nodes,
+        )
+        parser.add_argument(
+            "--silent",
+            action="store_true",
+            help="keep the carrier up and drop the frames, like behind a switch",
         )
 
         return parser

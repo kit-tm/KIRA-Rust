@@ -15,7 +15,7 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cache, cached_property, singledispatchmethod
 from ipaddress import (
@@ -620,6 +620,9 @@ class KIRANode(Namespace):
         self.key_routing = True
         self.__node_id: NodeID | None = None
         self.__path_table_id: int | None = None
+        # the NodeIP of the node with a link-local address, set by the test when a
+        # neighbor can't be told by its route (several neighbors on one interface)
+        self.link_local_owner: Callable[[IPv6Address], NodeIP | None] | None = None
 
     def exec(
         self, cmd: str, env_vars: dict | None = None, logfile: Any = None
@@ -1197,6 +1200,8 @@ class KIRANode(Namespace):
 
             # in newer implementation we use LL-IPv6 as gateway
             assert gateway.is_link_local
+            if self.link_local_owner is not None:
+                return self.link_local_owner(gateway)
             dev = result.get("dev")
 
             cmd = "ip -6 -j route show"
@@ -1225,11 +1230,12 @@ class KIRANode(Namespace):
                         continue
 
                     if dst in get_ip_prefixes().node_ip:
-                        # HACK: this only works in unswitched networks
-                        #       where one node is reachable per interface
+                        # one node is reachable per interface without switches,
+                        # see link_local_owner
                         if next_hop is not None:
                             raise NotImplementedError(
-                                "Finding next hop in switched networks not implemented"
+                                "Finding next hop in switched networks needs"
+                                " link_local_owner"
                             )
                         next_hop = NodeIP(dst)
             return next_hop

@@ -17,10 +17,15 @@ pub mod receiver;
 pub mod sender;
 pub mod stats;
 
-/// Well-known link-local multicast address `ALL-KIRA-NODES`.
+/// Link-local multicast address `ALL-KIRA-NODES` (`ff12::6b69:7261`).
 ///
-/// This should reach all nodes running a KIRA instance
-pub const ALL_KIRA_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+/// This should reach all nodes running a KIRA instance, and only those:
+/// Other hosts on a shared link don't join the group, so switches with MLD
+/// snooping don't forward KIRA's discovery to them.
+///
+/// The transient flag (`ff1x`) keeps it apart from the addresses IANA assigns
+/// permanently, the group ID is "kira" in ASCII.
+pub const ALL_KIRA_NODES: Ipv6Addr = Ipv6Addr::new(0xff12, 0, 0, 0, 0, 0, 0x6b69, 0x7261);
 
 #[derive(Debug, Display, Error)]
 /// Fatal errors when creating a socket listening for R²/KAD protocol messages.

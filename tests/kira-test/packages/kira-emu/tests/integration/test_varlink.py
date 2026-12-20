@@ -7,6 +7,7 @@ import time
 
 from kira_common.domain import NodeID, key_owner
 from kira_emu.emulation.test import KIRATest
+from segment_checks import failure_grace
 
 BITS = 112
 
@@ -142,9 +143,12 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
         table = notification["underlay_neighbor_table"]
         return {n["id"] for n in table["neighbors"] if n["state"] == "bidirectional"}
 
-    with node.kirad.monitor(underlay=True) as notifications:
+    link = test.topology.links.get(a, b)
+    with node.kirad.monitor(
+        underlay=True, timeout=10 + failure_grace([link])
+    ) as notifications:
         assert neighbor in bidirectional(next(notifications))
-        test.topology.links.get(a, b).down()
+        link.down()
         # raises TimeoutError if no notification arrives in time
         for notification in notifications:
             if neighbor not in bidirectional(notification):

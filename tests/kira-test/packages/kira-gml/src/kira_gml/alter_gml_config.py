@@ -58,6 +58,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def handle_randomize(args: argparse.Namespace, graph: nx.Graph) -> None:
     nodes = args.nodes if args.nodes else graph.nodes
     for tid, cfg in graph.nodes(data="config"):
+        if cfg is None:
+            continue  # a switch
         assert isinstance(cfg, NodeConfig)
         if tid in nodes:
             eprint(f"Randomizing NodeID of '{tid}' ...")
@@ -82,9 +84,11 @@ def alter_gml_config() -> None:
     gml_src = sys.stdin.buffer if args.test_gml == "-" else args.test_gml
     graph = nx.readwrite.read_gml(gml_src)
 
-    # 2. Convert Config from dict
-    for tid, raw_cfg in graph.nodes(data="config", default={}):
-        cfg = NodeConfig(**raw_cfg)
+    # 2. Convert Config from dict (switches run no kirad)
+    for tid, data in graph.nodes(data=True):
+        if data.get("switch"):
+            continue
+        cfg = NodeConfig(**data.get("config", {}))
         graph.nodes[tid]["config"] = cfg
 
     # 3. Apply transformation(s)

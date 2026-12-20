@@ -25,7 +25,15 @@ def show_graph() -> None:
     graph = nx.readwrite.read_gml(gml_src)
 
     pos = nx.kamada_kawai_layout(graph)
-    nx.draw_networkx(graph, pos=pos, font_color="w")
+    switches = [n for n, data in graph.nodes(data=True) if data.get("switch")]
+    nodes = [n for n in graph if n not in set(switches)]
+    nx.draw_networkx_edges(graph, pos=pos)
+    nx.draw_networkx_nodes(graph, pos=pos, nodelist=nodes)
+    # switches as squares, they run no kirad
+    nx.draw_networkx_nodes(
+        graph, pos=pos, nodelist=switches, node_shape="s", node_color="tab:gray"
+    )
+    nx.draw_networkx_labels(graph, pos=pos, font_color="w")
     plt.savefig(sys.stdout.buffer, format="png", transparent=True, dpi=200)
 
 

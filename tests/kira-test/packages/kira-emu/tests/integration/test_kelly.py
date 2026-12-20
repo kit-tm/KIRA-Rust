@@ -6,6 +6,7 @@ import time
 
 import pytest
 from kira_emu.emulation.test import KIRATest
+from segment_checks import failure_grace
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ def test_kelly_monitors_link_changes(kellyd, kirad_small_k, kira_topo, conn_help
     assert link in _links(result)
 
     def wait_for(present: bool) -> bool:
-        deadline = time.time() + 15
+        deadline = time.time() + 15 + failure_grace([test.topology.links.get(x, y)])
         while time.time() < deadline:
             topology = monitor.api.kelly_topology()
             if topology is not None and (link in _links(topology)) == present:
