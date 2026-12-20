@@ -192,6 +192,23 @@ kirad:
   script:
     - cargo build --package kirad
 
+# cargo binstall finds the binaries of a release by the crate version
+release version:
+  stage: build
+  extends:
+    - .rust-defaults
+    - .semver_release_rule
+
+  script:
+    - |
+      for package in kirad kira-dht kira-dns; do
+        version=$(cargo pkgid --package "$package" | sed 's/.*[#@]//')
+        if [ "v$version" != "$CI_COMMIT_TAG" ]; then
+          echo "Tag $CI_COMMIT_TAG doesn't match version $version of $package"
+          exit 1
+        fi
+      done
+
 kirad (release):
   stage: build
   extends:
