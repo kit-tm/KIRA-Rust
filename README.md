@@ -281,6 +281,18 @@ sudo apt-get install target/x86_64-unknown-linux-musl/debian/kira-dht_0.1.0-1_am
 ```
 The package includes the DHT module `kira-dht` (see [DHT Module](#dht-module)).
 
+Without a Rust toolchain for the build, [cargo-binstall] fetches the static binaries
+(`x86_64-unknown-linux-musl`) of the release whose tag is the crate version:
+```sh
+cargo binstall --git https://gitlab.kit.edu/kit/tm/telematics/kira/kira-rust kirad kira-dht kira-dns
+```
+This installs only the binaries (to `~/.cargo/bin`). The systemd units and
+`kira-resolved.conf` are in the tarballs of the [releases], or come with
+`make install` and the Debian packages.
+
+[cargo-binstall]: https://github.com/cargo-bins/cargo-binstall
+[releases]: https://gitlab.kit.edu/kit/tm/telematics/kira/kira-rust/-/releases
+
 #### Manage All Interfaces
 
 ```sh
