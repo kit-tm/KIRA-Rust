@@ -160,6 +160,14 @@ s0 hang` stops it forwarding, while the ports keep the carrier. `switch s0 down 
 pulls the cable of k3. `down k0 k1` on two members of a segment drops only the frames
 between them. Switches and parallel links aren't supported with `--cluster`.
 
+Point-to-point links can fail silently as well: with `KIRA_SILENT_LINKS=1` (or
+`--silent-links` for the shell, `silent_links=True` for `KIRATest`), `down` keeps the
+carrier of both ends up and drops every frame arriving at them (nftables, `netdev`
+ingress hook), like a link over a medium or switch that fails in between. kirad then
+notices the failure only by missing messages, after 34–47 s. The tests wait that
+much longer for such links (`KIRALink.fails_silently()`), so the whole suite runs in
+this mode, e.g. `KIRA_SILENT_LINKS=1 KIRA_TOPOS=tests/topos/minimal.gml pytest ...`.
+
 `generate_random_gml --switches N --ports K` adds N switches with ports to K random
 nodes. The topologies `tests/topos/switch-*.gml` and `multilink.gml` are used by the
 tests `test_switch.py`, `test_switch_snooping.py` and `test_multilink.py`.

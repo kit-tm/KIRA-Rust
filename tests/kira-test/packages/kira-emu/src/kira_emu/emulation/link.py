@@ -1,26 +1,64 @@
 from __future__ import annotations
 
+import re
+
 from kira_emu.emulation.node import KIRANode
-from kira_emu.netns import Veth
+from kira_emu.netns import Namespace, Veth
+
+# nftables table in the namespaces of the nodes that drops the frames of silently
+# failed links
+_NFT_TABLE = "kiratest"
+
+
+def _silent_chain(ifname: str) -> str:
+    return "silent_" + re.sub(r"[^A-Za-z0-9_]", "_", ifname)
 
 
 class KIRALink:
-    """A link between two nodes emulated on this host, as a veth pair."""
+    """A link between two nodes emulated on this host, as a veth pair.
+
+    With `silent`, `down()` keeps the carrier of both ends up and drops every frame
+    arriving at them instead (nftables, `netdev` family, `ingress` hook), as when a
+    switch or a medium in between fails: kirad notices it only by missing messages.
+    Otherwise both ends go down and lose the carrier.
+    """
 
     _is_up: bool
+    # VxlanLink and ForeignLink always fail with the carrier
+    silent: bool = False
+    _dropping: bool = False
 
-    def __init__(self, node_x: KIRANode, node_y: KIRANode, veth: Veth) -> None:
+    def __init__(
+        self, node_x: KIRANode, node_y: KIRANode, veth: Veth, silent: bool = False
+    ) -> None:
         self._nodes = (node_x, node_y)
         self._veth = veth
+        self.silent = silent
         # brought up together with all other interfaces of the nodes
         self._is_up = True
+        # how the link was taken down, to repair it the same way
+        self._dropping = False
 
     def down(self) -> None:
-        self._veth.set_up(False)
+        if not self._is_up:
+            return
+        if self.silent:
+            for ns, ifname in self._veth.ends():
+                _drop_ingress(ns, ifname, True)
+            self._dropping = True
+        else:
+            self._veth.set_up(False)
         self._is_up = False
 
     def up(self) -> None:
-        self._veth.set_up(True)
+        if self._is_up:
+            return
+        if self._dropping:
+            for ns, ifname in self._veth.ends():
+                _drop_ingress(ns, ifname, False)
+            self._dropping = False
+        else:
+            self._veth.set_up(True)
         self._is_up = True
 
     def is_up(self) -> bool:
@@ -37,7 +75,7 @@ class KIRALink:
         """Whether `down()` leaves the carrier of the nodes up, so kirad only notices
         the failure by missing messages, after tens of seconds.
         """
-        return False
+        return self.silent
 
     def id(self, of: KIRANode) -> str | None:
         """Name of the link's interface in the node, None if it doesn't end there."""
@@ -46,6 +84,27 @@ class KIRALink:
         if of == self._nodes[1]:
             return self._veth.if_y
         return None
+
+
+def _drop_ingress(ns: Namespace, ifname: str, drop: bool) -> None:
+    """Drops all frames arriving at the interface, or stops dropping them."""
+    chain = _silent_chain(ifname)
+    if drop:
+        ns.run(
+            "nft",
+            "-f",
+            "-",
+            stdin=(
+                f"table netdev {_NFT_TABLE} {{\n"
+                f"  chain {chain} {{\n"
+                f'    type filter hook ingress device "{ifname}" priority 0;'
+                " policy drop;\n"
+                "  }\n"
+                "}\n"
+            ),
+        )
+    else:
+        ns.run("nft", "delete", "chain", "netdev", _NFT_TABLE, chain)
 
 
 class VxlanLink(KIRALink):
