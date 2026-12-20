@@ -12,11 +12,11 @@ from kira_common.node_config import NodeConfig
 from networkx import Graph
 from networkx.classes.reportviews import OutEdgeView
 
+from kira_emu.domain.segments import LINKS_KEY as PHYSICAL_LINKS_ID
 from kira_emu.domain.segments import (
     PointToPoint,
     Segment,
     SegmentPath,
-    edge_links,
     split_switches,
 )
 from kira_emu.emulation.link import KIRALink
@@ -195,6 +195,65 @@ class KIRALinkView[T: str | int]:
 
 
 @dataclass
+class PhysicalLinkView[T: str | int]:
+    """The point-to-point links and segment paths behind the edges of the topology.
+
+    Edges of topologies without switches and parallel links carry no list, as
+    `split_switches` leaves those graphs as they are: each stands for one link.
+    """
+
+    _PHYSICAL_LINKS_ID: ClassVar[str] = PHYSICAL_LINKS_ID
+    _inner: KIRATopology[T]
+
+    @staticmethod
+    def _links(
+        links: list[PointToPoint | SegmentPath[T]] | None,
+    ) -> list[PointToPoint | SegmentPath[T]]:
+        return [PointToPoint()] if links is None else links
+
+    def links_of(
+        self, of: T | None
+    ) -> Iterator[tuple[T, list[PointToPoint | SegmentPath[T]]]]:
+        return (
+            (tid, self._links(links))
+            for _, tid, links in self._inner.topology.edges(
+                of, data=self._PHYSICAL_LINKS_ID
+            )
+        )
+
+    @overload
+    def __getitem__(
+        self, key: tuple[T, EllipsisType]
+    ) -> Iterator[tuple[T, list[PointToPoint | SegmentPath[T]]]]: ...
+
+    @overload
+    def __getitem__(
+        self, key: tuple[EllipsisType, T]
+    ) -> Iterator[tuple[T, list[PointToPoint | SegmentPath[T]]]]: ...
+
+    @overload
+    def __getitem__(self, key: tuple[T, T]) -> list[PointToPoint | SegmentPath[T]]: ...
+
+    def __getitem__(self, key):
+        x_tid, y_tid = key
+        if x_tid is ...:
+            assert y_tid is not ...
+            return self.links_of(y_tid)
+        if y_tid is ...:
+            assert x_tid is not ...
+            return self.links_of(x_tid)
+
+        edge = self._inner.topology.edges[x_tid, y_tid]
+        return self._links(edge.get(self._PHYSICAL_LINKS_ID))
+
+    def __iter__(self) -> Iterator[tuple[T, T, list[PointToPoint | SegmentPath[T]]]]:
+        for x_tid, y_tid, links in self._inner.topology.edges.data(
+            self._PHYSICAL_LINKS_ID
+        ):
+            yield x_tid, y_tid, self._links(links)
+
+
+@dataclass
 class KIRATopology[T: str | int]:
     """The topology of the kirad nodes and their links.
 
@@ -247,9 +306,9 @@ class KIRATopology[T: str | int]:
     def edges(self) -> OutEdgeView:
         return self.topology.edges
 
-    def physical_links(self, x: T, y: T) -> list[PointToPoint | SegmentPath[T]]:
-        """The point-to-point links and segment paths connecting x and y."""
-        return edge_links(self.topology.edges[x, y])
+    @cached_property
+    def physical_links(self) -> PhysicalLinkView[T]:
+        return PhysicalLinkView(self)
 
     def name(self, tid: T) -> str:
         """Name of the node, also of nodes emulated on other hosts."""

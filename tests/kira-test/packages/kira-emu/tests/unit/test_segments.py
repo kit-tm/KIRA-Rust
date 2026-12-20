@@ -152,10 +152,24 @@ def test_topology_has_configs_only_of_kirad_nodes() -> None:
 
     assert [tid for tid, _ in topology.configs()] == ["a", "b", "c"]
     assert topology.physical is g
-    [path] = topology.physical_links("a", "b")
+    [path] = topology.physical_links["a", "b"]
     assert isinstance(path, SegmentPath)
     assert path.segment == "s0"
-    assert topology.physical_links("b", "c") == [PointToPoint()]
+    assert topology.physical_links["b", "c"] == [PointToPoint()]
+
+
+def test_every_link_of_a_topology_without_switches_is_point_to_point() -> None:
+    topology = KIRATopology(graph(["a", "b", "c"], {}, ["a-b", "b-c"]))
+
+    assert list(topology.physical_links) == [
+        ("a", "b", [PointToPoint()]),
+        ("b", "c", [PointToPoint()]),
+    ]
+    assert topology.physical_links["a", "b"] == [PointToPoint()]
+    assert list(topology.physical_links["b", ...]) == [
+        ("a", [PointToPoint()]),
+        ("c", [PointToPoint()]),
+    ]
 
 
 def test_gml_round_trip(tmp_path) -> None:

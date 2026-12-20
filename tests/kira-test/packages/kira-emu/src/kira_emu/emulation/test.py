@@ -29,10 +29,24 @@ from kira_common.domain import (
 from networkx import Graph
 
 from kira_emu import netns, requirements
+from kira_emu.domain.segments import (
+    SegmentPath,
+    TopologyError,
+    bridge_options,
+)
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.cluster import Cluster
 from kira_emu.emulation.link import ForeignLink, KIRALink, VxlanLink
 from kira_emu.emulation.node import KIRANode
+from kira_emu.emulation.switch import (
+    BRIDGE,
+    EmulatedSegment,
+    KIRASwitch,
+    LinkBundle,
+    SegmentLink,
+    SwitchPort,
+    SwitchTrunk,
+)
 from kira_emu.netns import Namespace, Veth, valid_ifname
 
 logger = logging.getLogger(__name__)
@@ -122,6 +136,10 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             self.topology = KIRATopology(config)
 
         self.cluster = cluster
+        if cluster is not None and self.topology.physical is not self.topology.topology:
+            raise TopologyError(
+                "switches and parallel links aren't supported in a cluster"
+            )
         if cluster is not None:
             cluster.assign(self.topology.topology)
             logger.info(f"Cluster hosts: {cluster.describe()}")
@@ -162,33 +180,66 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             node.set_sysctls(FORWARDING_SYSCTLS)
 
         logger.info("Setting up interfaces ...")
+
+        logger.debug("Collecting interfaces ...")
         interfaces: dict[Namespace, list[str]] = {node: [] for node in nodes}
-        veths = []
-        for x, y in self.topology.edges():
+        switch_interfaces, veths = self._setup_switches(interfaces)
+        for x, y, phy_links in self.topology.physical_links:
             if x not in index or y not in index:
                 continue  # see _setup_cluster_links
             nx = self.topology.nodes[x]
             ny = self.topology.nodes[y]
-            if_x, if_y = f"n{x}n{y}", f"n{y}n{x}"
-            if not (valid_ifname(if_x) and valid_ifname(if_y)):
-                # unique in the node: one link to each neighbor
-                if_x, if_y = f"i{index[y]}", f"i{index[x]}"
-            veth = Veth(nx, if_x, ny, if_y)
-            veths.append(veth)
-            interfaces[nx].append(if_x)
-            interfaces[ny].append(if_y)
-            self.topology.links[x, y] = KIRALink(nx, ny, veth)
-        for problem in requirements.neighbor_limits(
-            len(nodes), sum(len(ends) for ends in interfaces.values())
-        ):
+            links: list[KIRALink] = []
+            for spec in phy_links:
+                if isinstance(spec, SegmentPath):
+                    segment = self.segments[spec.segment]
+                    links.append(SegmentLink(segment, spec))
+                    continue
+
+                # unique in the node: one link to each neighbor, numbered if more
+                suffix = f"_{spec.key}" if spec.key else ""
+                if_x, if_y = f"n{x}n{y}{suffix}", f"n{y}n{x}{suffix}"
+                if not (valid_ifname(if_x) and valid_ifname(if_y)):
+                    if_x, if_y = f"i{index[y]}{suffix}", f"i{index[x]}{suffix}"
+                veth = Veth(nx, if_x, ny, if_y)
+                veths.append(veth)
+                interfaces[nx].append(if_x)
+                interfaces[ny].append(if_y)
+                links.append(KIRALink(nx, ny, veth))
+            self.topology.links[x, y] = (
+                links[0] if len(links) == 1 else LinkBundle(links)
+            )
+
+        # an entry for every neighbor and the multicast group on each interface
+        logger.debug("Checking network requirements ...")
+        neighbor_entries = sum(
+            len(links) for _, _, links in self.topology.physical_links
+        )
+        for problem in requirements.neighbor_limits(len(nodes), 2 * neighbor_entries):
             logger.warning(problem)
+
+        # 2.) Create actual links in a single batch
+        logger.debug("Creating interfaces ...")
         netns.connect(veths)
+        # the ports don't take part in IPv6, unlike the bridge, which sends the MLD
+        # queries as querier
+        for switch in self.switches.values():
+            netns.ip_batch(
+                (
+                    f"link set dev {ifname} addrgenmode none master {BRIDGE}"
+                    for ifname in switch_interfaces[switch.ns]
+                    if ifname != BRIDGE
+                ),
+                switch.ns,
+            )
 
         # kirad gets its link-local addresses with the links and assigns its NodeIP
         # itself; DAD is left at the kernel default
-        netns.bring_up(interfaces)
+        logger.debug("Up interfaces ...")
+        netns.bring_up(interfaces | switch_interfaces)
         if cluster is not None:
             self._setup_cluster_links(cluster)
+
         # all links ready as on a booted host; kirad before 2026-11-27 panicked when
         # it started before IPv6 was configured on any link (multicast join)
         not_ready = netns.wait_ipv6_ready(interfaces)
@@ -261,6 +312,89 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             logger.info("Starting DNS resolvers ...")
             for node in self.topology.nodes:
                 self.processes.append(node.start_dns(dns_binary))
+
+    def _setup_switches(
+        self,
+        interfaces: dict[Namespace, list[str]],
+    ) -> tuple[dict[Namespace, list[str]], list[Veth]]:
+        """Creates the bridges of the switches in their namespaces, and adds the veth
+        pairs of their ports and trunks to `veths` and the ports' ends in the nodes to
+        `interfaces`.
+
+        Returns the interfaces to bring up in the namespaces of the switches
+        and a list of all veth pairs to connect.
+        """
+
+        self.switches: dict[T, KIRASwitch] = {}
+        self.segments: dict[str, EmulatedSegment] = {}
+        physical = self.topology.physical
+
+        logger.debug("Collecting switches ...")
+        for segment in self.topology.segments.values():
+            emulated = EmulatedSegment(segment)
+            self.segments[segment.name] = emulated
+            for tid in segment.switches:
+                ns = Namespace(f"{self._ns_prefix}-s{len(self.switches)}")
+                switch = KIRASwitch(tid, ns)
+                self.switches[tid] = switch
+                emulated.switches[tid] = switch
+        if not self.switches:
+            return {}, []
+
+        logger.info("Creating switches ...")
+        namespaces = [switch.ns for switch in self.switches.values()]
+        self._namespaces.extend(namespaces)
+        netns.create(namespaces)
+        switch_interfaces: dict[Namespace, list[str]] = {}
+        for switch in self.switches.values():
+            options = " ".join(bridge_options(physical.nodes[switch.tid]))
+            netns.ip_batch([f"link add {BRIDGE} type bridge {options}"], switch.ns)
+            switch_interfaces[switch.ns] = [BRIDGE]
+
+        def bridge_ifname(switch: KIRASwitch, prefix: str) -> str:
+            # ports and trunks numbered in the bridge's namespace
+            ifname = f"{prefix}{len(switch_interfaces[switch.ns])}"
+            switch_interfaces[switch.ns].append(ifname)
+            return ifname
+
+        logger.debug("Creating switch ports and trunks...")
+        veths: list[Veth] = []
+        for i, emulated in enumerate(self.segments.values()):
+            segment = emulated.segment
+            for j, port in enumerate(segment.ports):
+                node = self.topology.nodes[port.node]
+                switch = self.switches[port.switch]
+
+                suffix = f"_{port.key}" if port.key else ""
+                node_if = f"n{port.node}n{port.switch}{suffix}"
+                if not valid_ifname(node_if):
+                    node_if = f"s{i}p{j}"
+
+                veth = Veth(node, node_if, switch.ns, bridge_ifname(switch, "p"))
+                veths.append(veth)
+                interfaces[node].append(node_if)
+                sp = SwitchPort(port, node, switch, veth)
+                switch.ports[port] = sp
+                emulated.ports[port] = sp
+            for x, y, _ in segment.trunks:
+                sx, sy = self.switches[x], self.switches[y]
+                veth = Veth(
+                    sx.ns, bridge_ifname(sx, "t"), sy.ns, bridge_ifname(sy, "t")
+                )
+                veths.append(veth)
+                trunk = SwitchTrunk(sx, sy, veth)
+                sx.trunks.append(trunk)
+                sy.trunks.append(trunk)
+                emulated.trunks[frozenset((x, y))] = trunk
+        return switch_interfaces, veths
+
+    def switch_port(self, node: T, switch: T, key: int = 0) -> SwitchPort:
+        """The port of the node at the switch (the `key`th if there are more)."""
+        return next(
+            port
+            for port in self.switches[switch].ports.values()
+            if port.port.node == node and port.port.key == key
+        )
 
     def _setup_cluster_links(self, cluster: Cluster) -> None:
         """Sets up the links to nodes on other hosts and between them."""

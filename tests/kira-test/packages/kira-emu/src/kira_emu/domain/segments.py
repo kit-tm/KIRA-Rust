@@ -33,7 +33,7 @@ import networkx as nx
 
 SWITCH_KEY = "switch"
 # the attribute of the logical edges with their physical links
-LINKS_KEY = "links"
+LINKS_KEY = "phy_links"
 
 # GML attribute -> option of `ip link add type bridge`, a time in centiseconds
 _TIMER_OPTIONS = {
@@ -73,11 +73,6 @@ def bridge_options(attributes: Mapping[str, Any]) -> list[str]:
         if attribute in attributes:
             options += [option, str(round(float(attributes[attribute]) * 100))]
     return options
-
-
-def edge_links[T](data: Mapping[str, Any]) -> list[PointToPoint | SegmentPath[T]]:
-    """The physical links of an edge of the topology as kirad sees it."""
-    return data.get(LINKS_KEY, [PointToPoint()])
 
 
 def physical_edges[T](
