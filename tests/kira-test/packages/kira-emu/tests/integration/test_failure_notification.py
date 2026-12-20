@@ -114,7 +114,13 @@ def _choose_failure(test):
     carry the failed link (not-via) and reach nodes that have the neighbor as contact,
     possibly the encapsulating node.
     """
-    candidates = _candidate_links(test.topology.topology)
+    # the notification starts where the forwarding tier drops packets, which happens
+    # only when a link fails with the carrier, not behind a switch
+    candidates = {
+        pair: sources
+        for pair, sources in _candidate_links(test.topology.topology).items()
+        if not test.topology.links.get(*pair).fails_silently()
+    }
     nodes = list(test.topology.nodes)
     names = {n.name: test.topology.tid(n) for n in nodes}
     pairs = [(u, v) for u in nodes for v in nodes if u != v]

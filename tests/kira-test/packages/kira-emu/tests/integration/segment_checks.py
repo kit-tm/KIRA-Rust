@@ -6,8 +6,21 @@ import json
 import time
 from collections.abc import Callable
 
+from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+
+# kirad notices a link that fails without carrier loss (behind a switch) only by the
+# missing messages of the neighbor: it probes a neighbor not heard for 30 s, and hears
+# its hellos every 15 to 45 s; a link repaired so is noticed with the next hello
+SILENT_FAILURE_GRACE_SECS = 50.0
+
+
+def failure_grace(links: list[KIRALink]) -> float:
+    """Seconds kirad needs in addition to notice the failure or repair of the links,
+    if one of them fails silently (see `KIRALink.fails_silently`).
+    """
+    return SILENT_FAILURE_GRACE_SECS if any(li.fails_silently() for li in links) else 0
 
 
 def wait_until(predicate: Callable[[], bool], timeout: float) -> float | None:

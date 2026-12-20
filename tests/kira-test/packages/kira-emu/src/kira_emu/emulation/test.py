@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import json
 import logging
 import os
 import pathlib
@@ -7,7 +8,7 @@ import signal
 import time
 import uuid
 from functools import cached_property
-from ipaddress import IPv4Network
+from ipaddress import IPv4Network, IPv6Address
 from subprocess import Popen, TimeoutExpired
 from typing import ClassVar, Self
 
@@ -237,6 +238,11 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         # itself; DAD is left at the kernel default
         logger.debug("Up interfaces ...")
         netns.bring_up(interfaces | switch_interfaces)
+        if self.switches:
+            # behind a switch, the route doesn't tell which neighbor is the next hop
+            self._link_local_owners: dict[IPv6Address, KIRANode] = {}
+            for node in nodes:
+                node.link_local_owner = self._link_local_owner
         if cluster is not None:
             self._setup_cluster_links(cluster)
 
@@ -387,6 +393,19 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 sy.trunks.append(trunk)
                 emulated.trunks[frozenset((x, y))] = trunk
         return switch_interfaces, veths
+
+    def _link_local_owner(self, address: IPv6Address) -> NodeIP | None:
+        """The NodeIP of the node with the link-local address on an interface."""
+        if address not in self._link_local_owners:
+            for node in self.topology.nodes:
+                out = node.ip("-j", "-6", "address", "show", "scope", "link").stdout
+                for interface in json.loads(out or "[]"):
+                    for info in interface.get("addr_info", []):
+                        if "local" in info:
+                            address = IPv6Address(info["local"])
+                            self._link_local_owners[address] = node
+        owner = self._link_local_owners.get(address)
+        return None if owner is None else owner.node_id.to_node_ip()
 
     def switch_port(self, node: T, switch: T, key: int = 0) -> SwitchPort:
         """The port of the node at the switch (the `key`th if there are more)."""

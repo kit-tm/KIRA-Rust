@@ -33,6 +33,12 @@ class KIRALink:
         """Whether this host emulates both ends of the link."""
         return True
 
+    def fails_silently(self) -> bool:
+        """Whether `down()` leaves the carrier of the nodes up, so kirad only notices
+        the failure by missing messages, after tens of seconds.
+        """
+        return False
+
     def id(self, of: KIRANode) -> str | None:
         """Name of the link's interface in the node, None if it doesn't end there."""
         if of == self._nodes[0]:

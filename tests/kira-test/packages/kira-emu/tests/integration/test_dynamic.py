@@ -2,7 +2,9 @@ import random
 import time
 
 import networkx as nx
+from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.test import KIRATest
+from segment_checks import failure_grace
 
 CONVERGENCE_GRACE_SECS = 5
 # we retry pings 5 times because dynamic scenario may
@@ -11,6 +13,13 @@ RETRIES = 5
 # nodes or links failed one after another per test: 30 % of them, but at most this many,
 # as every round waits for the network to converge twice
 MAX_FAILURE_ROUNDS = 10
+
+
+def wait_converged(links: list[KIRALink]) -> None:
+    """Waits for the network to converge after the links failed or were restored."""
+    grace = CONVERGENCE_GRACE_SECS + failure_grace(links)
+    print(f"Waiting {grace} seconds for network to converge...")
+    time.sleep(grace)
 
 
 def failure_rounds(elements: list) -> int:
@@ -45,8 +54,7 @@ def test_dynamic_isolated_node_failure(
             print(f"{isolated_tid:>2} -✗- {v:>2}")
             link.down()
 
-        print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-        time.sleep(CONVERGENCE_GRACE_SECS)
+        wait_converged([link for _, link in test.topology.links[isolated_tid, ...]])
 
         # Node is isolated and still running
         for n in test.topology.nodes:
@@ -55,6 +63,10 @@ def test_dynamic_isolated_node_failure(
             ):
                 assert n.is_up()
         for src in test.topology.nodes:
+            # behind a switch, the isolated node keeps its interfaces and reaches
+            # its own NodeIP
+            if src == isolated_node:
+                continue
             with subtests.test(
                 msg="ping isolated (fail)",
                 src=str(src),
@@ -75,8 +87,7 @@ def test_dynamic_isolated_node_failure(
             print(f"{isolated_tid:>2} -✔- {v:>2}")
             link.up()
 
-        print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-        time.sleep(CONVERGENCE_GRACE_SECS)
+        wait_converged([link for _, link in test.topology.links[isolated_tid, ...]])
 
         for n in test.topology.nodes:
             with subtests.test(
@@ -115,8 +126,7 @@ def test_dynamic_random_link_failure(kirad_small_k, kira_topo, subtests, conn_he
         print(f"{u} -✗- {v}")
         link.down()
 
-        print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-        time.sleep(CONVERGENCE_GRACE_SECS)
+        wait_converged([link])
 
         for n in test.topology.nodes:
             with subtests.test(msg="checkup", link_failure=f"{u} -✗- {v}", n=str(n)):
@@ -134,8 +144,7 @@ def test_dynamic_random_link_failure(kirad_small_k, kira_topo, subtests, conn_he
         print(f"{u} -✔- {v}")
         link.up()
 
-        print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-        time.sleep(CONVERGENCE_GRACE_SECS)
+        wait_converged([link])
 
         for n in test.topology.nodes:
             with subtests.test(
@@ -173,8 +182,7 @@ def test_dynamic_random_link_failures(kirad_small_k, kira_topo, subtests, conn_h
         print(f"{u:>2} -✗- {v:>2}")
         link.down()
 
-    print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-    time.sleep(CONVERGENCE_GRACE_SECS)
+    wait_converged([link for _, _, link in candidates])
 
     for n in test.topology.nodes:
         with subtests.test(msg="checkup (links failed)", n=str(n)):
@@ -194,8 +202,7 @@ def test_dynamic_random_link_failures(kirad_small_k, kira_topo, subtests, conn_h
         print(f"{u:>2} -✔- {v:>2}")
         link.up()
 
-    print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-    time.sleep(CONVERGENCE_GRACE_SECS)
+    wait_converged([link for _, _, link in candidates])
 
     for n in test.topology.nodes:
         with subtests.test(
@@ -231,14 +238,15 @@ def test_dynamic_mst(kirad_small_k, kira_topo, subtests, conn_helpers):
     ### Fail Links ###
 
     print("Failing links not part of MST:")
+    failed = []
     for u, v, link in test.topology.links:
         if (u, v) not in mst.edges():
             print(f"{u:>2} -✗- {v:>2}")
             link.down()
+            failed.append(link)
     print()
 
-    print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-    time.sleep(CONVERGENCE_GRACE_SECS)
+    wait_converged(failed)
 
     # All nodes are still running
     for n in test.topology.nodes:
@@ -265,8 +273,7 @@ def test_dynamic_mst(kirad_small_k, kira_topo, subtests, conn_helpers):
             link.up()
     print()
 
-    print(f"Waiting {CONVERGENCE_GRACE_SECS} seconds for network to converge...")
-    time.sleep(CONVERGENCE_GRACE_SECS)
+    wait_converged(failed)
 
     # All nodes are still running
     for n in test.topology.nodes:

@@ -9,6 +9,7 @@ failures leave the carrier of the remaining nodes up.
 
 import logging
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -136,6 +137,32 @@ def test_port_failure_is_detected_by_the_others(
     rediscovered = wait_until(lambda: knows_neighbors(test), REDISCOVERY_TIMEOUT)
     record_property("rediscovery_s", rediscovered)
     assert rediscovered is not None
+
+
+STALE_NEIGHBOR_ROUTE = (
+    "kirad derives the forwarding entries again on contact events and when an"
+    " interface goes down, not when a neighbor is lost silently: the route over the"
+    " segment to the lost neighbor stays"
+)
+
+
+@pytest.mark.xfail(reason=STALE_NEIGHBOR_ROUTE, strict=False)
+def test_lost_member_leaves_no_route(kirad_small_k, topos_dir):
+    """Once the others lost a member whose cable was pulled, they don't route to it
+    over the segment anymore (where it can't be reached).
+    """
+    test = start(kirad_small_k, topos_dir / "switch-star.gml")
+    assert wait_until(lambda: knows_neighbors(test), 30) is not None
+    k0 = test.topology.nodes["k0"]
+    others = [test.topology.nodes[t] for t in ("k1", "k2", "k3")]
+    test.switch_port("k0", "s0").down()
+    assert wait_until(
+        lambda: all(k0.node_id.hex() not in neighbors(n, state=None) for n in others),
+        SILENT_FAILURE_TIMEOUT,
+    )
+    time.sleep(5)
+    stale = {str(n): route_dev(n, k0) for n in others if route_dev(n, k0) is not None}
+    assert not stale, f"routes to the lost k0 over the segment: {stale}"
 
 
 @pytest.mark.parametrize("carrier", [True, False], ids=["power-off", "hung"])

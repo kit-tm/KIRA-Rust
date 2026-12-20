@@ -255,6 +255,9 @@ class SegmentLink(KIRALink):
     def is_up(self) -> bool:
         return self._is_up and self.segment.connected(*self.path.ports)
 
+    def fails_silently(self) -> bool:
+        return True
+
     def id(self, of: KIRANode) -> str | None:
         for port in self._ports:
             if port.node == of:
@@ -288,6 +291,9 @@ class LinkBundle(KIRALink):
 
     def is_local(self) -> bool:
         return all(link.is_local() for link in self.links)
+
+    def fails_silently(self) -> bool:
+        return any(link.fails_silently() for link in self.links)
 
     def id(self, of: KIRANode) -> str | None:
         """The interface of the first link up, of the first one if none is up."""
