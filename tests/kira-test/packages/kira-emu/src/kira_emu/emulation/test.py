@@ -61,9 +61,6 @@ FORWARDING_SYSCTLS = {
 # bridge in the namespace of the OTel switch
 OTEL_BRIDGE = "otelbr"
 
-# the point-to-point links fail silently (see KIRALink), unless `silent_links` is given
-ENV_SILENT_LINKS = "KIRA_SILENT_LINKS"
-
 
 class KIRATest[T]:  # T = topology id type, usually int or str
     """
@@ -97,10 +94,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
     dns_binary : path to kira-dns, optional
         The DNS resolver started next to kira-dht on every node, resolving the names
         of the nodes (`<name>.kira.internal`) at `[::1]:53`. Needs `dht_binary`.
-    silent_links : bool, optional
-        The point-to-point links fail silently: their carrier stays up and their
-        frames are dropped (see `KIRALink`). Defaults to the environment variable
-        `KIRA_SILENT_LINKS`.
 
     The daemons and namespaces exist until `close()` (also on leaving a `with` block).
     Tests that are still running at interpreter exit are closed then.
@@ -124,7 +117,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         key_routing: bool | None = None,
         dht_binary: pathlib.Path | None = None,
         dns_binary: pathlib.Path | None = None,
-        silent_links: bool | None = None,
     ) -> None:
         self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
@@ -188,8 +180,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         for node in nodes:
             node.set_sysctls(FORWARDING_SYSCTLS)
 
-        if silent_links is None:
-            silent_links = env_flag(ENV_SILENT_LINKS)
         logger.info("Setting up interfaces ...")
 
         logger.debug("Collecting interfaces ...")
@@ -216,7 +206,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 veths.append(veth)
                 interfaces[nx].append(if_x)
                 interfaces[ny].append(if_y)
-                links.append(KIRALink(nx, ny, veth, silent=silent_links))
+                links.append(KIRALink(nx, ny, veth))
             self.topology.links[x, y] = (
                 links[0] if len(links) == 1 else LinkBundle(links)
             )

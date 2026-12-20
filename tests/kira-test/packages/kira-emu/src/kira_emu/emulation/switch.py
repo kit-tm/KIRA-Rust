@@ -17,7 +17,8 @@ Failures:
 - `SegmentLink.down()`: only the frames between two ports are dropped (by nftables in
   the bridges), as if the two members couldn't hear each other while both keep their
   carrier. This is the failure of one edge of the topology kirad sees, so tests
-  that fail links of the topology work on segments too.
+  that fail links of the topology work on segments too. It is always silent
+  (`silent` is ignored): the members keep the carrier for the others.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from kira_emu.domain.segments import Port, Segment, SegmentPath
-from kira_emu.emulation.link import KIRALink
+from kira_emu.emulation.link import KIRALink, drop_ingress
 from kira_emu.emulation.node import KIRANode
 from kira_emu.netns import Namespace, Veth
 
@@ -84,7 +85,7 @@ class KIRASwitch:
         """
         if not self._powered:
             for port in self.ports.values():
-                if port.is_up():
+                if port.is_up() or port.hung():
                     port.veth.set_up(True)
             for trunk in self.trunks:
                 if trunk.is_up():
@@ -148,6 +149,7 @@ class SwitchPort:
         self.switch = switch
         self.veth = veth
         self._is_up = True
+        self._silent = False
 
     def __str__(self) -> str:
         return f"port {self.node_ifname} of {self.node} at {self.switch}"
@@ -166,18 +168,36 @@ class SwitchPort:
         out = self.node.ip("-j", "link", "show", "dev", self.node_ifname).stdout
         return json.loads(out)[0]["address"]
 
-    def down(self) -> None:
-        self.veth.set_up(False)
+    def down(self, silent: bool = False) -> None:
+        """Pulls the cable, or with `silent` lets the port hang: it drops all frames
+        in both directions while the carrier stays.
+        """
+        if not self._is_up:
+            return
+        if silent:
+            for ns, ifname in self.veth.ends():
+                drop_ingress(ns, ifname, True)
+        else:
+            self.veth.set_up(False)
+        self._silent = silent
         self._is_up = False
 
     def up(self) -> None:
+        if self._is_up:
+            return
+        if self._silent:
+            for ns, ifname in self.veth.ends():
+                drop_ingress(ns, ifname, False)
         # a switch without power keeps the cable dark
-        if self.switch.powered():
+        elif self.switch.powered():
             self.veth.set_up(True)
         self._is_up = True
 
     def is_up(self) -> bool:
         return self._is_up
+
+    def hung(self) -> bool:
+        return not self._is_up and self._silent
 
 
 class SwitchTrunk:
@@ -242,7 +262,7 @@ class SegmentLink(KIRALink):
         b.switch.block(b.bridge_ifname, a.mac, blocked)
         a.switch.block(a.bridge_ifname, b.mac, blocked)
 
-    def down(self) -> None:
+    def down(self, silent: bool = True) -> None:
         if self._is_up:
             self._block(True)
         self._is_up = False
@@ -268,7 +288,8 @@ class SegmentLink(KIRALink):
 class LinkBundle(KIRALink):
     """Several links between two nodes, up while one of them is up.
 
-    `down()` and `up()` act on all of the.
+    `down()` and `up()` act on all of them, `down(silent=True)` fails them silently
+    (see KIRALink).
     """
 
     def __init__(self, links: list[KIRALink]) -> None:
@@ -278,9 +299,9 @@ class LinkBundle(KIRALink):
     def __str__(self) -> str:
         return f"bundle of {len(self.links)} links"
 
-    def down(self) -> None:
+    def down(self, silent: bool = False) -> None:
         for link in self.links:
-            link.down()
+            link.down(silent)
 
     def up(self) -> None:
         for link in self.links:

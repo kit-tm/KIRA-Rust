@@ -85,14 +85,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--silent-links",
-        action="store_true",
-        help=(
-            "links fail silently: `down` keeps their carrier up and drops their"
-            " frames, like a failure behind a switch (default: $KIRA_SILENT_LINKS)"
-        ),
-    )
-    parser.add_argument(
         "--no-key-routing",
         action="store_true",
         help=(
@@ -338,7 +330,6 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         start_batch=args.start_batch,
         kellyd_binary=args.kellyd,
         key_routing=not args.no_key_routing,
-        silent_links=args.silent_links or None,
     )
     shell = DebugShell(
         test, unshared=unshared, post_process_log_files=args.log_processing

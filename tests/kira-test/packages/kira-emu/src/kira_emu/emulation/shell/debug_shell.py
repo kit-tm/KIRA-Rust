@@ -849,7 +849,7 @@ class DebugShell[T](Cmd):
             if mode:
                 link.up()
             else:
-                link.down()
+                link.down(silent=getattr(args, "silent", False))
 
             if not self.quiet:
                 print(f"{node_x:>3} -{mode_sym}- {node_y:>3} ...")
@@ -859,8 +859,8 @@ class DebugShell[T](Cmd):
         parser = argparse.ArgumentParser(
             description=(
                 "Fails or repairs a switch, or the ports of a node at it. down: the"
-                " switch loses power, its ports the carrier; hang: it stops"
-                " forwarding, the ports keep the carrier."
+                " switch loses power or the port its cable, so the carrier is lost;"
+                " hang: the switch or port stops forwarding, the carrier stays."
             )
         )
         parser.add_argument("switch", choices=[str(t) for t in self.test.switches])
@@ -870,7 +870,7 @@ class DebugShell[T](Cmd):
             nargs="?",
             action=StoreNode,
             node_view=self.test.topology.nodes,
-            help="only the ports of this node at the switch (up or down)",
+            help="only the ports of this node at the switch",
         )
         return parser
 
@@ -879,15 +879,15 @@ class DebugShell[T](Cmd):
         switch = self.test.switches[args.switch]
         if args.node is not None:
             ports = [p for p in switch.ports.values() if p.node == args.node]
-            if not ports or args.action == "hang":
-                print(f"{args.node} has no port at {switch} to set {args.action}")
+            if not ports:
+                print(f"{args.node} has no port at {switch}")
                 self.failure = True
                 return
             for port in ports:
                 if args.action == "up":
                     port.up()
                 else:
-                    port.down()
+                    port.down(silent=args.action == "hang")
                 if not self.quiet:
                     print(f"{port}: {args.action}")
             return
@@ -912,8 +912,10 @@ class DebugShell[T](Cmd):
             print(f"{switch} ({state}):")
             for port in switch.ports.values():
                 mark = "✔" if port.is_up() else "✗"
+                hung = " (hung)" if port.hung() else ""
                 print(
                     f"  {mark} {port.bridge_ifname:>4} - {port.node}/{port.node_ifname}"
+                    f"{hung}"
                 )
             for trunk in switch.trunks:
                 mark = "✔" if trunk.is_up() else "✗"
@@ -935,6 +937,11 @@ class DebugShell[T](Cmd):
             nargs="?",
             action=StoreNode,
             node_view=self.test.topology.nodes,
+        )
+        parser.add_argument(
+            "--silent",
+            action="store_true",
+            help="keep the carrier up and drop the frames, like behind a switch",
         )
 
         return parser

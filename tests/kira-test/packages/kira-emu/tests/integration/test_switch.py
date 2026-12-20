@@ -7,6 +7,7 @@ interface, frames to one neighbor reach the switch shared with others, and most
 failures leave the carrier of the remaining nodes up.
 """
 
+import json
 import logging
 import subprocess
 import time
@@ -132,6 +133,45 @@ def test_port_failure_is_detected_by_the_others(
         assert neighbors(n) == expected_neighbors(test, n), n
     k1, k2 = others[0], others[1]
     assert k1.ping(k2.node_id.to_node_ip(), packets=3, verbose=0)
+
+    port.up()
+    rediscovered = wait_until(lambda: knows_neighbors(test), REDISCOVERY_TIMEOUT)
+    record_property("rediscovery_s", rediscovered)
+    assert rediscovered is not None
+
+
+def test_hung_port_is_detected_on_both_sides(kirad_small_k, topos_dir, record_property):
+    """A hung port drops all frames but keeps the carrier, so its member has no hint
+    either: it and the others have to notice the loss of each other.
+    """
+    test = start(kirad_small_k, topos_dir / "switch-star.gml")
+    assert wait_until(lambda: knows_neighbors(test), 30) is not None
+    port = test.switch_port("k0", "s0")
+    k0 = test.topology.nodes["k0"]
+    others = [test.topology.nodes[t] for t in ("k1", "k2", "k3")]
+    other_ids = {n.node_id.hex() for n in others}
+
+    def carrier() -> bool:
+        out = k0.ip("-j", "link", "show", "dev", port.node_ifname).stdout
+        return json.loads(out)[0]["operstate"] == "UP"
+
+    port.down(silent=True)
+    assert carrier()
+    detected = wait_until(
+        lambda: (
+            all(k0.node_id.hex() not in neighbors(n, state=None) for n in others)
+            and not other_ids & neighbors(k0, state=None)
+        ),
+        SILENT_FAILURE_TIMEOUT,
+    )
+    record_property("silent_detection_s", detected)
+    assert detected is not None, {str(n): neighbors(n, None) for n in [k0, *others]}
+
+    switch = test.switches["s0"]
+    switch.down()
+    switch.up()
+    assert port.hung()
+    assert wait_until(carrier, 5) is not None, "the hung port lost its carrier"
 
     port.up()
     rediscovered = wait_until(lambda: knows_neighbors(test), REDISCOVERY_TIMEOUT)
