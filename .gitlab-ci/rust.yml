@@ -261,7 +261,8 @@ kira-dns (release):
     - rustup target add $TARGET_TRIPLE
   script:
     - cargo build --release --package kira-dns --target $TARGET_TRIPLE
-    - tar -czvf kira-dns_$TARGET_TRIPLE.tar.gz LICENSE -C target/$TARGET_TRIPLE/release kira-dns
+    - m4 -D BIN_DIR=/usr/local/bin pkg/kira-dns/kira-dns.service.m4 > kira-dns.service
+    - tar -czvf kira-dns_$TARGET_TRIPLE.tar.gz LICENSE kira-dns.service -C target/$TARGET_TRIPLE/release kira-dns
 
   parallel:
     matrix:

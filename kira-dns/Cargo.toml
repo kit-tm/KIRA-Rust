@@ -36,6 +36,18 @@ zlink = { workspace = true, features = [
   "proxy",
 ] }
 
+[package.metadata.deb]
+name = "kira-dns"
+maintainer = "Roland Bless <roland.bless@kit.edu>"
+copyright = "Karlsruhe Institute of Technology (c) 2026. All rights reserved."
+license-file = ["../LICENSE", "4"]
+depends = "$auto"
+extended-description = "kira-dns resolves the names of KIRA nodes via the DHT module kira-dht"
+section = "net"
+assets = [["target/release/kira-dns", "/usr/bin/kira-dns", "755"]]
+maintainer-scripts = "../pkg/kira-dns"
+systemd-units = { enable = false }
+
 # `cargo binstall --git <repository> <crate>` installs the static binary of the release
 # whose tag is the version (project 162502 is kit/tm/telematics/kira/kira-rust)
 [package.metadata.binstall]

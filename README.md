@@ -39,7 +39,7 @@ thus assigned to every network interface (unless excluded by configuration).
 ```sh
 make build-release
 sudo make install                     # or the Debian package, see below
-sudo systemctl enable --now kirad.service kira-dht.service
+sudo systemctl enable --now kirad.service kira-dht.service kira-dns.service
 ```
 
 See [Running on physical hosts](#running-on-physical-hosts) to exclude
@@ -269,8 +269,9 @@ To run the task on a physical host we recommend using the provided
 
 ### Installation
 
-1. `make build-release`: Build the release version of `kirad` and the DHT module `kira-dht`
-2. `sudo make install`: install both daemons and their files to the system
+1. `make build-release`: Build the release version of `kirad`, the DHT module `kira-dht`
+   and the DNS resolver `kira-dns`
+2. `sudo make install`: install the daemons and their files to the system
 
 If you're on a Debian-based system (dpkg), you can also build and install
 the Debian packages for your architecture (example on `x86_64`):
@@ -278,8 +279,10 @@ the Debian packages for your architecture (example on `x86_64`):
 make pkg-debian-x86_64
 sudo apt-get install target/x86_64-unknown-linux-musl/debian/kirad_0.1.0-1_amd64.deb
 sudo apt-get install target/x86_64-unknown-linux-musl/debian/kira-dht_0.1.0-1_amd64.deb
+sudo apt-get install target/x86_64-unknown-linux-musl/debian/kira-dns_0.1.0-1_amd64.deb
 ```
-The package includes the DHT module `kira-dht` (see [DHT Module](#dht-module)).
+The packages contain the DHT module `kira-dht` (see [DHT Module](#dht-module)) and the
+DNS resolver `kira-dns` (see [DNS Resolver](#dns-resolver)).
 
 Without a Rust toolchain for the build, [cargo-binstall] fetches the static binaries
 (`x86_64-unknown-linux-musl`) of the release whose tag is the crate version:
@@ -326,6 +329,17 @@ Use `systemctl enable --now kira-dht.service` to start it at boot instead.
 > Running the DHT module only on _some nodes of the connected KIRA-network
 > as this would require maintaining a dedicated routing table just for kira-dht.
 > Ensure that you start kira-dht on every node if you use it.
+
+#### DNS Resolver
+
+The DNS resolver `kira-dns` registers the name of the node in the DHT and resolves
+the names of other nodes, e.g. `k12.kira.internal` (see [docs/dns.md](docs/dns.md)):
+
+```sh
+systemctl enable --now kira-dns.service
+```
+
+It needs `kira-dht`, which it starts through its socket, and retries `kirad` until it runs.
 
 ## Message Statistics
 

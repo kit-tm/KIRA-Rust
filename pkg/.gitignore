@@ -2,3 +2,4 @@
 kirad@.service
 kirad.service
 kira-dht/kira-dht.service
+kira-dns/kira-dns.service
