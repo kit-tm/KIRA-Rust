@@ -1,13 +1,22 @@
-target/
-.idea/
-**/log
-**/data
-*.log
-.vscode/
-docs
-examples
-gml-szenarios/
-kira_net/
-tests/
-venv/
-.venv/
+# The images are built from the Cargo workspace and docker/ only. Everything else stays
+# out of the build context, whatever tool created it.
+#
+# A new workspace member has to be listed here (cargo fails on the missing manifest otherwise).
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo/
+!docker/
+!kirad/
+!kira-dht/
+!kira-dht-core/
+!kira-dns/
+!kira-forwarding/
+!kira-forwarding-common/
+!kira-forwarding-ebpf/
+!kira-kelly/
+!kira-lib/
+!kira-northbound/
+!kira-r2kad/
+# build outputs, if a crate is built on its own
+**/target/
