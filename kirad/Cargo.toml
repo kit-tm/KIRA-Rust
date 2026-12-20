@@ -110,3 +110,10 @@ assets = [
 ]
 maintainer-scripts = "../pkg/kirad"
 systemd-units = { enable = false }
+
+# `cargo binstall --git <repository> <crate>` installs the static binary of the release
+# whose tag is the version (project 162502 is kit/tm/telematics/kira/kira-rust)
+[package.metadata.binstall]
+pkg-url = "https://gitlab.kit.edu/api/v4/projects/162502/packages/generic/{ name }/v{ version }/{ name }_{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"

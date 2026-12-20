@@ -3,10 +3,12 @@ INSTALL ?= install
 BIN_NAME = kirad
 BIN_PATH = target/release/$(BIN_NAME)
 DHT_BIN_PATH = target/release/kira-dht
+DNS_BIN_PATH = target/release/kira-dns
 
 PKG_PREFIX = pkg
 KIRAD_PKG_PREFIX = $(PKG_PREFIX)/$(BIN_NAME)
 DHT_PKG_PREFIX = $(PKG_PREFIX)/kira-dht
+DNS_PKG_PREFIX = $(PKG_PREFIX)/kira-dns
 
 PREFIX ?= /usr/local
 SYSTEMD_DIR = $(PREFIX)/lib/systemd/system
@@ -21,7 +23,7 @@ default: build
 build:
 	cargo build
 
-$(BIN_PATH) $(DHT_BIN_PATH):
+$(BIN_PATH) $(DHT_BIN_PATH) $(DNS_BIN_PATH):
 	cargo build --release
 
 .PHONY: build-release
@@ -50,14 +52,16 @@ $(PKG_PREFIX)/%: $(PKG_PREFIX)/%.m4 FORCE
 FORCE:
 
 .PHONY: install
-install: $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(BIN_PATH) $(DHT_BIN_PATH)
+install: $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(DNS_PKG_PREFIX)/kira-dns.service $(BIN_PATH) $(DHT_BIN_PATH) $(DNS_BIN_PATH)
 	$(INSTALL) -m 755 $(BIN_PATH) $(BIN_DIR)
 	$(INSTALL) -m 755 $(DHT_BIN_PATH) $(BIN_DIR)
+	$(INSTALL) -m 755 $(DNS_BIN_PATH) $(BIN_DIR)
 
 	$(INSTALL) -Dm 644 $(KIRAD_PKG_PREFIX)/kirad.service $(SYSTEMD_DIR)/kirad.service
 	$(INSTALL) -Dm 644 $(KIRAD_PKG_PREFIX)/kirad@.service $(SYSTEMD_DIR)/kirad@.service
 	$(INSTALL) -Dm 644 $(DHT_PKG_PREFIX)/kira-dht.service $(SYSTEMD_DIR)/kira-dht.service
 	$(INSTALL) -Dm 644 $(DHT_PKG_PREFIX)/kira-dht.socket $(SYSTEMD_DIR)/kira-dht.socket
+	$(INSTALL) -Dm 644 $(DNS_PKG_PREFIX)/kira-dns.service $(SYSTEMD_DIR)/kira-dns.service
 	systemctl daemon-reload
 
 	$(INSTALL) -m 755 -d $(RESOLVED_DIR)
@@ -69,11 +73,13 @@ install: $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(
 uninstall:
 	rm $(BIN_DIR)/kirad
 	rm $(BIN_DIR)/kira-dht
+	rm $(BIN_DIR)/kira-dns
 
 	rm $(SYSTEMD_DIR)/kirad.service
 	rm $(SYSTEMD_DIR)/kirad@.service
 	rm $(SYSTEMD_DIR)/kira-dht.service
 	rm $(SYSTEMD_DIR)/kira-dht.socket
+	rm $(SYSTEMD_DIR)/kira-dns.service
 	systemctl daemon-reload
 
 	rm -f $(RESOLVED_DIR)/kira.conf
@@ -99,13 +105,14 @@ cargo-%:
 
 .PHONY: build-debian-%
 build-debian-%: override PREFIX = /usr
-build-debian-%: cargo-cross $(PKG_PREFIX)/kirad.service $(PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service
-	cross build --target $*-unknown-linux-musl --release --package kirad --package kira-dht
+build-debian-%: cargo-cross $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(DNS_PKG_PREFIX)/kira-dns.service
+	cross build --target $*-unknown-linux-musl --release --package kirad --package kira-dht --package kira-dns
 
 .PHONY: pkg-debian-%
 pkg-debian-%: build-debian-% cargo-cargo-deb
 	cargo deb --target $*-unknown-linux-musl -p kirad --no-build --no-strip
 	cargo deb --target $*-unknown-linux-musl -p kira-dht --no-build --no-strip
+	cargo deb --target $*-unknown-linux-musl -p kira-dns --no-build --no-strip
 
 
 .PHONY: test

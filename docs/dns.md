@@ -141,6 +141,11 @@ If binding fails (e.g. the loopback interface is down), `kira-dns` logs an error
 
 ## Host integration
 
+`make install` and the Debian package install the unit `kira-dns.service`
+([template](../pkg/kira-dns/kira-dns.service.m4)), started with
+`systemctl enable --now kira-dns.service`. Set options with environment variables in a
+drop-in (`systemctl edit kira-dns.service`), e.g. `Environment="KIRA_DNS_ALIASES=xyz-service"`.
+
 ### Hosts with systemd-resolved
 
 `make install` and the Debian package install the drop-in

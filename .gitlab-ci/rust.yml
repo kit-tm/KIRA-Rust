@@ -192,6 +192,23 @@ kirad:
   script:
     - cargo build --package kirad
 
+# cargo binstall finds the binaries of a release by the crate version
+release version:
+  stage: build
+  extends:
+    - .rust-defaults
+    - .semver_release_rule
+
+  script:
+    - |
+      for package in kirad kira-dht kira-dns; do
+        version=$(cargo pkgid --package "$package" | sed 's/.*[#@]//')
+        if [ "v$version" != "$CI_COMMIT_TAG" ]; then
+          echo "Tag $CI_COMMIT_TAG doesn't match version $version of $package"
+          exit 1
+        fi
+      done
+
 kirad (release):
   stage: build
   extends:
@@ -249,6 +266,30 @@ kira-dht (release):
   artifacts:
     paths:
       - kira-dht_$TARGET_TRIPLE.tar.gz
+    expire_in: 1 day
+
+kira-dns (release):
+  stage: build
+  extends:
+    - .rust-defaults
+    - .semver_release_rule_forcible
+
+  before_script:
+    - rustup target add $TARGET_TRIPLE
+  script:
+    - cargo build --release --package kira-dns --target $TARGET_TRIPLE
+    - m4 -D BIN_DIR=/usr/local/bin pkg/kira-dns/kira-dns.service.m4 > kira-dns.service
+    - tar -czvf kira-dns_$TARGET_TRIPLE.tar.gz LICENSE kira-dns.service -C target/$TARGET_TRIPLE/release kira-dns
+
+  parallel:
+    matrix:
+      - TARGET_TRIPLE:
+        - x86_64-unknown-linux-musl
+        # TODO: support cross-compilation for aarch64-unknown-linux-musl
+
+  artifacts:
+    paths:
+      - kira-dns_$TARGET_TRIPLE.tar.gz
     expire_in: 1 day
 
 rustdoc (release):
