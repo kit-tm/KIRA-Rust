@@ -112,6 +112,14 @@ class KIRASwitch:
             entries.extend(item.get("mdb", []))
         return entries
 
+    def forget(self, port_ifname: str, group: str) -> None:
+        """Removes the membership of the port in the multicast group the bridge
+        learned (`bridge mdb del`), as if it had timed out.
+        """
+        self.ns.run(
+            "bridge", "mdb", "del", "dev", BRIDGE, "port", port_ifname, "grp", group
+        )
+
     def block(self, port_ifname: str, source_mac: str, blocked: bool) -> None:
         """Drops (or forwards again) the frames from `source_mac` out of the port."""
         if not self._nft_ready:

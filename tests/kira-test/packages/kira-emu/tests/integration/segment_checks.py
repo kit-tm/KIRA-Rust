@@ -89,17 +89,3 @@ def route_changes(
         for (x, y), history in seen.items()
         if len(history) > 1
     }
-
-
-def underlay_changes(node: KIRANode, duration: float) -> list[dict]:
-    """The changes of the node's underlay neighbor table within `duration` seconds."""
-    changes = []
-    deadline = time.monotonic() + duration
-    # a timeout ends the subscription, so it waits as long as the whole duration
-    with node.kirad.monitor(underlay=True, initial=False, timeout=duration) as updates:
-        while time.monotonic() < deadline:
-            try:
-                changes.append(next(updates))
-            except (TimeoutError, StopIteration):
-                break
-    return changes
