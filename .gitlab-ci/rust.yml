@@ -251,6 +251,29 @@ kira-dht (release):
       - kira-dht_$TARGET_TRIPLE.tar.gz
     expire_in: 1 day
 
+kira-dns (release):
+  stage: build
+  extends:
+    - .rust-defaults
+    - .semver_release_rule_forcible
+
+  before_script:
+    - rustup target add $TARGET_TRIPLE
+  script:
+    - cargo build --release --package kira-dns --target $TARGET_TRIPLE
+    - tar -czvf kira-dns_$TARGET_TRIPLE.tar.gz LICENSE -C target/$TARGET_TRIPLE/release kira-dns
+
+  parallel:
+    matrix:
+      - TARGET_TRIPLE:
+        - x86_64-unknown-linux-musl
+        # TODO: support cross-compilation for aarch64-unknown-linux-musl
+
+  artifacts:
+    paths:
+      - kira-dns_$TARGET_TRIPLE.tar.gz
+    expire_in: 1 day
+
 rustdoc (release):
   stage: build
   extends:
