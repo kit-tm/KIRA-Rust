@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Protocol
 
 from kira_emu.emulation.node import KIRANode
 from kira_emu.netns import Namespace, Veth
@@ -12,6 +13,22 @@ _NFT_TABLE = "kiratest"
 
 def _silent_chain(ifname: str) -> str:
     return "silent_" + re.sub(r"[^A-Za-z0-9_]", "_", ifname)
+
+
+class Cable(Protocol):
+    """A physical link: a veth between two nodes, a switch port or a trunk.
+
+    `down()` pulls it (the carrier is lost), `down(silent=True)` lets it hang (frames
+    are dropped, the carrier stays), `up()` repairs either.
+    """
+
+    def down(self, silent: bool = False) -> None: ...
+
+    def up(self) -> None: ...
+
+    def is_up(self) -> bool: ...
+
+    def hung(self) -> bool: ...
 
 
 class KIRALink:
@@ -60,6 +77,10 @@ class KIRALink:
 
     def is_down(self) -> bool:
         return not self.is_up()
+
+    def hung(self) -> bool:
+        """Whether it is down with the carrier kept (see `down(silent=True)`)."""
+        return not self._is_up and self._silent
 
     def is_local(self) -> bool:
         """Whether this host emulates both ends of the link."""

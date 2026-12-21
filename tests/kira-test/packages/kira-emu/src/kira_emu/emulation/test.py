@@ -37,7 +37,7 @@ from kira_emu.domain.segments import (
 )
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.cluster import Cluster
-from kira_emu.emulation.link import ForeignLink, KIRALink, VxlanLink
+from kira_emu.emulation.link import Cable, ForeignLink, KIRALink, VxlanLink
 from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.switch import (
     BRIDGE,
@@ -184,6 +184,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
 
         logger.debug("Collecting interfaces ...")
         interfaces: dict[Namespace, list[str]] = {node: [] for node in nodes}
+        # the physical links by their edge (x, y, key) of the GML graph
+        self.cables: dict[tuple[T, T, int], Cable] = {}
         switch_interfaces, veths = self._setup_switches(interfaces)
         for x, y, phy_links in self.topology.physical_links:
             if x not in index or y not in index:
@@ -206,7 +208,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 veths.append(veth)
                 interfaces[nx].append(if_x)
                 interfaces[ny].append(if_y)
-                links.append(KIRALink(nx, ny, veth))
+                link = KIRALink(nx, ny, veth)
+                self.cables[x, y, spec.key] = link
+                links.append(link)
             self.topology.links[x, y] = (
                 links[0] if len(links) == 1 else LinkBundle(links)
             )
@@ -382,13 +386,15 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 sp = SwitchPort(port, node, switch, veth)
                 switch.ports[port] = sp
                 emulated.ports[port] = sp
-            for x, y, _ in segment.trunks:
+                self.cables[port.node, port.switch, port.key] = sp
+            for x, y, key in segment.trunks:
                 sx, sy = self.switches[x], self.switches[y]
                 veth = Veth(
                     sx.ns, bridge_ifname(sx, "t"), sy.ns, bridge_ifname(sy, "t")
                 )
                 veths.append(veth)
                 trunk = SwitchTrunk(sx, sy, veth)
+                self.cables[x, y, key] = trunk
                 sx.trunks.append(trunk)
                 sy.trunks.append(trunk)
                 emulated.trunks[frozenset((x, y))] = trunk
@@ -407,6 +413,33 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         owner = self._link_local_owners.get(address)
         return None if owner is None else owner.node_id.to_node_ip()
 
+    def cable(self, x: T, y: T, key: int = 0) -> Cable | None:
+        """The physical link between x and y (the `key`th of parallel ones), nodes
+        or switches, None if there is none.
+        """
+        for edge in ((x, y, key), (y, x, key)):
+            if edge in self.cables:
+                return self.cables[edge]
+        return None
+
+    def cables_of(self, x: T) -> list[tuple[T, int, Cable]]:
+        """The physical links of the node or switch x: the other end, key, link."""
+        return [
+            (b if a == x else a, key, cable)
+            for (a, b, key), cable in self.cables.items()
+            if x in (a, b)
+        ]
+
+    def blocked_links(self) -> list[SegmentLink]:
+        """The ways through segments whose switches drop frames between the members
+        (see `SegmentLink.block`).
+        """
+        links = []
+        for _, _, link in self.topology.links:
+            parts = link.links if isinstance(link, LinkBundle) else [link]
+            links += [p for p in parts if isinstance(p, SegmentLink) and p.blocked()]
+        return links
+
     def switch_port(self, node: T, switch: T, key: int = 0) -> SwitchPort:
         """The port of the node at the switch (the `key`th if there are more)."""
         return next(
@@ -423,16 +456,16 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         for link in cross_links:
             node = self.topology.nodes[link.local_tid]
             ifname = cluster.create_vxlan(link, node)
-            self.topology.links[link.local_tid, link.remote_tid] = VxlanLink(
-                node, ifname, link.remote_host.name
-            )
+            vxlan = VxlanLink(node, ifname, link.remote_host.name)
+            self.topology.links[link.local_tid, link.remote_tid] = vxlan
+            self.cables[link.local_tid, link.remote_tid, 0] = vxlan
 
         # the theoretical view of the vicinities needs the links beyond this host
         for x, y in graph.edges():
             if not (cluster.is_local(x) or cluster.is_local(y)):
-                self.topology.links[x, y] = ForeignLink(
-                    cluster.host_of(x), cluster.host_of(y)
-                )
+                foreign = ForeignLink(cluster.host_of(x), cluster.host_of(y))
+                self.topology.links[x, y] = foreign
+                self.cables[x, y, 0] = foreign
 
     def __enter__(self) -> Self:
         return self

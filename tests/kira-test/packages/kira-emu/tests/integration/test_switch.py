@@ -234,15 +234,20 @@ def test_switch_failure(kirad_small_k, topos_dir, carrier, record_property):
     assert wait_until(lambda: k0.ping(k5.node_id.to_node_ip(), 1, 1, 0), 30)
 
 
-def test_trunk_failure_splits_the_segment(kirad_small_k, topos_dir, record_property):
-    """Pulling the cable between two switches splits their segment in two, while
-    every member keeps its carrier.
+@pytest.mark.parametrize("hung", [False, True], ids=["pulled", "hung"])
+def test_trunk_failure_splits_the_segment(
+    kirad_small_k, topos_dir, hung, record_property
+):
+    """Pulling the cable between two switches, or a hung one, splits their segment in
+    two, while every member keeps its carrier.
     """
     test = start(kirad_small_k, topos_dir / "switch-cascade.gml")
     assert wait_until(lambda: knows_neighbors(test), 30) is not None
-    [trunk] = test.switches["s0"].trunks
+    trunk = test.cable("s0", "s1")
+    assert trunk is not None
 
-    trunk.down()
+    trunk.down(silent=hung)
+    assert trunk.hung() == hung
     detected = wait_until(lambda: knows_neighbors(test), SILENT_FAILURE_TIMEOUT)
     record_property("detection_s", detected)
     assert detected is not None
@@ -274,6 +279,31 @@ def test_members_that_cant_hear_each_other(kirad_small_k, topos_dir, record_prop
     assert wait_until(lambda: k0.ping(k1.node_id.to_node_ip(), 1, 1, 0), 30)
 
     test.topology.links["k0", "k1"].up()
+    rediscovered = wait_until(lambda: knows_neighbors(test), SILENT_REPAIR_TIMEOUT)
+    record_property("rediscovery_s", rediscovered)
+    assert rediscovered is not None
+
+
+def test_one_way_link_isnt_a_neighborship(kirad_small_k, topos_dir, record_property):
+    """When only one member of a pair stops hearing the other (a unidirectional link
+    in the segment), neither keeps the other as a bidirectional neighbor, and they
+    become neighbors again once the frames pass both ways.
+    """
+    test = start(kirad_small_k, topos_dir / "switch-star.gml")
+    assert wait_until(lambda: knows_neighbors(test), 30) is not None
+    k0, k1 = test.topology.nodes["k0"], test.topology.nodes["k1"]
+    link = test.topology.links["k0", "k1"]
+
+    link.block(k0)  # k1 doesn't hear k0 anymore, k0 still hears k1
+    assert link.is_down()
+    detected = wait_until(lambda: knows_neighbors(test), SILENT_FAILURE_TIMEOUT)
+    record_property("detection_s", detected)
+    assert detected is not None, {
+        str(n): (neighbors(n), expected_neighbors(test, n)) for n in (k0, k1)
+    }
+    assert wait_until(lambda: k0.ping(k1.node_id.to_node_ip(), 1, 1, 0), 30)
+
+    link.unblock(k0)
     rediscovered = wait_until(lambda: knows_neighbors(test), SILENT_REPAIR_TIMEOUT)
     record_property("rediscovery_s", rediscovered)
     assert rediscovered is not None

@@ -33,7 +33,7 @@ from term_image.image import AutoImage
 from kira_emu import netns
 from kira_emu.emulation.imager import KIRAImager
 from kira_emu.emulation.kelly_gui import KellyGuiProxy, component_topology, netns_path
-from kira_emu.emulation.link import ForeignLink, KIRALink, VxlanLink
+from kira_emu.emulation.link import Cable, ForeignLink, KIRALink, VxlanLink
 from kira_emu.emulation.node import (
     DhtError,
     EntryType,
@@ -42,11 +42,13 @@ from kira_emu.emulation.node import (
     Selector,
 )
 from kira_emu.emulation.shell.util import (
+    StoreEndpoint,
     StoreKIRAIP,
     StoreNode,
     init_argparser,
     with_argparser,
 )
+from kira_emu.emulation.switch import LinkBundle, SegmentLink
 from kira_emu.emulation.test import KIRATest
 
 RED = "\x01\033[91m\x02"
@@ -794,103 +796,221 @@ class DebugShell[T](Cmd):
                     print("==============================================")
                     print()
 
+    def _endpoint(self) -> dict[str, Any]:
+        """Arguments of an endpoint of physical links: a node or a switch."""
+        return {
+            "action": StoreEndpoint,
+            "topology": self.test.topology,
+            "switches": self.test.switches,
+        }
+
+    def _cable_parser(
+        self, description: str, with_mode: bool = False
+    ) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(description=description)
+        if with_mode:
+            parser.add_argument("mode", choices=["up", "down", "hang"])
+        parser.add_argument("x", **self._endpoint(), help="a node or switch")
+        parser.add_argument(
+            "y",
+            nargs="?",
+            **self._endpoint(),
+            help="the node or switch at the other end; without it all links of x",
+        )
+        parser.add_argument(
+            "--key",
+            type=int,
+            help="only the Kth of parallel links between x and y (from 0)",
+        )
+        return parser
+
     @property
     def _link_parser(self) -> argparse.ArgumentParser:
-        def parse_up_down(value: str) -> bool:
-            mode = value.lower()
-            if "up".startswith(mode):
-                return True
-            if "down".startswith(mode):
-                return False
-
-            raise ValueError(f"Invalid value '{value}'. Must be 'u[p]' or 'd[own]'.")
-
-        parser = argparse.ArgumentParser(description="Sets link up or down.")
-        parser.add_argument(
-            "mode",
-            type=parse_up_down,
-            help="Sets the link to 'mode'. Either 'u[p]' or 'd[own]'.",
+        return self._cable_parser(
+            "Pulls (down), hangs or repairs (up) physical links.", with_mode=True
         )
-        parser.add_argument(
-            "node_x",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
-        parser.add_argument(
-            "node_y",
-            nargs="?",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
-
-        return parser
 
     @with_argparser("_link_parser")
     def do_link(self, args: argparse.Namespace) -> None:
-        node_x = args.node_x
-        node_y = args.node_y
-        mode = args.mode
+        self._set_cables(args.x, args.y, args.key, args.mode)
 
-        x_tid = self.test.topology.tid(node_x)
-        if node_y is not None:
-            y_tid = self.test.topology.tid(node_y)
-            assert y_tid is not None
-            ys_tid = [y_tid]
+    @property
+    def _down_parser(self) -> argparse.ArgumentParser:
+        return self._cable_parser(
+            "Pulls physical links (e.g. `down k0 k1`, `down k0 s0`, `down s0 s1`):"
+            " the ends lose the carrier."
+        )
+
+    @with_argparser("_down_parser")
+    def do_down(self, args: argparse.Namespace) -> None:
+        self._set_cables(args.x, args.y, args.key, "down")
+
+    @property
+    def _hang_parser(self) -> argparse.ArgumentParser:
+        return self._cable_parser(
+            "Hangs physical links: they drop all frames, the ends keep the carrier,"
+            " so the nodes notice the failure only by the missing messages."
+        )
+
+    @with_argparser("_hang_parser")
+    def do_hang(self, args: argparse.Namespace) -> None:
+        self._set_cables(args.x, args.y, args.key, "hang")
+
+    @property
+    def _up_parser(self) -> argparse.ArgumentParser:
+        return self._cable_parser("Repairs pulled or hung physical links.")
+
+    @with_argparser("_up_parser")
+    def do_up(self, args: argparse.Namespace) -> None:
+        self._set_cables(args.x, args.y, args.key, "up")
+
+    def _endpoint_name(self, tid: T) -> str:
+        if tid in self.test.switches:
+            return str(tid)
+        return self.test.topology.name(tid)
+
+    def _cable_name(self, x: T, y: T, key: int, symbol: str) -> str:
+        parallel = sum(1 for other, _, _ in self.test.cables_of(x) if other == y) > 1
+        suffix = f" #{key}" if parallel else ""
+        x_name, y_name = self._endpoint_name(x), self._endpoint_name(y)
+        return f"{x_name:>3} -{symbol}- {y_name:>3}{suffix}"
+
+    def _set_cables(self, x: T, y: T | None, key: int | None, mode: str) -> None:
+        if y is None:
+            if key is not None:
+                print("--key needs the other end y")
+                self._cmd_failed()
+                return
+            cables = self.test.cables_of(x)
         else:
-            # all links from x
-            ys_tid = [y_tid for y_tid, _ in self.test.topology.links[x_tid, ...]]
+            cables = [
+                (other, k, cable)
+                for other, k, cable in self.test.cables_of(x)
+                if other == y and (key is None or k == key)
+            ]
+        if not cables:
+            self._no_cable(x, y)
+            return
 
-        mode_sym = "✔" if mode else "✗"
-
-        for y_tid in ys_tid:
-            node_y = self.test.topology.name(y_tid)
-            link = self.test.topology.links[x_tid, y_tid]
-            assert isinstance(link, KIRALink)
-            if mode:
-                link.up()
-            else:
-                link.down(silent=getattr(args, "silent", False))
-
+        symbol = {"up": "✔", "down": "✗", "hang": "~"}[mode]
+        for other, k, cable in cables:
+            if mode != "up" and not cable.is_up():
+                # pulled or hung already: `up` first to fail it the other way
+                state = "hung" if cable.hung() else "down"
+                print(f"{self._cable_name(x, other, k, self._symbol(cable))} ({state})")
+                continue
+            try:
+                if mode == "up":
+                    cable.up()
+                else:
+                    cable.down(silent=mode == "hang")
+            except (NotImplementedError, RuntimeError) as e:
+                print(f"{self._cable_name(x, other, k, '?')}: {e}")
+                self._cmd_failed()
+                continue
             if not self.quiet:
-                print(f"{node_x:>3} -{mode_sym}- {node_y:>3} ...")
+                print(self._cable_name(x, other, k, symbol))
+
+    def _no_cable(self, x: T, y: T | None) -> None:
+        if y is None:
+            print(f"{self._endpoint_name(x)} has no links")
+        else:
+            print(
+                f"no link between {self._endpoint_name(x)} and {self._endpoint_name(y)}"
+            )
+            if self._segment_links(x, y):
+                print(
+                    "  they share a segment: `block` stops the switch forwarding"
+                    " between them"
+                )
+        counts = Counter(
+            self._endpoint_name(other) for other, _, _ in self.test.cables_of(x)
+        )
+        if counts:
+            ends = ", ".join(
+                name if n == 1 else f"{name} ({n} links)"
+                for name, n in sorted(counts.items())
+            )
+            print(f"  links of {self._endpoint_name(x)}: {ends}")
+        self._cmd_failed()
+
+    def _segment_links(self, x: T, y: T) -> list[SegmentLink]:
+        """The ways between the nodes x and y through the segments they share."""
+        link = self.test.topology.links.get(x, y)
+        if isinstance(link, SegmentLink):
+            return [link]
+        if isinstance(link, LinkBundle):
+            return [li for li in link.links if isinstance(li, SegmentLink)]
+        return []
+
+    @property
+    def _block_parser(self) -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser(
+            description=(
+                "Lets the switches drop the frames between two members of a segment,"
+                " who keep their carrier and hear the others: a partial failure of"
+                " the medium."
+            )
+        )
+        parser.add_argument("x", action=StoreNode, node_view=self.test.topology.nodes)
+        parser.add_argument("y", action=StoreNode, node_view=self.test.topology.nodes)
+        parser.add_argument(
+            "--one-way",
+            action="store_true",
+            help="only the frames from x to y (a unidirectional link)",
+        )
+        return parser
+
+    @with_argparser("_block_parser")
+    def do_block(self, args: argparse.Namespace) -> None:
+        self._set_blocked(args, blocked=True)
+
+    @property
+    def _unblock_parser(self) -> argparse.ArgumentParser:
+        parser = self._block_parser
+        parser.description = "Lets the switches forward between two members again."
+        return parser
+
+    @with_argparser("_unblock_parser")
+    def do_unblock(self, args: argparse.Namespace) -> None:
+        self._set_blocked(args, blocked=False)
+
+    def _set_blocked(self, args: argparse.Namespace, blocked: bool) -> None:
+        x, y = args.x, args.y
+        topology = self.test.topology
+        links = self._segment_links(topology.tid(x), topology.tid(y))
+        if not links:
+            print(f"{x} and {y} share no segment")
+            self._cmd_failed()
+            return
+        sources = [x] if args.one_way else [x, y]
+        for link in links:
+            for source in sources:
+                if blocked:
+                    link.block(source)
+                else:
+                    link.unblock(source)
+        if not self.quiet:
+            symbol = "✗" if blocked else "✔"
+            arrow = "→" if args.one_way else "-"
+            print(f"{x:>3} -{symbol}{arrow} {y:>3}")
 
     @property
     def _switch_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
             description=(
-                "Fails or repairs a switch, or the ports of a node at it. down: the"
-                " switch loses power or the port its cable, so the carrier is lost;"
-                " hang: the switch or port stops forwarding, the carrier stays."
+                "Fails or repairs a switch. down: it loses power, its ports and trunks"
+                " the carrier; hang: it stops forwarding, the carrier stays. Its"
+                " single links: `down`, `hang` and `up` (e.g. `down k0 s0`)."
             )
         )
         parser.add_argument("switch", choices=[str(t) for t in self.test.switches])
         parser.add_argument("action", choices=["up", "down", "hang"])
-        parser.add_argument(
-            "node",
-            nargs="?",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-            help="only the ports of this node at the switch",
-        )
         return parser
 
     @with_argparser("_switch_parser")
     def do_switch(self, args: argparse.Namespace) -> None:
-        switch = self.test.switches[args.switch]
-        if args.node is not None:
-            ports = [p for p in switch.ports.values() if p.node == args.node]
-            if not ports:
-                print(f"{args.node} has no port at {switch}")
-                self.failure = True
-                return
-            for port in ports:
-                if args.action == "up":
-                    port.up()
-                else:
-                    port.down(silent=args.action == "hang")
-                if not self.quiet:
-                    print(f"{port}: {args.action}")
-            return
+        switch = next(s for t, s in self.test.switches.items() if str(t) == args.switch)
         if args.action == "up":
             switch.up()
         else:
@@ -911,67 +1031,21 @@ class DebugShell[T](Cmd):
                 state = "hung"
             print(f"{switch} ({state}):")
             for port in switch.ports.values():
-                mark = "✔" if port.is_up() else "✗"
-                hung = " (hung)" if port.hung() else ""
                 print(
-                    f"  {mark} {port.bridge_ifname:>4} - {port.node}/{port.node_ifname}"
-                    f"{hung}"
+                    f"  {self._symbol(port)} {port.bridge_ifname:>4}"
+                    f" - {port.node}/{port.node_ifname}"
                 )
             for trunk in switch.trunks:
-                mark = "✔" if trunk.is_up() else "✗"
                 x, y = trunk.switches
-                print(f"  {mark} trunk {x.tid} - {y.tid}")
+                print(f"  {self._symbol(trunk)} trunk {x.tid} - {y.tid}")
             for entry in switch.mdb():
                 print(f"  group {entry.get('grp')} at {entry.get('port')}")
 
-    @property
-    def _down_parser(self) -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser(description="Sets link down.")
-        parser.add_argument(
-            "node_x",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
-        parser.add_argument(
-            "node_y",
-            nargs="?",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
-        parser.add_argument(
-            "--silent",
-            action="store_true",
-            help="keep the carrier up and drop the frames, like behind a switch",
-        )
-
-        return parser
-
-    @with_argparser("_down_parser")
-    def do_down(self, args: argparse.Namespace) -> None:
-        args.mode = False
-        self.do_link(args)
-
-    @property
-    def _up_parser(self) -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser(description="Sets link up.")
-        parser.add_argument(
-            "node_x",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
-        parser.add_argument(
-            "node_y",
-            nargs="?",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
-
-        return parser
-
-    @with_argparser("_up_parser")
-    def do_up(self, args: argparse.Namespace) -> None:
-        args.mode = True
-        self.do_link(args)
+    @staticmethod
+    def _symbol(cable: Cable) -> str:
+        if cable.is_up():
+            return "-"
+        return "~" if cable.hung() else "✗"
 
     def _daemon_parser(
         self, description: str, kill: bool = False
@@ -1044,43 +1118,45 @@ class DebugShell[T](Cmd):
     @property
     def _links_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(
-            description="List links in the topology and their status."
+            description=(
+                "Lists the physical links (- up, ✗ down, ~ hung) and the pairs of"
+                " segment members the switches don't forward between (✗ both ways,"
+                " ✗→ one way)."
+            )
         )
-        parser.add_argument(
-            "node",
-            nargs="?",
-            action=StoreNode,
-            node_view=self.test.topology.nodes,
-        )
+        parser.add_argument("x", nargs="?", **self._endpoint(), help="a node or switch")
         return parser
 
     @with_argparser("_links_parser")
     def do_links(self, args: argparse.Namespace) -> None:
-        node = args.node
+        x = args.x
+        for (a, b, key), cable in self.test.cables.items():
+            if isinstance(cable, ForeignLink):
+                continue  # listed by the other hosts
+            if x is not None and x not in (a, b):
+                continue
+            line = self._cable_name(a, b, key, self._symbol(cable))
+            if isinstance(cable, VxlanLink):
+                line += f" (on host {cable.remote_host})"  # a is the local end
+            print(line)
+        for link in self.test.blocked_links():
+            a, b = link.nodes
+            if x is not None and x not in self._tids(a, b):
+                continue
+            where = f" (blocked in {link.path.segment})"
+            if link.blocked() == {a, b}:
+                print(f"{a:>3} -✗- {b:>3}{where}")
+            else:
+                [source] = link.blocked()
+                other = b if source == a else a
+                print(f"{source:>3} -✗→ {other:>3}{where}")
 
-        if node is None:
-            for x_tid, y_tid, link in self.test.topology.links:
-                if isinstance(link, ForeignLink):
-                    continue  # listed by the other hosts
-                self._print_link(x_tid, y_tid, link)
-        else:
-            x_tid = self.test.topology.tid(node)
-            for y_tid, link in self.test.topology.links[x_tid, ...]:
-                self._print_link(x_tid, y_tid, link)
-
-    def _print_link(self, x_tid: T, y_tid: T, link: KIRALink) -> None:
-        topology = self.test.topology
-        if not topology.is_local(x_tid):
-            x_tid, y_tid = y_tid, x_tid
-        x = topology.name(x_tid)
-        y = topology.name(y_tid)
-        up_indicator = "-" if link.is_up() else "✗"
-        remote = f" (on host {link.remote_host})" if isinstance(link, VxlanLink) else ""
-        print(f"{x:>3} -{up_indicator}- {y:>3}{remote}")
+    def _tids(self, *nodes: KIRANode) -> list[T]:
+        return [self.test.topology.tid(node) for node in nodes]
 
     @property
     def _edge_parser(self) -> argparse.ArgumentParser:
-        parser = self._link_parser
+        parser = self._links_parser
         parser.description = f"{parser.description} Alias for 'links'."
         return parser
 
