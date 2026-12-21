@@ -1,4 +1,4 @@
-"""Emulated topologies without network namespaces: the links and switches of a
+"""Emulated topologies without network namespaces: the network and links of a
 KIRATest whose commands only get recorded.
 """
 
@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import networkx as nx
 from kira_common.node_config import NodeConfig
-from kira_emu.domain.segments import SegmentPath
 from kira_emu.domain.topology import KIRATopology
-from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
-from kira_emu.emulation.switch import LinkBundle, SegmentLink
 from kira_emu.emulation.test import KIRATest
-from ns_emu.network import EmulatedSegment, Switch, SwitchPort, Trunk, VethCable
+from ns_emu.netns import Veth
+from ns_emu.network import Network
+from ns_emu.network.builders import HostBuilder, SwitchBuilder
+from ns_emu.network.setup import BuildCables, BuildDevices, BuildSegments
 
 
 class StubNamespace:
@@ -49,71 +49,67 @@ class StubVeth:
         self.up = up
 
 
+class StubNode(KIRANode):
+    """A node whose commands only get recorded, like those of a StubNamespace."""
+
+    def __init__(self, cfg: NodeConfig, name: str) -> None:
+        super().__init__(cfg, name)
+        self.commands: list[tuple[str, ...]] = []
+
+    ip = StubNamespace.ip
+    run = StubNamespace.run
+
+
+def carrier(veth: Veth) -> bool:
+    """Whether the last `ip link set` of the veth's ends set them up."""
+    states = [
+        command[-1]
+        for ns, ifname in veth.ends()
+        for command in ns.commands
+        if command[:5] == ("ip", "link", "set", "dev", ifname)
+    ]
+    return not states or states[-1] == "up"
+
+
 class StubTest:
-    """The links, switches and lookups of a KIRATest, set up like it does."""
+    """The network, links and lookups of a KIRATest, set up by the same parts without
+    the steps that need namespaces.
+    """
 
     cable = KIRATest.cable
     cables_of = KIRATest.cables_of
     blocked_links = KIRATest.blocked_links
+    cables = KIRATest.cables
+    switches = KIRATest.switches
+    segments = KIRATest.segments
+    _link_topology = KIRATest._link_topology
     cluster = None
 
     def __init__(self, graph: nx.Graph) -> None:
         self.topology = KIRATopology(graph)
-        self.namespaces: dict[str, StubNamespace] = {}
-        self.switches: dict = {}
-        self.segments: dict[str, EmulatedSegment] = {}
-        self.cables: dict = {}
-        for tid, cfg in self.topology.configs():
-            self.topology.nodes[tid] = KIRANode(cfg, f"stub-{tid}")
-        self._set_up_switches()
-        self._set_up_links()
+        self.namespaces: dict[str, StubNamespace | StubNode] = {}
+        configs = dict(self.topology.configs())
 
-    def ns(self, name: str) -> StubNamespace:
+        def host(tid: str, _attributes: object, _ns_id: str) -> StubNode:
+            node = StubNode(configs[tid], f"stub-{tid}")
+            self.topology.nodes[tid] = node
+            self.namespaces[tid] = node
+            return node
+
+        def switch(tid: str, _attributes: object, _ns_id: str) -> StubNamespace:
+            return self.ns(tid)
+
+        self.network = Network(
+            self.topology.physical_topology,
+            "stub",
+            builders=[HostBuilder(host), SwitchBuilder(switch)],
+            steps=[BuildDevices(), BuildSegments(), BuildCables()],
+        )
+        self.network.setup()
+        self._link_topology()
+
+    def ns(self, name: str) -> StubNamespace | StubNode:
         return self.namespaces.setdefault(name, StubNamespace(name))
-
-    def _set_up_switches(self) -> None:
-        for segment in self.topology.segments.values():
-            emulated = EmulatedSegment(segment)
-            self.segments[segment.name] = emulated
-            for tid in segment.switches:
-                switch = Switch(tid, self.ns(tid))
-                self.switches[tid] = switch
-                emulated.switches[tid] = switch
-            for i, port in enumerate(segment.ports):
-                switch = self.switches[port.switch]
-                veth = StubVeth(
-                    self.ns(port.node), f"to-{port.switch}", switch.ns, f"p{i}"
-                )
-                node = self.topology.nodes[port.node]
-                switch_port = SwitchPort(port, node, switch, veth)
-                switch_port.__dict__["mac"] = f"mac-{port.node}"
-                switch.ports[port] = switch_port
-                emulated.ports[port] = switch_port
-                self.cables[port.node, port.switch, port.key] = switch_port
-            for trunk_edge in segment.trunks:
-                x, y, key = trunk_edge.x, trunk_edge.y, trunk_edge.key
-                sx, sy = self.switches[x], self.switches[y]
-                trunk = Trunk(sx, sy, StubVeth(sx.ns, f"t-{y}", sy.ns, f"t-{x}"))
-                sx.trunks.append(trunk)
-                sy.trunks.append(trunk)
-                emulated.trunks[frozenset((x, y))] = trunk
-                self.cables[x, y, key] = trunk
-
-    def _set_up_links(self) -> None:
-        nodes = self.topology.nodes
-        for x, y, specs in self.topology.physical_links:
-            links: list[KIRALink] = []
-            for spec in specs:
-                if isinstance(spec, SegmentPath):
-                    links.append(SegmentLink(self.segments[spec.segment], spec))
-                    continue
-                veth = StubVeth(self.ns(x), f"to-{y}", self.ns(y), f"to-{x}")
-                cable = VethCable(veth)
-                self.cables[x, y, spec.key] = cable
-                links.append(KIRALink(nodes[x], nodes[y], cable))
-            self.topology.links[x, y] = (
-                links[0] if len(links) == 1 else LinkBundle(links)
-            )
 
 
 def node_config(name: str) -> dict:

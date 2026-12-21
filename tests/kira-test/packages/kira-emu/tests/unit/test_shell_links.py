@@ -1,7 +1,7 @@
 import networkx as nx
 import pytest
 from kira_emu.emulation.shell.debug_shell import DebugShell
-from stubs import StubTest, node_config
+from stubs import StubTest, carrier, node_config
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def test_down_pulls_the_link_between_a_node_and_a_switch(test, shell, capsys):
 
     assert run(shell, capsys, "down s1 k3") == ["s1 -✗-  k3"]
     assert not port.is_up()
-    assert not port.veth.up
+    assert not carrier(port.veth)
     assert test.cable("k3", "s0").is_up()
     assert "k3 -✗-  s1" in run(shell, capsys, "links k3")
 
@@ -66,7 +66,7 @@ def test_hang_keeps_the_carrier_and_up_repairs(test, shell, capsys):
 
     assert run(shell, capsys, "hang s0 s1") == ["s0 -~-  s1"]
     assert trunk.hung()
-    assert trunk.veth.up
+    assert carrier(trunk.veth)
     assert run(shell, capsys, "links s0 ")[-1] == "s0 -~-  s1"
     # a hung link stays hung instead of being pulled on top
     assert run(shell, capsys, "down s0 s1") == ["s0 -~-  s1 (hung)"]
@@ -137,15 +137,9 @@ def test_block_one_way_drops_only_the_frames_from_the_first(test, shell, capsys)
     assert link.blocked() == {k4}
     # dropped where the frames of k4 leave s0 to k1
     s0 = test.ns("s0").commands
-    assert (
-        "nft",
-        "add",
-        "element",
-        "bridge",
-        "nsemu",
-        "blocked",
-        "{ p0 . mac-k4 }",
-    ) in s0
+    ports = {link.segment.ports[p].node: link.segment.ports[p] for p in link.path.ports}
+    element = f"{{ {ports[k1].bridge_ifname} . {ports[k4].mac} }}"
+    assert ("nft", "add", "element", "bridge", "nsemu", "blocked", element) in s0
     assert run(shell, capsys, "links k1")[-1] == "k4 -✗→  k1 (blocked in s0)"
 
     run(shell, capsys, "unblock --one-way k4 k1")

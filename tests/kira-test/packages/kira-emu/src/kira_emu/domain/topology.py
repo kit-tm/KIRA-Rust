@@ -11,6 +11,7 @@ from kira_common.domain import NodeID, NodeIP
 from kira_common.node_config import NodeConfig
 from networkx import Graph
 from networkx.classes.reportviews import OutEdgeView
+from ns_emu.topology import PhysicalTopology
 
 from kira_emu.domain.segments import LINKS_KEY as PHYSICAL_LINKS_ID
 from kira_emu.domain.segments import (
@@ -41,7 +42,7 @@ class KIRANodeView[T: str | int]:
         node = self._inner.topology.nodes[key][self._NODE_ID]
         if node is None:
             raise KeyError
-        assert type(node) is KIRANode
+        assert isinstance(node, KIRANode)
         return node
 
     @__getitem__.register
@@ -82,7 +83,7 @@ class KIRANodeView[T: str | int]:
     def __iter__(self) -> Iterator[KIRANode]:  # all initialized KIRANodes
         for _, node in self._inner.topology.nodes.data(self._NODE_ID):
             if node is not None:
-                assert type(node) is KIRANode
+                assert isinstance(node, KIRANode)
                 yield node
 
 
@@ -305,6 +306,11 @@ class KIRATopology[T: str | int]:
 
     def edges(self) -> OutEdgeView:
         return self.topology.edges
+
+    @cached_property
+    def physical_topology(self) -> PhysicalTopology[T]:
+        """The nodes by kind and the cables of the graph as given."""
+        return PhysicalTopology(self.physical)
 
     @cached_property
     def physical_links(self) -> PhysicalLinkView[T]:

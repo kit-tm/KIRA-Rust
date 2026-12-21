@@ -14,6 +14,7 @@ from ns_emu.network.emulated_segment import EmulatedSegment
 from ns_emu.network.foreign_cable import ForeignCable
 from ns_emu.network.frame import Frame
 from ns_emu.network.ingress_drop import drop_ingress
+from ns_emu.network.network import Network
 from ns_emu.network.switch import BRIDGE, Switch
 from ns_emu.network.switch_port import SwitchPort
 from ns_emu.network.trunk import Trunk

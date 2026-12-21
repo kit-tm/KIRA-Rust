@@ -18,6 +18,9 @@ class Namespace:
     def __init__(self, ns_id: str) -> None:
         self.id = ns_id
 
+    def __str__(self) -> str:
+        return self.id
+
     @property
     def pin(self) -> pathlib.Path:
         return NETNS_DIR / self.id
