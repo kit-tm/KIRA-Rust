@@ -227,7 +227,7 @@ kirad (release):
     matrix:
       - TARGET_TRIPLE:
         - x86_64-unknown-linux-musl
-        # TODO: support cross-compilation for aarch64-unknown-linux-musl
+        - aarch64-unknown-linux-musl  # cross-compiled (see .cargo/config.toml)
 
   artifacts:
     paths:
@@ -261,7 +261,7 @@ kira-dht (release):
     matrix:
       - TARGET_TRIPLE:
         - x86_64-unknown-linux-musl
-        # TODO: support cross-compilation for aarch64-unknown-linux-musl
+        - aarch64-unknown-linux-musl  # cross-compiled (see .cargo/config.toml)
 
   artifacts:
     paths:
@@ -285,7 +285,7 @@ kira-dns (release):
     matrix:
       - TARGET_TRIPLE:
         - x86_64-unknown-linux-musl
-        # TODO: support cross-compilation for aarch64-unknown-linux-musl
+        - aarch64-unknown-linux-musl  # cross-compiled (see .cargo/config.toml)
 
   artifacts:
     paths:
