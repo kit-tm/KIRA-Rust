@@ -3,7 +3,7 @@ from pathlib import Path
 
 import networkx as nx
 import pytest
-from kira_emu.emulation.cluster import (
+from ns_emu.cluster import (
     Cluster,
     ClusterError,
     assign_nodes,
@@ -140,12 +140,13 @@ def test_gml_attribute_and_pinned_nodes_take_precedence() -> None:
     assert Counter(assignment.values()) == {"a": 2, "b": 2, "c": 2}
 
 
-def test_pinned_node_by_config_name() -> None:
+def test_pinned_node_by_alias() -> None:
     graph = ring(4)
-    for tid in graph:
-        graph.nodes[tid]["config"] = {"name": f"k{tid}"}
     raw = {"hosts": {"a": {"address": "192.0.2.1", "nodes": ["k2"]}}}
-    assert assign_nodes(graph, Cluster.from_dict(raw, "a").hosts)["2"] == "a"
+    hosts = Cluster.from_dict(raw, "a").hosts
+    with pytest.raises(ClusterError):
+        assign_nodes(graph, hosts)
+    assert assign_nodes(graph, hosts, lambda tid, _: [f"k{tid}"])["2"] == "a"
 
 
 def test_unknown_host_or_node_is_rejected() -> None:

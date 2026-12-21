@@ -28,7 +28,8 @@ from kira_common.domain.forwarding import (
     PathIDSwapEntry,
 )
 from ns_emu import netns
-from ns_emu.network import Cable, ForeignCable, VxlanCable
+from ns_emu.cluster import ForeignCable, VxlanCable
+from ns_emu.network import Cable
 from PIL import Image
 from term_image.image import AutoImage
 

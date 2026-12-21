@@ -29,25 +29,29 @@ from kira_common.domain import (
 )
 from networkx import Graph
 from ns_emu import netns
+from ns_emu.cluster import (
+    Cluster,
+    CreateVxlans,
+    ForeignCableFactory,
+    VxlanCableFactory,
+)
 from ns_emu.netns import Namespace, Veth
 from ns_emu.network import (
     Cable,
     EmulatedSegment,
-    ForeignCable,
     Network,
     Switch,
     SwitchPort,
-    VxlanCable,
 )
 from ns_emu.network.builders import HostBuilder, SwitchBuilder
-from ns_emu.network.defaults import default_steps, insert_after
-from ns_emu.network.setup import CreateNamespaces, SetSysctls
+from ns_emu.network.defaults import default_factories, default_steps, insert_after
+from ns_emu.network.setup import BringUp, CreateNamespaces, SetSysctls
 from ns_emu.topology import TopologyError
 
 from kira_emu import requirements
+from kira_emu.domain.node_names import config_names
 from kira_emu.domain.segments import SegmentPath
 from kira_emu.domain.topology import KIRATopology
-from kira_emu.emulation.cluster import Cluster
 from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.switch import LinkBundle, SegmentLink
@@ -84,7 +88,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         Defaults to the prefixes from the environment variables also used by kirad.
     cluster : Cluster, optional
         Emulate only the nodes assigned to this host of the cluster and connect them
-        to nodes on other hosts over VXLAN (see `kira_emu.emulation.cluster`).
+        to nodes on other hosts over VXLAN (see `ns_emu.cluster`).
     start_interval : float, optional
         Start the daemons staggered: wait this many seconds after each `start_batch`
         daemons, so not all nodes contend for the CPU while they come up.
@@ -144,7 +148,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 "switches and parallel links aren't supported in a cluster"
             )
         if cluster is not None:
-            cluster.assign(self.topology.topology)
+            cluster.assign(self.topology.topology, config_names)
             logger.info(f"Cluster hosts: {cluster.describe()}")
 
         self.kirad_binary = kirad_binary
@@ -162,23 +166,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         logger.info("Setting up the network ...")
         # namespaces of concurrent tests and of aborted runs must not collide
         self._ns_prefix = f"kira-{uuid.uuid4().hex[:8]}"
-        configs = dict(self.topology.configs())
-
-        def kira_node(tid: T, _attributes: object, ns_id: str) -> KIRANode:
-            node = KIRANode(configs[tid], ns_id)
-            self.topology.nodes[tid] = node
-            return node
-
         # deleted on close() from here on, also if the setup fails
-        self.network: Network[T] = Network(
-            self.topology.physical_topology,
-            self._ns_prefix,
-            is_local=cluster.is_local if cluster is not None else None,
-            builders=[HostBuilder(kira_node), SwitchBuilder()],
-            steps=insert_after(
-                default_steps(), CreateNamespaces, SetSysctls(FORWARDING_SYSCTLS)
-            ),
-        )
+        self.network = self._network(cluster)
         self.network.setup()
         self._link_topology()
 
@@ -196,9 +185,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             self._link_local_owners: dict[IPv6Address, KIRANode] = {}
             for node in self.topology.nodes:
                 node.link_local_owner = self._link_local_owner
-        if cluster is not None:
-            self._setup_cluster_links(cluster)
-
         # key-based routing: as in the environment of kirad (KIRA_NO_KEY_ROUTING) unless
         # given, always with kellyd, whose queries to KeyIPs pass all nodes
         if key_routing is None:
@@ -263,14 +249,44 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             for node in self.topology.nodes:
                 self.processes.append(node.start_dns(dns_binary))
 
+    def _network(self, cluster: Cluster | None) -> Network[T]:
+        """The network of the topology, with KIRANodes as hosts that forward packets
+        and, in a cluster, VXLAN cables to the nodes on other hosts.
+        """
+        configs = dict(self.topology.configs())
+
+        def kira_node(tid: T, _attributes: object, ns_id: str) -> KIRANode:
+            node = KIRANode(configs[tid], ns_id)
+            self.topology.nodes[tid] = node
+            return node
+
+        factories = default_factories()
+        steps = insert_after(
+            default_steps(), CreateNamespaces, SetSysctls(FORWARDING_SYSCTLS)
+        )
+        if cluster is not None:
+            factories += [VxlanCableFactory(cluster), ForeignCableFactory(cluster)]
+            steps = insert_after(steps, BringUp, CreateVxlans(cluster))
+        return Network(
+            self.topology.physical_topology,
+            self._ns_prefix,
+            is_local=cluster.is_local if cluster is not None else None,
+            builders=[HostBuilder(kira_node), SwitchBuilder()],
+            factories=factories,
+            steps=steps,
+        )
+
     def _link_topology(self) -> None:
         """Gives each edge of the topology as kirad sees it its link over the cables
         and segments of the network.
         """
         for x, y, specs in self.topology.physical_links:
-            if not (x in self.network.hosts and y in self.network.hosts):
-                continue  # see _setup_cluster_links
-            nx, ny = self.topology.nodes[x], self.topology.nodes[y]
+            # the node emulated here first, if only one is (VXLAN cables)
+            a, b = sorted((x, y), key=lambda tid: tid not in self.network.hosts)
+            na, nb = (
+                self.topology.nodes[t] if t in self.network.hosts else None
+                for t in (a, b)
+            )
             links: list[KIRALink] = []
             for spec in specs:
                 if isinstance(spec, SegmentPath):
@@ -279,8 +295,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 else:
                     cable = self.network.cable(x, y, spec.key)
                     assert cable is not None
-                    links.append(KIRALink(nx, ny, cable))
-            self.topology.links[x, y] = (
+                    links.append(KIRALink(na, nb, cable))
+            self.topology.links[a, b] = (
                 links[0] if len(links) == 1 else LinkBundle(links)
             )
 
@@ -337,27 +353,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             for port in self.switches[switch].ports.values()
             if port.port.node == node and port.port.key == key
         )
-
-    def _setup_cluster_links(self, cluster: Cluster) -> None:
-        """Sets up the links to nodes on other hosts and between them."""
-        graph = self.topology.topology
-        cross_links = cluster.cross_links(graph)
-        logger.info(f"Setting up {len(cross_links)} VXLAN links to other hosts ...")
-        for link in cross_links:
-            node = self.topology.nodes[link.local_tid]
-            ifname = cluster.create_vxlan(link, node)
-            vxlan = VxlanCable(node, ifname, link.remote_host.name)
-            self.topology.links[link.local_tid, link.remote_tid] = KIRALink(
-                node, None, vxlan
-            )
-            self.cables[link.local_tid, link.remote_tid, 0] = vxlan
-
-        # the theoretical view of the vicinities needs the links beyond this host
-        for x, y in graph.edges():
-            if not (cluster.is_local(x) or cluster.is_local(y)):
-                foreign = ForeignCable(cluster.host_of(x), cluster.host_of(y))
-                self.topology.links[x, y] = KIRALink(None, None, foreign)
-                self.cables[x, y, 0] = foreign
 
     def __enter__(self) -> Self:
         return self

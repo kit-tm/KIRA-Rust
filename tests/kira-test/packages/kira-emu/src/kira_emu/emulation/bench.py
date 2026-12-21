@@ -52,7 +52,8 @@ import networkx as nx
 from kira_common.domain import NodeIP, PathIP
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.cluster import Cluster
+    from ns_emu.cluster import Cluster
+
     from kira_emu.emulation.test import KIRATest
 
 logger = logging.getLogger(__name__)
@@ -705,7 +706,7 @@ def _run(args: argparse.Namespace) -> int:
     graph = nx.readwrite.read_gml(args.gml)
     cluster = None
     if args.cluster:
-        from kira_emu.emulation.cluster import Cluster  # noqa: PLC0415
+        from ns_emu.cluster import Cluster  # noqa: PLC0415
 
         cluster = Cluster.load(args.cluster, args.host or socket.gethostname())
     # NodeIDs missing in the GML file are drawn from it: the same on all hosts

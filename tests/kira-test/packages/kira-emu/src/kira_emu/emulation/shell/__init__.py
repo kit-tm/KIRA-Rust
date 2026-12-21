@@ -21,7 +21,7 @@ from ns_emu.netns.unshare import probe_netns_cap, unshare_emulation
 from kira_emu import requirements
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.cluster import Cluster
+    from ns_emu.cluster import Cluster
 
 # exit codes
 ERR_CMD_FAILED = 1
@@ -185,7 +185,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "TOML file of the hosts emulating the topology together (see"
-            " kira_emu.emulation.cluster): only the nodes of this host are emulated,"
+            " ns_emu.cluster): only the nodes of this host are emulated,"
             " links to nodes on other hosts are VXLAN tunnels"
         ),
     )
@@ -215,7 +215,7 @@ def resolve_binaries(args: argparse.Namespace) -> None:
 def cluster_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace, graph: nx.Graph
 ) -> "Cluster | None":
-    from kira_emu.emulation.cluster import Cluster, ClusterError  # noqa: PLC0415
+    from ns_emu.cluster import Cluster, ClusterError  # noqa: PLC0415
 
     if args.cluster is None:
         if args.host is not None:
