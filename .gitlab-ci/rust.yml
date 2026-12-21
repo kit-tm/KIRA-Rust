@@ -310,11 +310,29 @@ rustdoc (release):
       - doc/rustdoc
     expire_in: 1 day
 
+# Pushes $IMAGE_NAME tagged by the release ($IMAGE_TAG_SUFFIX appended) and moves
+# $IMAGE_LATEST_TAG to it. Without a release tag (forced by release_build) the image is
+# tagged by the branch instead, and $IMAGE_LATEST_TAG stays with the latest release.
+.image-build:
+  extends: .buildkit-base
+  before_script:
+    - !reference [.buildkit-base, before_script]
+    - |
+      tag="${CI_COMMIT_TAG:-$CI_COMMIT_REF_SLUG}"
+      names="$CI_REGISTRY_IMAGE/$IMAGE_NAME:$tag$IMAGE_TAG_SUFFIX"
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        names="$names,$CI_REGISTRY_IMAGE/$IMAGE_NAME:$IMAGE_LATEST_TAG"
+      fi
+
 image supervisord:
   stage: build
   extends:
-    - .buildkit-base
+    - .image-build
     - .semver_release_rule_forcible
+  variables:
+    IMAGE_NAME: kirad
+    IMAGE_TAG_SUFFIX: ""
+    IMAGE_LATEST_TAG: latest
   script:
     - |
       buildctl-daemonless.sh build \
@@ -322,15 +340,19 @@ image supervisord:
         --local context=. \
         --local dockerfile=docker \
         --opt filename=Dockerfile.supervisord \
-        --output "type=image,\"name=$CI_REGISTRY_IMAGE/kirad:$CI_COMMIT_TAG,$CI_REGISTRY_IMAGE/kirad:latest\",push=true" \
+        --output "type=image,\"name=$names\",push=true" \
         --export-cache type=inline \
         --import-cache "type=registry,ref=$CI_REGISTRY_IMAGE/kirad:latest"
 
 image small-k:
   stage: build
   extends:
-    - .buildkit-base
+    - .image-build
     - .semver_release_rule_forcible
+  variables:
+    IMAGE_NAME: kirad
+    IMAGE_TAG_SUFFIX: -small-k
+    IMAGE_LATEST_TAG: small-k
   script:
     - |
       buildctl-daemonless.sh build \
@@ -339,23 +361,27 @@ image small-k:
         --local dockerfile=docker \
         --opt filename=Dockerfile.supervisord \
         --opt build-arg:FEATURES="small_buckets,format-binrw,varlink" \
-        --output "type=image,\"name=$CI_REGISTRY_IMAGE/kirad:$CI_COMMIT_TAG-small-k,$CI_REGISTRY_IMAGE/kirad:small-k\",push=true" \
+        --output "type=image,\"name=$names\",push=true" \
         --export-cache type=inline \
         --import-cache "type=registry,ref=$CI_REGISTRY_IMAGE/kirad:small-k"
 
 image kira-dns-dht:
   stage: build
   extends:
-    - .buildkit-base
+    - .image-build
     - .semver_release_rule_forcible
+  variables:
+    IMAGE_NAME: kira-dns-dht
+    IMAGE_TAG_SUFFIX: ""
+    IMAGE_LATEST_TAG: latest
   script:
     - |
       buildctl-daemonless.sh build \
         --frontend dockerfile.v0 \
         --local context=examples/dns-4in6-tunnel-example/base \
         --local dockerfile=examples/dns-4in6-tunnel-example/base \
-        --opt "context:kirad=docker-image://$CI_REGISTRY_IMAGE/kirad:$CI_COMMIT_TAG-small-k" \
-        --output "type=image,\"name=$CI_REGISTRY_IMAGE/kira-dns-dht:$CI_COMMIT_TAG,$CI_REGISTRY_IMAGE/kira-dns-dht:latest\",push=true" \
+        --opt "context:kirad=docker-image://$CI_REGISTRY_IMAGE/kirad:$tag-small-k" \
+        --output "type=image,\"name=$names\",push=true" \
         --export-cache type=inline \
         --import-cache "type=registry,ref=$CI_REGISTRY_IMAGE/kira-dns-dht:latest"
   needs:
