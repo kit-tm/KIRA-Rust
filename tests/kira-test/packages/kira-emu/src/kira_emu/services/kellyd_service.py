@@ -1,7 +1,9 @@
 import os
 import pathlib
 
-from kira_emu.services.service import KIRAD_VARLINK, Service
+from ns_emu.host import Service
+
+from kira_emu.services.rust_service import KIRAD_VARLINK
 
 
 class KellydService(Service):
@@ -11,7 +13,7 @@ class KellydService(Service):
 
     @property
     def logfile(self) -> pathlib.Path:
-        return self.node.logfile.with_name(f"{self.node:02}-kellyd.log")
+        return self.host.logfile.with_name(f"{self.host:02}-kellyd.log")
 
     def environment(self) -> dict[str, str]:
         env = os.environ.copy()

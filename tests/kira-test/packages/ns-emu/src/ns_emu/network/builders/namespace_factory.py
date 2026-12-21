@@ -1,8 +1,8 @@
 from collections.abc import Callable, Hashable, Mapping
 from typing import Any
 
+from ns_emu.host import Host
 from ns_emu.netns import Namespace
-from ns_emu.network.host import Host
 
 # creates the namespace of a node: (tid, attributes, namespace id) -> namespace
 NamespaceFactory = Callable[[Hashable, Mapping[str, Any], str], Namespace]

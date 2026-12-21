@@ -1,10 +1,10 @@
 import pathlib
 import shlex
 
-from kira_emu.services.service import DHT_VARLINK, KIRAD_VARLINK, Service
+from kira_emu.services.rust_service import DHT_VARLINK, KIRAD_VARLINK, RustService
 
 
-class DhtService(Service):
+class DhtService(RustService):
     """The DHT module (kira-dht) of the node.
 
     It follows kirad of the node on its own, also across restarts of kirad. Its other
@@ -15,7 +15,7 @@ class DhtService(Service):
 
     @property
     def logfile(self) -> pathlib.Path:
-        return self.node.logfile.with_suffix(".dht.log")
+        return self.host.logfile.with_suffix(".dht.log")
 
     def variables(self, env: dict[str, str]) -> dict[str, str]:
         _ = env

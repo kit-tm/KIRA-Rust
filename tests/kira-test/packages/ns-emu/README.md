@@ -7,6 +7,9 @@ assumption about the software that runs on the hosts.
   `ip` commands, the processes of namespaces, and running all of it rootless in a user
   namespace (`unshare`).
 - `ns_emu.requirements`: checks for the programs and kernel modules of the host.
+- `ns_emu.host`: emulated hosts (`Host`: a namespace that runs commands, pings and
+  lists its processes) and their daemons (`Service`: started from a binary, found by
+  it and stopped, also all daemons of many hosts at once).
 - `ns_emu.topology`: the physical topology of a GML graph: hosts, switches (with their
   bridge options), cables between them, and the segments the switches form.
 - `ns_emu.network`: the emulated network of a topology, built from exchangeable parts:

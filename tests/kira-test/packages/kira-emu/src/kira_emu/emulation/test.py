@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import pathlib
-import signal
 import time
 import uuid
 from ipaddress import IPv4Network, IPv6Address
@@ -31,6 +30,7 @@ from ns_emu.cluster import (
     ForeignCableFactory,
     VxlanCableFactory,
 )
+from ns_emu.host import stop_services
 from ns_emu.network import (
     Cable,
     EmulatedSegment,
@@ -363,39 +363,21 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """Stops kirad, kellyd, kira-dht and kira-dns of all nodes, killing those still
         running then.
 
-        All daemons are signalled at once, so the time doesn't grow with the network.
-        Returns if no kirad is running anymore.
+        All daemons are signalled at once (see `stop_services`). Returns if no daemon
+        is running anymore.
         """
         for node in self.topology.nodes:
             node.dht.close()
             node.kirad.close()
-        # one scan of the processes for all nodes
-        in_netns = netns.pids(self.topology.nodes)
-        pids = [
-            pid
-            for node in self.topology.nodes
-            for daemon in node.daemons.all()
-            for pid in daemon.select(in_netns[node.id])
-        ]
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            for pid in pids:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, sig)
-            deadline = time.monotonic() + timeout
-            while (pids := [p for p in pids if _is_running(p)]) and (
-                time.monotonic() < deadline
-            ):
-                time.sleep(0.1)
-            if not pids:
-                break
-            logger.warning(f"{len(pids)} daemons did not stop on {sig.name}")
+        daemons = [d for node in self.topology.nodes for d in node.daemons.all()]
+        stopped = stop_services(daemons, timeout)
 
         # reap the shells that started the daemons
         for p in self.processes:
             with contextlib.suppress(TimeoutExpired):
                 p.wait(timeout=1)
         self.processes = [p for p in self.processes if p.returncode is None]
-        return not pids
+        return stopped
 
     @classmethod
     def close_all(cls) -> None:
@@ -452,16 +434,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         return Traceroute(self.topology, self.remote_host).follow(
             start, dest, maxhops, verbose
         )
-
-
-def _is_running(pid: int) -> bool:
-    """Returns if the process exists and is not a zombie."""
-    try:
-        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return False
-    # the state follows the command name, which is in parentheses
-    return stat.rpartition(")")[2].split()[0] != "Z"
 
 
 # exit handlers run in reverse order, so this one runs early, while the daemons can

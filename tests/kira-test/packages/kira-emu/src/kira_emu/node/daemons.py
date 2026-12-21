@@ -5,8 +5,9 @@ from typing import TYPE_CHECKING
 from kira_emu.services import DhtService, DnsService, KellydService, KiradService
 
 if TYPE_CHECKING:
+    from ns_emu.host import Service
+
     from kira_emu.node.kira_node import KIRANode
-    from kira_emu.services import Service
 
 
 class Daemons:
