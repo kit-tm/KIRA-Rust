@@ -10,8 +10,6 @@ from abc import ABC, abstractmethod
 from subprocess import Popen
 from typing import TYPE_CHECKING, ClassVar
 
-from ns_emu import netns
-
 if TYPE_CHECKING:
     from kira_emu.node.kira_node import KIRANode
 
@@ -93,7 +91,7 @@ class Service(ABC):
         return selected
 
     def pids(self) -> list[int]:
-        return self.select(netns.pids([self.node])[self.node.id])
+        return self.select(self.node.pids())
 
     def stop(self, timeout: float = 5.0, kill: bool = False) -> bool:
         """Stops the daemon, killing it if it doesn't terminate within `timeout`.

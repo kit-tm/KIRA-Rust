@@ -12,6 +12,7 @@ from ns_emu.network.cable import Cable
 from ns_emu.network.capture import capture
 from ns_emu.network.emulated_segment import EmulatedSegment
 from ns_emu.network.frame import Frame
+from ns_emu.network.host import Host
 from ns_emu.network.ingress_drop import drop_ingress
 from ns_emu.network.network import Network
 from ns_emu.network.switch import BRIDGE, Switch

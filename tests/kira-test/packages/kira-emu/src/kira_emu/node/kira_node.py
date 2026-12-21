@@ -3,16 +3,14 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
-import sys
 from collections.abc import Callable
 from functools import cached_property
 from ipaddress import IPv6Address
-from subprocess import PIPE, Popen
 from typing import Any
 
 from kira_common.domain import NodeID, NodeIP
 from kira_common.node_config import NodeConfig
-from ns_emu.netns import Namespace
+from ns_emu.network import Host
 
 from kira_emu.clients import DhtClient, DnsClient, KellyClient, KiradClient
 from kira_emu.node.daemons import Daemons
@@ -23,7 +21,7 @@ from kira_emu.node.reported_state import ReportedState
 logger = logging.getLogger(__name__)
 
 
-class KIRANode(Namespace):
+class KIRANode(Host):
     """An emulated node: kirad and its companion daemons in a network namespace of
     its own.
 
@@ -35,8 +33,7 @@ class KIRANode(Namespace):
     ENV_LOG_PATH = "KIRAD_LOG_PATH"
 
     def __init__(self, config: NodeConfig, ns_id: str) -> None:
-        super().__init__(ns_id)
-        self.name = config.name
+        super().__init__(ns_id, config.name)
         self.config: NodeConfig = config
         # whether kirad routes packets to KeyIPs (key-based routing)
         self.key_routing = True
@@ -48,24 +45,6 @@ class KIRANode(Namespace):
         self.forwarding = Forwarding(self)
         self.reported = ReportedState(self)
         self.path_setups = PathSetups(self)
-
-    def exec(
-        self, cmd: str, env_vars: dict | None = None, logfile: Any = None
-    ) -> Popen:
-        """
-        Execute a shell command in the node's namespace.
-        """
-        if env_vars is None:
-            env_vars = os.environ.copy()
-        if logfile is None:
-            logger.debug("No logfile provided, using stdout")
-        return self.popen(
-            cmd,
-            shell=True,
-            env=env_vars,
-            stdout=logfile,
-            stderr=logfile,
-        )
 
     @cached_property
     def api(self) -> KellyClient:
@@ -101,42 +80,6 @@ class KIRANode(Namespace):
     def is_down(self) -> bool:
         return not self.is_up()
 
-    def ping(
-        self,
-        destination_address: IPv6Address | str,
-        preload: int = 1,
-        packets: int = 5,
-        verbose: int = 2,
-        timeout: int = 1,
-    ) -> bool:
-        # overwrite ping to support timeout
-        dst_addr = str(destination_address)
-        if verbose not in [0, 1, 2]:
-            raise ValueError(
-                f"Verbose parameter value is {verbose}. It should be 0, 1 or 2."
-            )
-
-        if verbose == 2:  # noqa: PLR2004
-            print()
-            print(f"=== PING from {self.name} to {dst_addr} ===")
-            print()
-
-        p = self.exec(
-            f"ping -l {preload} -c {packets} -W {timeout} {dst_addr}",
-            logfile=sys.stdout if verbose else PIPE,
-        )
-        status = p.wait() == 0
-
-        if verbose == 1:
-            print()
-            if status is True:
-                print(f"SUCCESS : === PING from {self.name} to {dst_addr} ===")
-            elif status is False:
-                print(f"FAILURE: === PING from {self.name} to {dst_addr} ===")
-            print()
-
-        return status
-
     @property
     def node_id(self) -> NodeID:
         # cache NodeID of running KIRA instance
@@ -147,12 +90,6 @@ class KIRANode(Namespace):
         # will result in outdated information
         self._node_id = self.kirad.node_id()
         return self._node_id or self.config.node_id
-
-    def __format__(self, fmt: str) -> str:
-        return f"{self.name:{fmt}}"
-
-    def __str__(self) -> str:
-        return self.name
 
     def __eq__(self, other: Any) -> bool:
         return isinstance(other, KIRANode) and self.name == other.name

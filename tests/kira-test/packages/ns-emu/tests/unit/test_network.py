@@ -3,7 +3,7 @@ from collections.abc import Hashable, Mapping
 import networkx as nx
 import pytest
 from ns_emu.netns import Namespace
-from ns_emu.network import Network, SwitchPort, Trunk, VethCable
+from ns_emu.network import Host, Network, SwitchPort, Trunk, VethCable
 from ns_emu.network.builders import HostBuilder, NodeBuilder, SwitchBuilder
 from ns_emu.network.defaults import default_factories, insert_after
 from ns_emu.network.factories import CableFactory
@@ -171,3 +171,10 @@ def test_edge_keys():
     n = dry_network(topology(["a-b", "a-b"], multi=True))
     assert set(n.cables) == {("a", "b", 0), ("a", "b", 1)}
     assert Edge("a", "b", 1).other("a") == "b"
+
+
+def test_hosts_are_hosts_named_by_their_label():
+    n = dry_network(topology(["a-s0", "b-s0"], ["s0"]))
+    assert all(isinstance(host, Host) for host in n.hosts.values())
+    assert [str(host) for host in n.hosts.values()] == ["a", "b"]
+    assert not isinstance(n.switches["s0"].ns, Host)
