@@ -313,7 +313,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
             cfg["otel"] = True
 
     # import lazily to delay privilege checks of NeST after potential unshare
-    from kira_emu.emulation.shell.debug_shell import DebugShell  # noqa: PLC0415
+    from kira_emu.emulation.shell.kira_shell import KiraShell  # noqa: PLC0415
     from kira_emu.emulation.test import KIRATest  # noqa: PLC0415
 
     # Create and run the test
@@ -331,7 +331,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         kellyd_binary=args.kellyd,
         key_routing=not args.no_key_routing,
     )
-    shell = DebugShell(
+    shell = KiraShell(
         test, unshared=unshared, post_process_log_files=args.log_processing
     )
     shell.quiet = args.quiet

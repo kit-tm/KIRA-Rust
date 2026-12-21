@@ -1,6 +1,6 @@
 import networkx as nx
 import pytest
-from kira_emu.emulation.shell.debug_shell import DebugShell
+from kira_emu.emulation.shell.kira_shell import KiraShell
 from stubs import StubTest, carrier, node_config
 
 
@@ -20,11 +20,11 @@ def test() -> StubTest:
 
 
 @pytest.fixture
-def shell(test: StubTest) -> DebugShell:
-    return DebugShell(test)  # pyright: ignore[reportArgumentType]
+def shell(test: StubTest) -> KiraShell:
+    return KiraShell(test)  # pyright: ignore[reportArgumentType]
 
 
-def run(shell: DebugShell, capsys: pytest.CaptureFixture[str], line: str) -> list[str]:
+def run(shell: KiraShell, capsys: pytest.CaptureFixture[str], line: str) -> list[str]:
     shell.failure = False
     shell.onecmd(line)
     return [li.strip() for li in capsys.readouterr().out.splitlines()]
