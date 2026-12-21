@@ -187,7 +187,7 @@ The loopback interface must be up so that `::1` exists.
 
 `kiratest` and the integration tests start `kira-dns` next to `kira-dht` on every node
 (`--dns-binary`, `--no-dns`), with the node's name from the topology. The tests register
-names with `KIRANode.register_name` and `deregister_name`, which send DNS UPDATEs.
+names with `node.dns.register` and `node.dns.deregister`, which send DNS UPDATEs.
 
 ## Limitations
 
