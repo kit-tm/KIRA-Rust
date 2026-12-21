@@ -473,10 +473,7 @@ const HOLDERS: [u128; 4] = [1, 2, 3, 4];
 /// The nodes that keep `key` durably: its root, and those of the root's k closest contacts
 /// to the key that are replicas by their own view.
 ///
-/// The root replicates to its k closest contacts to the key (Section 11), but a node is a
-/// replica only if the closest node to the key is among its own k closest contacts
-/// (Section 2). In [eight], 4 is among the root's but drains what it receives, and 8 is a
-/// replica by its own view but receives nothing.
+/// A node decides itself whether it is a replica (Section 5.4), so the two may differ.
 fn replicas(sim: &Sim, key: u128) -> Vec<u128> {
     let key = NodeId::from(key);
     let (root, dht) = sim
@@ -692,15 +689,11 @@ fn new_root_behind_a_replica_keeps_every_element() {
     model.check_reads(&mut sim, [2, 3, 4, 5, 6, 7, 8]);
 }
 
-/// k = 3 replicas tolerate two crashes long after the replication: here the root and the
-/// only replica that kept the entry.
+/// k = 3 replicas tolerate two crashes long after the replication.
 ///
-/// The root replicates to its k closest contacts to the key, 3, 4 and 5 (Section 11), but
-/// 4 and 5 are no replicas by their own view: the root isn't among their 3 closest
-/// contacts (Section 2). They drain what they receive back to the root and delete it, so
-/// the root and 3 hold the only copies.
+/// The root replicates to 3, 4 and 5. It is not among the 3 closest contacts of 4 and 5,
+/// which have to keep their copies nevertheless (Section 5.4).
 #[test]
-#[ignore = "Sections 2 and 11 disagree on the replicas: copies get dropped"]
 fn crashes_after_replication_lose_nothing() {
     let mut sim = Sim::new();
     let config = config3();
@@ -1052,15 +1045,8 @@ fn churn_run(seed: u64, loss: f64) {
                 heal(&mut sim);
                 sim.advance(config.restore_interval * 2);
                 model.check_safety(&sim, all());
-                // never one of the last two durable copies: see
-                // `crashes_after_replication_lose_nothing`
-                let durable = replicas(&sim, KEY);
-                let candidates: Vec<u128> = alive
-                    .iter()
-                    .copied()
-                    .filter(|id| *id != owner)
-                    .filter(|id| durable.len() > 2 || !durable.contains(id))
-                    .collect();
+                let candidates: Vec<u128> =
+                    alive.iter().copied().filter(|id| *id != owner).collect();
                 let id = candidates[rng.random_range(0..candidates.len())];
                 crash(&mut sim, id);
                 inject(&mut sim, chaos, seed + step as u64);

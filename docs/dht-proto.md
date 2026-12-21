@@ -98,9 +98,13 @@ Root
 : The root of a key, from a node's view: the node itself if no valid contact is closer to the key.
 
 Replica
-: A node is a replica of a key if the closest node to the key it knows is the node itself or one of
-  its *k* closest contacts. The root is a replica. *k* is the redundancy factor
+: A node is a replica of a key if it is the root, or if the closest node to the key it knows is in
+  its neighborhood and at most *k* of its valid contacts are closer to the key than itself
+  ([Section 5.4](#54-replica-decision)). *k* is the redundancy factor
   ([Section 18](#18-parameters)).
+
+Neighborhood
+: The `bucket_size` closest contacts of a node to its own NodeID.
 
 Authoritative sender
 : From a receiver's view, the sender of a message is authoritative for a key if neither the receiver
@@ -249,7 +253,7 @@ other nodes confirmed:
 | State | Derived or stored | Condition |
 |---|---|---|
 | ROOT | derived | No valid contact is closer to the key. |
-| REPLICA | derived | Not ROOT; the closest contact to the key is among the node's *k* closest contacts. |
+| REPLICA | derived | Not ROOT; the closest contact to the key is in the node's neighborhood, and at most *k* contacts are closer to the key than the node ([Section 5.4](#54-replica-decision)). |
 | DRAINING | stored, with its target | Neither ROOT nor REPLICA; the handover is not confirmed yet. |
 | DISLODGED | stored | Neither ROOT nor REPLICA; the closest contact confirmed that it holds the entry. |
 
@@ -295,6 +299,58 @@ Without a connection to kirad, the view is empty: the node is root of every key 
 operations, and takes part in no replication.
 
 The view also yields the **churn level** ([Section 12.6](#126-churn-delay)).
+
+## 5.4 Replica Decision
+
+No message tells a node that it is a replica: it decides on its own overlay view. The decision has
+to agree with the root, which replicates to its *k* closest contacts to the key
+([Section 11](#11-replication-by-the-root)): a node that receives an entry without considering
+itself a replica hands it over and deletes it ([Section 13](#13-draining-and-handover)), so a wrong
+decision costs a copy. A node is a replica of a key if it is the root, or if both hold:
+
+1. **Neighborhood:** the closest contact to the key is among its `bucket_size` closest contacts:
+   `closest(key, 1) ∈ closest(own NodeID, bucket_size)`.
+2. **Rank:** at most *k* of its valid contacts are closer to the key than itself.
+
+Neither condition suffices alone, as each makes up for what the other can't tell.
+
+**Why the rank.** It is the root's own criterion, seen from the other side: exactly the *k* closest
+nodes to the key besides the root have at most *k* nodes closer to it, the root included. The
+neighborhood doesn't tell this: that the root is close to a node doesn't mean that the node is among
+the closest ones to the key. Without the rank, nodes near the key that no root replicates to would
+keep entries as well, and answer `Fetch`es from copies that nothing but re-replication updates.
+
+**Why the neighborhood.** The rank counts the contacts a node *knows*, so it is reliable only where
+the node knows all nodes, or at least more than *k* closer ones. kirad splits only the bucket that
+covers a node's own NodeID. All nodes of a distant part of the ID space share one bucket. A full one
+suffices to tell, but it holds fewer than `bucket_size` contacts while the node hasn't discovered them. A distant node
+that knows at most *k* nodes there would count itself among the closest ones, however many there
+are: the less it knows, the more often it would claim to be a replica, and keep and serve entries
+instead of handing them over. Close to its own NodeID, buckets split and kirad knows the nodes well.
+So a node only counts there and is no replica of any other key.
+
+**Why `bucket_size` contacts.** The neighborhood has to be larger than *k*. Distances are symmetric,
+but being among the closest contacts isn't: with *k* = 10, let 6 nodes including the root share the
+key's side of a split of the ID space, and 15 nodes be on the other side. The root replicates to 5
+of those 15, each of which has 14 contacts closer to itself than the root. A neighborhood of *k*
+contacts excludes the root there, and only 6 of the 11 copies remain. It must not be much larger
+than what a node knows well either, as then the rank misleads again: `bucket_size` is what the
+bucket of the node's own NodeID holds.
+
+In simulated networks of 20 to 2000 nodes with random NodeIDs, `bucket_size` 20 and *k* = 10, the
+nodes keep 11 copies of almost every entry; the neighborhood alone, with *k* contacts, keeps 9.4 on
+average and for some entries only the root's. If a node knows its 20 closest nodes but only 3 nodes
+per distant bucket, the rank alone makes up to about 160 distant nodes per key claim to be replicas, both
+conditions together none.
+
+Limits:
+
+* A node that doesn't know its neighborhood yet, e.g. at start-up, may consider itself a replica
+  wrongly. It stops as soon as it knows more than *k* closer contacts, and drains its entries.
+* If more than `bucket_size` nodes are on the other side of a split and few on the root's, a
+  replica may still be excluded ([Section 20](#20-open-issues)).
+* `bucket_size` has to match kirad's: a larger one extends the neighborhood to nodes that kirad
+  doesn't know.
 
 # 6. Application Interface
 
@@ -597,7 +653,7 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
 5. A receiver of a one-way `Sync` from a sender that isn't authoritative, carrying units of the same
    owner in older revisions than the receiver holds, sends a one-way digest `Sync` of its units back:
    the sender pulls them. This repairs holders that no replication reaches, e.g. a replica by its
-   own view that isn't among the root's *k* closest contacts ([Section 20](#20-open-issues)).
+   own view that isn't among the root's *k* closest contacts ([Section 5.4](#54-replica-decision)).
 
 A receiver that already holds every unit in that revision pulls nothing and forwards nothing,
 which ends every chain of syncs.
@@ -881,7 +937,7 @@ Parameters MAY differ between nodes.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `bucket_size` | 20 | kirad's bucket size. |
+| `bucket_size` | 20 | kirad's bucket size, which it MUST match; the size of the neighborhood ([Section 5.4](#54-replica-decision)). |
 | *k* (`redundancy`) | `max(3, bucket_size / 2)` | Replicas per entry, excluding the root. |
 | `default_lifetime` | 4 h | Lifetime of a put that requests none. |
 | `max_lifetime` | 7 d | Largest lifetime the root grants. |
@@ -912,17 +968,10 @@ acknowledgements. A `Stat` never reveals the token, only whether the requester o
   distance to the root.
 * Publish and subscribe to keys.
 * Key-based routing of `Fetch` by KeyIP: it skips the per-hop lookup and the caching above.
-* The replicas of the root and those of a node's own view differ. The root replicates to its *k*
-  closest contacts to the key ([Section 11](#11-replication-by-the-root)), but a node is a replica
-  if the closest node to the key is among its own *k* closest contacts ([Section 2](#2-terminology)).
-  A node of the first kind that isn't of the second drains what it receives back to the root and
-  deletes it, every re-replication round, so fewer than *k* + 1 nodes may keep an entry and a few
-  crashes long after the replication can lose it. A node of the second kind that isn't of the first
-  receives no replication; the sync back of Section 12.1 keeps its copy current. With random
-  NodeIDs, full views and *k* = 10, 6 to 16 % of the root's replicas drop the entries they receive,
-  leaving as few as 2 copies of some keys. Counting the replicas by rank, at most *k* contacts closer
-  to the key than the node as seeding does ([Section 12.2](#122-seeding)), agrees with the root,
-  but trusts a node's view of the key's neighborhood instead of its own.
+* A root can still have replicas that don't consider themselves such: if few nodes are on its side
+  of a split of the ID space and more than `bucket_size` on the other, the root is beyond the
+  neighborhood of its replicas there ([Section 5.4](#54-replica-decision)). A larger neighborhood
+  avoids that, but only if nodes know it well.
 
 # Appendix A. Correspondence to the Requirements Draft
 

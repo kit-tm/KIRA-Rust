@@ -479,7 +479,7 @@ impl Dht {
         let appeared = match event {
             KiraEvent::Connected(node) => {
                 tracing::info!(node_id = %node.id, "Joined the overlay");
-                self.overlay = Overlay::new(node);
+                self.overlay = Overlay::new(node, self.config.bucket_size);
                 None
             }
             KiraEvent::Disconnected => {

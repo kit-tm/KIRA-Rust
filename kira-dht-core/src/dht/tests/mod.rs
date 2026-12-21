@@ -667,6 +667,8 @@ impl Sim {
 fn failed_handover_from_128(sim: &mut Sim) {
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         // no re-replication rounds within the test
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
@@ -838,8 +840,8 @@ fn entries_stored_while_disconnected_reach_the_root() {
     sim.knows(9, &[1, 2, 3, 4, 5, 6]);
     sim.wait_churn_delay();
     assert_eq!(sim.values(5, KEY), Ok(vec![b"a".to_vec()]));
-    // 1 is among the 3 closest contacts of 9 (1, 3 and 2), so 9 is a replica
-    assert_eq!(sim.dump(9)[0].role, api::Role::Replica);
+    // 6 nodes are closer to the key, so 9 isn't a replica and handed the entry over
+    assert_eq!(sim.dump(9)[0].role, api::Role::Dislodged);
 }
 
 /// The cores are deterministic: the same inputs at the same times give the same
@@ -1285,7 +1287,8 @@ fn large_seedings_are_sent_in_chunks() {
     // one acknowledgement per chunk and no Pull; as root, 1 replicates the received pairs
     // once by a digest at its other replicas 3 and 4, which hold them already
     sim.advance(Duration::from_secs(10));
-    assert_eq!(sim.sent_by(1), 4 + 2);
+    // 5 isn't a replica anymore and hands the entry over: one more acknowledgement
+    assert_eq!(sim.sent_by(1), 4 + 2 + 1);
     assert_eq!(sim.sent_by(3) + sim.sent_by(4), sent_by_others);
 }
 
@@ -1766,6 +1769,8 @@ fn received_entries_of_no_replica_drain_to_the_root() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
@@ -1813,6 +1818,8 @@ fn draining_entries_are_kept_until_confirmed() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(20),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
@@ -1895,6 +1902,8 @@ fn only_the_latest_handover_confirms() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
@@ -1926,6 +1935,8 @@ fn handover_of_a_former_root_carries_the_values() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
@@ -1959,6 +1970,8 @@ fn dislodged_entries_drain_back_to_replica() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
@@ -2000,6 +2013,8 @@ fn dislodged_entries_drain_again_on_newer_values() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(3600),
         ..Config::default()
@@ -2036,6 +2051,8 @@ fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
     let mut sim = Sim::new();
     let config = Config {
         redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
@@ -2064,7 +2081,12 @@ fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
 #[test]
 fn dislodged_entries_answer_no_fetches() {
     let mut sim = Sim::new();
-    let config = config3();
+    let config = Config {
+        redundancy: 3,
+        // the root is beyond the neighborhood of the draining node
+        bucket_size: 1,
+        ..Config::default()
+    };
     sim.mesh(&[1, 2, 3, 129, 130, 131], &config);
     sim.put(3, KEY, EntryType::Single, None, b"net").unwrap();
 

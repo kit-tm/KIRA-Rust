@@ -83,14 +83,18 @@ pub struct Overlay {
     /// [`None`] while not connected to kirad.
     local: Option<Node>,
     contacts: BTreeMap<NodeId, Contact>,
+    /// How many of its closest contacts form this node's neighborhood, which it knows well.
+    neighborhood: usize,
 }
 
 impl Overlay {
-    /// The view of `local` without contacts.
-    pub fn new(local: Node) -> Self {
+    /// The view of `local` without contacts, whose neighborhood are its `neighborhood`
+    /// closest contacts.
+    pub fn new(local: Node, neighborhood: usize) -> Self {
         Self {
             local: Some(local),
             contacts: BTreeMap::new(),
+            neighborhood,
         }
     }
 
@@ -177,21 +181,16 @@ impl Overlay {
 
     /// Whether this node is a replica of `key`.
     ///
-    /// The closest node to `key` is this node or one of its `k` closest contacts:
-    /// ```text
-    /// closest(key, 1).get(0, default=local) ∈ closest(local, k) ∪ { local }
-    /// ```
-    ///
-    /// The root is always a replica.
+    /// The root is; any other node if the closest contact to `key` is in its neighborhood
+    /// and at most `k` contacts are closer to `key` than itself (docs/dht-proto.md, Section
+    /// 5.4). The count agrees with the root's choice of replicas, but is reliable only in
+    /// the neighborhood: of the nodes close to a distant key, this node may know too few.
     pub fn is_replica(&self, key: &NodeId, k: usize) -> bool {
-        match self.next_hop(key) {
-            None => true,
-            // a next hop requires a local node
-            Some(closest) => self
-                .local
-                .as_ref()
-                .is_some_and(|local| self.closer_than(&local.id, &closest.id) < k),
-        }
+        let (Some(local), Some(closest)) = (&self.local, self.next_hop(key)) else {
+            return true;
+        };
+        self.closer_than(&local.id, &closest.id) < self.neighborhood
+            && self.closer_than(key, &local.id) <= k
     }
 
     /// The `k` closest contacts to `key`, closest first: the nodes a replica syncs an
@@ -234,7 +233,7 @@ mod tests {
     }
 
     fn overlay(local: u128, contacts: &[u128]) -> Overlay {
-        let mut overlay = Overlay::new(node(local));
+        let mut overlay = Overlay::new(node(local), 3);
         for id in contacts {
             overlay.apply(ContactEvent::Valid(contact(*id)));
         }
@@ -243,7 +242,7 @@ mod tests {
 
     #[test]
     fn follows_contact_events() {
-        let mut overlay = Overlay::new(node(0b1000));
+        let mut overlay = Overlay::new(node(0b1000), 3);
         assert!(overlay.contacts.is_empty());
         assert!(overlay.apply(ContactEvent::Valid(contact(1))).is_some());
         // already known
@@ -307,24 +306,19 @@ mod tests {
     fn replicas_and_authority() {
         let overlay = overlay(0b1000, &[0b0001, 0b0011, 0b1100, 0b1101]);
         let key = NodeId::from(0b0000);
-        // the closest node to the key is 0001; distances to the local node:
-        // 1100 (0100) < 1101 (0101) < 0001 (1001) < 0011 (1011)
-        assert!(!overlay.is_replica(&key, 2));
-        assert!(overlay.other_replicas(&key, 2).is_empty());
-        assert!(overlay.is_replica(&key, 3));
-        assert_eq!(
-            ids(overlay.other_replicas(&key, 3)),
-            vec![0b0001, 0b0011, 0b1100]
-        );
+        // the closest node to the key, 0001, is in the neighborhood of 3 contacts; distances
+        // to the local node: 1100 (0100) < 1101 (0101) < 0001 (1001) < 0011 (1011)
+        // 0001 and 0011 are closer to the key than the local node
+        assert!(!overlay.is_replica(&key, 1));
+        assert!(overlay.other_replicas(&key, 1).is_empty());
+        assert!(overlay.is_replica(&key, 2));
+        assert_eq!(ids(overlay.other_replicas(&key, 2)), vec![0b0001, 0b0011]);
 
-        // not decided by the number of contacts closer to the key than the local node:
-        // only 0001 and 0011 are closer to 0010, but its closest node 0011 isn't among the
-        // 3 closest contacts of the local node
+        // the closest node to the key, 0011, is beyond the neighborhood: this node may not
+        // know all nodes there, so the number of closer contacts doesn't make it a replica
         let key = NodeId::from(0b0010);
         assert_eq!(overlay.closer_than(&key, &NodeId::from(0b1000)), 2);
-        assert_eq!(ids(overlay.closest(&key, 1)), vec![0b0011]);
-        assert!(!overlay.is_replica(&key, 3));
-        assert!(overlay.is_replica(&key, 4));
+        assert!(!overlay.is_replica(&key, 4));
 
         // the root is a replica, even if its closest contact isn't among its k closest:
         // 1101 is the closest contact to 1001, but 1100 is closer to the local node
@@ -334,7 +328,7 @@ mod tests {
         assert_eq!(ids(overlay.closest(&NodeId::from(0b1000), 1)), vec![0b1100]);
         assert!(overlay.is_replica(&key, 1));
         // without contacts, this node is the root of every key
-        assert!(Overlay::new(node(0b1000)).is_replica(&key, 1));
+        assert!(Overlay::new(node(0b1000), 3).is_replica(&key, 1));
 
         // the closest contact is authoritative, the others aren't
         let key = NodeId::from(0b0000);

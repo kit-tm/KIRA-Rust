@@ -64,7 +64,8 @@ struct Args {
     #[arg(long, env = "KIRA_DHT_SECRET_FILE")]
     secret_file: Option<PathBuf>,
 
-    /// Bucket size of kirad.
+    /// Bucket size of kirad, which it has to match: a node decides by its this many closest
+    /// contacts whether it is a replica.
     #[arg(long, env = "KIRA_DHT_BUCKET_SIZE", default_value_t = Config::default().bucket_size)]
     bucket_size: usize,
 
