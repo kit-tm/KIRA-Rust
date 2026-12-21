@@ -15,6 +15,18 @@ spec:
       type: string
       default: ""
       description: "Override the Rust version of the CI image (empty: use ARG RUST_VERSION from docker/Dockerfile.ci)"
+    uv_version:
+      type: string
+      default: "0.14.0"
+      description: "uv version of the Python jobs"
+    python_version:
+      type: string
+      default: "3.13" # keep in sync with tests/kira-test/.python-version
+      description: "Python version (major.minor) of the Python jobs"
+    python_image:
+      type: string
+      default: "ghcr.io/astral-sh/uv:${UV_IMAGE_VERSION}-python${UV_PYTHON}-alpine"
+      description: "Override the image of the Python jobs (needs uv and Python python_version; ignores uv_version)"
 
 ---
 
@@ -85,6 +97,12 @@ include:
         - rust
         - sccache
 
+  - local: '.gitlab-ci/python.yml'
+    inputs:
+      uv_version: $[[ inputs.uv_version ]]
+      python_version: $[[ inputs.python_version ]]
+      python_image: $[[ inputs.python_image ]]
+
 stages:
   - debug         # pipeline debug jobs
   - lint          # fast lints
@@ -106,6 +124,8 @@ no-checks:
 
   rules:
     - changes: !reference [.rust_paths]
+      when: never
+    - changes: !reference [.python_paths]
       when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       when: always

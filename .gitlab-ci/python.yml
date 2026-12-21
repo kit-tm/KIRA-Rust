@@ -1,0 +1,68 @@
+spec:
+  inputs:
+    uv_version:
+      type: string
+      description: "Version of uv, available to python_image as ${UV_IMAGE_VERSION}"
+    python_version:
+      type: string
+      description: "Python version (major.minor) used instead of tests/kira-test/.python-version, available to python_image as ${UV_PYTHON}"
+    python_image:
+      type: string
+      description: "Image with uv and Python python_version"
+
+---
+
+# topologies are read by the unit tests
+.python_paths: &python_paths
+  - "tests/kira-test/**/*.py"
+  - "tests/kira-test/**/pyproject.toml"
+  - "tests/kira-test/uv.lock"
+  - "tests/kira-test/.python-version"
+  - "tests/topos/**/*"
+  - ".pytest.toml"
+  - ".gitlab-ci/python.yml"
+
+.python-defaults:
+  image: $[[ inputs.python_image ]]
+  interruptible: true
+  needs: [] # independent of the Rust jobs
+  variables:
+    UV_PROJECT: tests/kira-test
+    UV_IMAGE_VERSION: "$[[ inputs.uv_version ]]"
+    UV_PYTHON: "$[[ inputs.python_version ]]" # overrides .python-version
+    UV_PYTHON_DOWNLOADS: never # only use the Python of the image
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *python_paths
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+### Lint (keep in sync with the Python hooks of .pre-commit-config.yaml) ###
+
+uv lock:
+  stage: lint
+  extends: .python-defaults
+  script:
+    - uv lock --check
+
+ruff check:
+  stage: lint
+  extends: .python-defaults
+  script:
+    # --only-dev: ruff doesn't need the dependencies of kira-test
+    - uv run --locked --only-dev ruff check tests/kira-test
+
+ruff format:
+  stage: lint
+  extends: .python-defaults
+  script:
+    - uv run --locked --only-dev ruff format --check --diff tests/kira-test
+
+### Test ###
+
+# The integration tests need network namespaces and kirad binaries
+python unit tests:
+  stage: test
+  extends: .python-defaults
+  script:
+    - uv run --locked pytest tests/kira-test/packages/*/tests/unit
