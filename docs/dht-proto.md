@@ -460,7 +460,8 @@ A `Publish` is only answered by the root.
 
 **Retries.** A request without a response is sent again under a new nonce right away, waiting twice
 as long as the attempt before: attempt *i* (from 0) waits `first_wait × 2^i`, jittered by ±50 %,
-and the request fails after `retries` retries. Requests are retried by one of two policies, as they
+and the request fails after `retries` retries. A repeated `Sync` carries the lifetimes remaining when
+it is repeated: those of the first attempt would extend them by the waits (G2). Requests are retried by one of two policies, as they
 travel differently:
 
 * **Key-routed** (`key_routed_retry`): `Publish` and `Fetch` of the origin, refreshes included. They
@@ -497,17 +498,31 @@ granted lifetime; a refresh fails with `NotFound`.
   element removes the element and keeps the unit; the unit becomes a tombstone when its last element
   is removed. A delete of an element of an Array that doesn't exist fails with `NotFound`.
 * A **refresh** sets the deadline from the granted lifetime and touches nothing else, also of a
-  tombstone.
+  tombstone. A refresh that selects an element of an Array fails with `NotFound` if the Array
+  lacks the element: the data owner writes it again ([Section 10.4](#104-keep-alive)).
 
 The root grants `min(requested, max_lifetime)`.
 An accepted write or delete is replicated ([Section 11](#11-replication-by-the-root)).
+
+**Missing base.** A write or delete of an Array element changes the whole Array from the revision
+before. The root accepts the revisions of one owner one after another
+([Section 10.2](#102-revisions)), so a root that holds an older revision of the owner's Array than the
+one before, or none while the revision is above 1, missed revisions: e.g. a new root that wasn't
+seeded yet, or a replica that became root after missing a `Replicate`. Applying the element would
+create the root's revision without the elements it missed, which its replicas then take as
+authoritative. So the root MUST defer the `Publish` instead: it pulls the entry from its *k* closest
+contacts to the key, each `Pull` retried once, and applies the `Publish` once it holds the revision
+before, or once all pulls are done: then the base is gone, e.g. expired, and the element starts the
+Array anew. A repeated `Publish` of the origin replaces the deferred one, and later publications of
+the key wait behind it.
 
 ## 10.2 Revisions
 
 The data owner keeps the last revision of each key it owns. An update carries the last revision plus
 one; a refresh carries the last revision. If it doesn't know the revision, e.g. after a restart, it
 MUST learn it with a `Fetch` (Stat) first. If the root answers `Outdated`, the data owner MAY retry
-once with the stored revision plus one.
+once with the stored revision plus one, a refresh with the stored revision: the data owner missed
+the response to an update the root accepted, as the root checks the token first.
 
 Revisions never wrap: a data owner whose last revision is `u64::MAX` answers an update with
 `Conflict` without sending it, and recovers by letting the entry expire.
@@ -521,7 +536,9 @@ own ([Section 14](#14-merging)).
 ## 10.4 Keep Alive
 
 For a kept-alive element, value or tombstone, the data owner sends a refresh every
-`keepalive_interval` (jittered), and never later than half the granted lifetime. If the root answers
+`keepalive_interval` (jittered), and never later than half the granted lifetime. The refresh of a
+kept-alive Array element selects the element, so that the root tells whether it lost it; that of a
+deleted Array element refreshes the whole Array. If the root answers
 `NotFound`, the data owner writes the value, or deletes the element, again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
 Other failures are retried after the longest wait of the key-routed policy, jittered by ±50 %.
 
@@ -545,7 +562,14 @@ The root answers the origin and replicates at once, also while its contacts chur
 
 A receiver applies a `Replicate` from an authoritative sender as is, including token and lifetime;
 otherwise, e.g. while the overlay views differ, it merges it like a `Sync` with values
-([Section 14](#14-merging)): a non-root never extends a lifetime.
+([Section 14](#14-merging)): a non-root never extends a lifetime. Two exceptions:
+
+* A `Replicate` of an older revision than the receiver holds of the same owner arrived late, after
+  a newer one, and is ignored.
+* A `Replicate` of an Array element is the change from the revision before. The receiver applies it
+  only to that revision of the owner's Array; on another one it would hold the root's revision with
+  other elements, which no digest reveals, as the revisions are equal. Lacking the revision before,
+  it pulls the Array from the root instead ([Section 12.1](#121-the-sync-exchange)).
 
 Replication counts as a sync of the entry: it suppresses re-replication ([Section 12.4](#124-re-replication)).
 
@@ -570,6 +594,10 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
    the sender retries. A `Pulled` without any of the needed units, or `NotFound`, is a failed pull.
 4. A receiver that obtained values of an acknowledged `Sync`, with values or by pulling, forwards
    them ([Section 12.3](#123-forwarding)).
+5. A receiver of a one-way `Sync` from a sender that isn't authoritative, carrying units of the same
+   owner in older revisions than the receiver holds, sends a one-way digest `Sync` of its units back:
+   the sender pulls them. This repairs holders that no replication reaches, e.g. a replica by its
+   own view that isn't among the root's *k* closest contacts ([Section 20](#20-open-issues)).
 
 A receiver that already holds every unit in that revision pulls nothing and forwards nothing,
 which ends every chain of syncs.
@@ -766,6 +794,7 @@ Delayed reactive tasks wait for a timer, but are triggered by an event.
 | Task | Kind | Trigger | Runs at | Section |
 |---|---|---|---|---|
 | Answer or forward `Publish` / `Fetch` | reactive | message | every hop | [9](#9-routing-of-requests), [10.1](#101-acceptance-at-the-root) |
+| Pull the base of a deferred `Publish` | reactive | element of an Array without the revision before | root | [10.1](#101-acceptance-at-the-root) |
 | Replication | reactive | accepted publication | root | [11](#11-replication-by-the-root) |
 | Merge, pull, acknowledge | reactive | `Replicate`, `Sync`, `Pulled` | any holder | [12.1](#121-the-sync-exchange), [14](#14-merging) |
 | Seeding | reactive, delayed by churn | contact appears | root | [12.2](#122-seeding) |
@@ -883,6 +912,17 @@ acknowledgements. A `Stat` never reveals the token, only whether the requester o
   distance to the root.
 * Publish and subscribe to keys.
 * Key-based routing of `Fetch` by KeyIP: it skips the per-hop lookup and the caching above.
+* The replicas of the root and those of a node's own view differ. The root replicates to its *k*
+  closest contacts to the key ([Section 11](#11-replication-by-the-root)), but a node is a replica
+  if the closest node to the key is among its own *k* closest contacts ([Section 2](#2-terminology)).
+  A node of the first kind that isn't of the second drains what it receives back to the root and
+  deletes it, every re-replication round, so fewer than *k* + 1 nodes may keep an entry and a few
+  crashes long after the replication can lose it. A node of the second kind that isn't of the first
+  receives no replication; the sync back of Section 12.1 keeps its copy current. With random
+  NodeIDs, full views and *k* = 10, 6 to 16 % of the root's replicas drop the entries they receive,
+  leaving as few as 2 copies of some keys. Counting the replicas by rank, at most *k* contacts closer
+  to the key than the node as seeding does ([Section 12.2](#122-seeding)), agrees with the root,
+  but trusts a node's view of the key's neighborhood instead of its own.
 
 # Appendix A. Correspondence to the Requirements Draft
 

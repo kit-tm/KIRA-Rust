@@ -158,7 +158,8 @@ enum Flow {
 /// Writes and deletes use the next revision: if this node doesn't know the
 /// last one, e.g. after a restart, it learns it with a Stat first. A root holding a
 /// newer revision with this node's token (`Outdated`) means this node forgot it, so
-/// the request is repeated once with a revision above the root's.
+/// the request is repeated once with a revision above the root's, a refresh with the
+/// root's.
 #[derive(Debug)]
 struct Publishing {
     entry_type: EntryType,
@@ -269,6 +270,14 @@ impl Dht {
                         Err(e) => Err(e.into()),
                     }
                 }
+                Routed::Defer(request) => {
+                    // waits like for a response: the deferral may resume it right away
+                    let queue = self.operations.0.get_mut(&key).expect("running");
+                    assert!(queue.running.is_none(), "no pending request of key");
+                    queue.running = Some(op);
+                    self.defer(request, None);
+                    return true;
+                }
             };
             flow = self.resume(key, &mut op, result);
         }
@@ -374,9 +383,11 @@ impl Dht {
                     // deleted or overwritten meanwhile
                     return None;
                 };
-                // Single and Array entries share one lifetime
+                // Single and Array entries share one lifetime, but the root tells whether
+                // it lost an element of an Array; a deleted element isn't held
                 let unit = match kept.entry_type {
                     EntryType::Dictionary => selector.clone(),
+                    EntryType::Array if kept.value.is_some() => selector.clone(),
                     EntryType::Single | EntryType::Array => None,
                 };
                 let (store, step) = self.publish_owned(
@@ -637,11 +648,16 @@ impl Dht {
                     self.owned.revisions.insert(key, revision);
                     PublishStep::Done(Ok(response))
                 }
-                Ok(Response::Error(RpcError::Outdated { revision: stored }))
-                    if !resynced && store.mode != PublishMode::Refresh =>
-                {
+                // the token is checked first: the root holds a newer revision of this node,
+                // whose response it missed
+                Ok(Response::Error(RpcError::Outdated { revision: stored })) if !resynced => {
                     tracing::debug!(%key, revision, stored, "Resyncing the revision");
-                    let Some(revision) = stored.checked_add(1) else {
+                    let next = if store.mode == PublishMode::Refresh {
+                        Some(stored)
+                    } else {
+                        stored.checked_add(1)
+                    };
+                    let Some(revision) = next else {
                         return PublishStep::Done(Err(Error::Conflict));
                     };
                     store.phase = PublishPhase::Storing {

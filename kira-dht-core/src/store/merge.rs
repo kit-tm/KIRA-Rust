@@ -20,9 +20,11 @@ enum Merged {
     Taken,
     /// Holds the revision already; only the lifetime may have changed.
     Current,
-    /// Kept the own unit: another owner's or an older one from a peer, or one that
-    /// expired or doesn't fit.
+    /// Kept the own unit: another owner's from a peer, or one that expired or doesn't
+    /// fit.
     Rejected,
+    /// Kept the own unit, a newer revision of the same owner than a peer sent.
+    Outdated,
     /// Would take the unit of a digest, but lacks its value.
     NeedsValue,
 }
@@ -34,6 +36,9 @@ pub struct MergeOutcome {
     pub needed: Option<Units>,
     /// The units this node took with their values: newer than what it held.
     pub taken: Option<Units>,
+    /// The units of which a peer sent an older revision of the same owner than this node
+    /// holds.
+    pub outdated: Option<Units>,
 }
 
 /// Merges a `received` unit from `sender` into `unit`.
@@ -73,7 +78,11 @@ fn merge<V>(
         }
         let newer = same_owner && meta.revision > current.meta.revision;
         if sender == Sender::Peer && !newer {
-            return Merged::Rejected;
+            return if same_owner {
+                Merged::Outdated
+            } else {
+                Merged::Rejected
+            };
         }
     }
     match received.content {
@@ -120,7 +129,7 @@ impl Store {
             self.entries.insert(key, current);
             return MergeOutcome {
                 needed: (sender == Sender::Authoritative).then(|| received.units()),
-                taken: None,
+                ..MergeOutcome::default()
             };
         }
 
@@ -136,6 +145,7 @@ impl Store {
                 let outcome = MergeOutcome {
                     needed: whole(merged, Merged::NeedsValue),
                     taken: whole(merged, Merged::Taken),
+                    outdated: whole(merged, Merged::Outdated),
                 };
                 (unit.map(StoredEntry::Single), outcome)
             }
@@ -149,6 +159,7 @@ impl Store {
                 let outcome = MergeOutcome {
                     needed: whole(merged, Merged::NeedsValue),
                     taken: whole(merged, Merged::Taken),
+                    outdated: whole(merged, Merged::Outdated),
                 };
                 (unit.map(StoredEntry::Array), outcome)
             }
@@ -158,7 +169,8 @@ impl Store {
                     _ => BTreeMap::new(),
                 };
                 let fits = |value: &Vec<u8>| value.len() <= max_value_size;
-                let (mut needed, mut taken) = (BTreeSet::new(), BTreeSet::new());
+                let (mut needed, mut taken, mut outdated) =
+                    (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
                 for (id, received) in received {
                     let mut unit = pairs.remove(&id);
                     match merge(&mut unit, received, sender, now, &fits) {
@@ -167,6 +179,9 @@ impl Store {
                         }
                         Merged::Taken => {
                             taken.insert(id.clone());
+                        }
+                        Merged::Outdated => {
+                            outdated.insert(id.clone());
                         }
                         Merged::Current | Merged::Rejected => {}
                     }
@@ -178,6 +193,7 @@ impl Store {
                 let outcome = MergeOutcome {
                     needed: some(needed),
                     taken: some(taken),
+                    outdated: some(outdated),
                 };
                 (
                     (!pairs.is_empty()).then_some(StoredEntry::Dictionary(pairs)),
@@ -192,34 +208,67 @@ impl Store {
     }
 
     /// Merges a Replicate of `request` from `sender` (Section 11): returns the units this
-    /// node took with their values.
+    /// node took with their values, and those it needs from the root.
     ///
     /// A Refresh is replicated as a digest sync instead, so it is never taken. An Array
     /// element is only part of its unit: it is taken from an authoritative sender only,
-    /// and syncs bring the rest of the Array.
+    /// and syncs bring the rest of the Array. A Replicate older than the unit this node
+    /// holds of the same owner arrived late, after a newer one, and is ignored.
     pub fn replicate(
         &mut self,
         request: &Publication,
         sender: Sender,
         now: Instant,
-    ) -> Option<Units> {
+    ) -> MergeOutcome {
         if let (Target::Index(index), Sender::Authoritative) = (&request.target, sender) {
-            return self
-                .replicate_element(request, *index, now)
-                .then_some(Units::All);
+            return self.replicate_element(request, *index, now);
         }
-        let entry = self.replicated_entry(request, now)?;
-        self.merge(request.key, entry, sender, now).taken
+        let Some(entry) = self.replicated_entry(request, now) else {
+            return MergeOutcome::default();
+        };
+        self.merge(request.key, entry, sender, now)
     }
 
-    /// Takes the Array element `index` of an authoritative Replicate as is; whether it
-    /// was taken.
-    fn replicate_element(&mut self, request: &Publication, index: u32, now: Instant) -> bool {
+    /// Whether this node holds a newer revision of the unit `id` of `key` of the owner of
+    /// `request`: `request` is outdated.
+    fn holds_newer(&self, request: &Publication, id: Option<&str>, now: Instant) -> bool {
+        let newer =
+            |meta: &Metadata| meta.token == request.token && meta.revision > request.revision;
+        match (self.get(&request.key, now), id) {
+            (Some(StoredEntry::Single(unit)), None) => newer(&unit.meta),
+            (Some(StoredEntry::Array(unit)), None) => newer(&unit.meta),
+            (Some(StoredEntry::Dictionary(pairs)), Some(id)) => {
+                pairs.get(id).is_some_and(|unit| newer(&unit.meta))
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the Array element `index` of an authoritative Replicate.
+    ///
+    /// The element is the change from the preceding revision of the Array: it is applied
+    /// to that revision only. On any other, or on another owner's Array, this node lacks
+    /// elements of the root's revision; taking the element would leave it with the
+    /// root's revision but other elements, which no digest reveals. Then it needs the
+    /// whole Array from the root instead. The revision it holds already only takes the
+    /// lifetime; a newer one stays.
+    fn replicate_element(
+        &mut self,
+        request: &Publication,
+        index: u32,
+        now: Instant,
+    ) -> MergeOutcome {
         let value = match &request.mode {
-            PublishMode::Write(value) if value.len() > self.max_value_size => return false,
+            PublishMode::Write(value) if value.len() > self.max_value_size => {
+                return MergeOutcome::default();
+            }
             PublishMode::Write(value) => Some(value.clone()),
             PublishMode::Delete => None,
-            PublishMode::Refresh => return false,
+            PublishMode::Refresh => return MergeOutcome::default(),
+        };
+        let needed = MergeOutcome {
+            needed: Some(Units::All),
+            ..MergeOutcome::default()
         };
         let meta = Metadata {
             revision: request.revision,
@@ -227,52 +276,61 @@ impl Store {
             deadline: now + request.lifetime,
             last_sync: Some(now),
         };
-        let unit = match self.take_live(&request.key, now) {
-            Some(StoredEntry::Array(unit)) => Some(unit),
-            // another type is replaced
-            _ => None,
-        };
-        let Some(mut unit) = unit else {
-            let Some(value) = value else {
-                // the root holds the rest of the Array; syncs bring it
-                return false;
-            };
-            let elements = Elements::from([(index, value)]);
-            let unit = Unit {
-                meta,
-                value: Some(elements),
-            };
-            self.entries.insert(request.key, StoredEntry::Array(unit));
-            return true;
-        };
-        let mut elements = unit.value.take().unwrap_or_default();
-        let taken = match value {
-            // the whole Array must fit
-            Some(value) if size_without(&elements, index) + value.len() > self.max_value_size => {
-                false
+        let mut unit = match self.take_live(&request.key, now) {
+            Some(StoredEntry::Array(unit)) if unit.meta.token == request.token => unit,
+            // the first revision has no preceding one
+            None if request.revision == 1 => Unit {
+                meta: Metadata {
+                    revision: 0,
+                    ..meta
+                },
+                value: None,
+            },
+            Some(other) => {
+                self.entries.insert(request.key, other);
+                return needed;
             }
-            Some(value) => {
-                elements.insert(index, value);
-                true
-            }
-            None => {
-                elements.remove(&index);
-                true
-            }
+            None => return needed,
         };
-        unit.value = Some(elements);
-        if taken {
-            unit.meta = meta;
+        let held = unit.meta.revision;
+        let outcome = if held == request.revision {
+            unit.meta.deadline = meta.deadline;
+            unit.meta.last_sync = Some(now);
+            MergeOutcome::default()
+        } else if held > request.revision {
+            MergeOutcome::default()
+        } else if held + 1 < request.revision {
+            needed
+        } else {
+            let mut elements = unit.value.take().unwrap_or_default();
+            let fits = value.as_ref().is_none_or(|value| {
+                size_without(&elements, index) + value.len() <= self.max_value_size
+            });
+            if fits {
+                match value {
+                    Some(value) => elements.insert(index, value),
+                    None => elements.remove(&index),
+                };
+            }
+            unit.value = Some(elements);
+            if fits {
+                unit.meta = meta;
+            }
             remove_if_empty(&mut unit);
-        }
+            MergeOutcome {
+                taken: fits.then_some(Units::All),
+                ..MergeOutcome::default()
+            }
+        };
         self.entries.insert(request.key, StoredEntry::Array(unit));
-        taken
+        outcome
     }
 
-    /// The units a Replicate of `request` carries, as a sync with values.
+    /// The units a Replicate of `request` carries, as a sync with values, without those
+    /// of which this node holds a newer revision.
     ///
-    /// [`None`] for a Refresh, which is replicated as a digest, and for an element of an
-    /// Array, which is only part of its unit.
+    /// [`None`] for a Refresh, which is replicated as a digest, for an element of an
+    /// Array, which is only part of its unit, and for an outdated unit.
     fn replicated_entry(&self, request: &Publication, now: Instant) -> Option<SyncEntry> {
         let value = match &request.mode {
             PublishMode::Write(value) => Some(value.clone()),
@@ -280,6 +338,11 @@ impl Store {
             PublishMode::Refresh => return None,
         };
         match &request.target {
+            Target::Single | Target::WholeArray | Target::Pair(_)
+                if self.holds_newer(request, request.target.pair(), now) =>
+            {
+                None
+            }
             Target::Single => Some(SyncEntry::Single(replicated_unit(request, value))),
             Target::Pair(id) => Some(SyncEntry::Dictionary(BTreeMap::from([(
                 id.clone(),
@@ -295,6 +358,7 @@ impl Store {
                 let owned = pairs
                     .iter()
                     .filter(|(_, unit)| unit.meta.token == request.token)
+                    .filter(|(_, unit)| unit.meta.revision <= request.revision)
                     .map(|(id, _)| (id.clone(), replicated_unit(request, None)))
                     .collect();
                 Some(SyncEntry::Dictionary(owned))

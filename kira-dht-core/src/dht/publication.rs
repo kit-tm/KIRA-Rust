@@ -2,11 +2,16 @@
 //! and Fetch by key, accepting publications at the root, answering fetches, and
 //! replicating accepted publications to the replicas.
 
-use std::net::Ipv6Addr;
+use std::{
+    collections::BTreeMap,
+    net::Ipv6Addr,
+};
 
 use super::{
     Dht,
     KeyRouted,
+    Purpose,
+    RetryPolicy,
     Routed,
 };
 use crate::{
@@ -20,21 +25,51 @@ use crate::{
         FetchMode,
         FetchReq,
         List,
+        Origin,
         PublishReq,
         PublishRsp,
+        PullReq,
         RpcError,
         StatRsp,
+        SyncContent,
         ValuesRsp,
         WireElement,
         WireOption,
+        received_entry,
     },
     store::{
         Publication,
         PublishMode,
         Target,
     },
+    transport::RpcFailure,
     units::Units,
 };
+
+/// The publications of a key the root defers until it holds the base of the elements
+/// they change: pulled from its closest contacts to the key, the replicas.
+#[derive(Debug)]
+pub(super) struct Deferral {
+    /// Tells the pulls of this deferral from those of an earlier one of the key.
+    generation: u64,
+    /// The latest Publish of each origin, with its nonce; [`None`] for an operation of
+    /// this node, which is resumed instead.
+    publishes: BTreeMap<Ipv6Addr, (Option<u64>, PublishReq)>,
+    /// Pulls not done yet.
+    pulls: usize,
+}
+
+/// The publication a Publish asks for.
+fn publication(request: &PublishReq) -> Result<Publication, RpcError> {
+    Ok(Publication {
+        key: request.key,
+        target: Target::new(request.entry_type.into(), request.selector.clone().into())?,
+        revision: request.revision,
+        lifetime: request.lifetime.into(),
+        token: request.token,
+        mode: PublishMode::from(request.mode.clone()),
+    })
+}
 
 impl Dht {
     /// Answers a Publish or Fetch here or forwards it to the next hop.
@@ -78,7 +113,146 @@ impl Dht {
             }
             Some(next_hop) => Routed::Forward(next_hop, request.with_hop()),
             // this node is the root
-            None => Routed::Answer(self.answer_at_root(request)),
+            None => match request {
+                KeyRouted::Publish(publish) if self.must_defer(&publish) => Routed::Defer(publish),
+                request => Routed::Answer(self.answer_at_root(request)),
+            },
+        }
+    }
+
+    /// Whether this node, the root, defers `request`: it changes an element of an Array
+    /// whose preceding revision this node lacks, and its contacts may hold it. Later
+    /// publications of the key wait behind it.
+    fn must_defer(&self, request: &PublishReq) -> bool {
+        self.deferred.contains_key(&request.key) || self.lacks_base(request)
+    }
+
+    fn lacks_base(&self, request: &PublishReq) -> bool {
+        // without contacts, nothing holds the base
+        !self.overlay.closest(&request.key, 1).is_empty()
+            && publication(request).is_ok_and(|request| self.store.lacks_base(&request, self.now))
+    }
+
+    /// Defers `request` until this node, the root, pulled the base of the element it
+    /// changes from its closest contacts to the key, or all of them failed: then the base
+    /// is gone, e.g. expired, and the element starts the Array anew.
+    ///
+    /// Answers to `nonce`, or resumes the operation of this node on the key.
+    pub(super) fn defer(&mut self, request: PublishReq, nonce: Option<u64>) {
+        let (key, origin) = (request.key, request.origin.address);
+        if let Some(deferral) = self.deferred.get_mut(&key) {
+            // a repeated Publish of the origin replaces the earlier one
+            deferral.publishes.insert(origin, (nonce, request));
+            return;
+        }
+        tracing::debug!(%key, "Pulling the base of an element before accepting it");
+        let generation = self.deferrals;
+        self.deferrals += 1;
+        self.deferred.insert(
+            key,
+            Deferral {
+                generation,
+                publishes: BTreeMap::from([(origin, (nonce, request))]),
+                pulls: 0,
+            },
+        );
+        let holders: Vec<Origin> = self
+            .overlay
+            .closest(&key, self.config.redundancy)
+            .into_iter()
+            .map(|contact| Origin {
+                id: contact.id,
+                address: contact.address,
+            })
+            .collect();
+        let (Some(own), false) = (self.origin(), holders.is_empty()) else {
+            return self.undefer(key);
+        };
+        // the owner waits: one retry, as a replica that doesn't answer may be gone
+        let policy = RetryPolicy {
+            retries: 1,
+            ..self.config.direct_retry
+        };
+        for from in holders {
+            let request = rpc::Request::Pull(PullReq {
+                origin: own,
+                key,
+                needed: PullReq::wire_needed(Units::All),
+            });
+            let purpose = Purpose::BasePull {
+                from,
+                key,
+                generation,
+            };
+            match self
+                .transport
+                .request(from.address, request, policy, purpose, self.now)
+            {
+                Ok(()) => self.deferred.get_mut(&key).expect("deferred").pulls += 1,
+                Err(e) => tracing::debug!(to = %from.address, %key, error = %e, "Pull failed"),
+            }
+        }
+        if self.deferred[&key].pulls == 0 {
+            self.undefer(key);
+        }
+    }
+
+    /// Merges the base pulled from `from` for the deferral `generation` of `key`, and
+    /// accepts the deferred publications once their base is here or all pulls are done.
+    pub(super) fn base_pulled(
+        &mut self,
+        from: Origin,
+        key: KeyId,
+        generation: u64,
+        result: Result<rpc::Response, RpcFailure>,
+    ) {
+        match result {
+            Ok(rpc::Response::Pulled(response)) => {
+                let content = SyncContent::Values(response.units);
+                if let Some(entry) = received_entry(response.entry_type, content) {
+                    let sender = self.sender(&key, &from.id);
+                    if self
+                        .store
+                        .merge(key, entry, sender, self.now)
+                        .taken
+                        .is_some()
+                    {
+                        self.obtained_values(key);
+                    }
+                }
+            }
+            Ok(other) => tracing::debug!(%key, ?other, "Base not pulled"),
+            Err(e) => tracing::debug!(to = %from.address, %key, error = %e, "Pull failed"),
+        }
+        let Some(deferral) = self
+            .deferred
+            .get_mut(&key)
+            .filter(|deferral| deferral.generation == generation)
+        else {
+            return;
+        };
+        deferral.pulls -= 1;
+        let deferral = &self.deferred[&key];
+        let based = deferral
+            .publishes
+            .values()
+            .all(|(_, request)| !self.lacks_base(request));
+        if deferral.pulls == 0 || based {
+            self.undefer(key);
+        }
+    }
+
+    /// Accepts the publications deferred for `key` and answers them.
+    fn undefer(&mut self, key: KeyId) {
+        let Some(deferral) = self.deferred.remove(&key) else {
+            return;
+        };
+        for (origin, (nonce, request)) in deferral.publishes {
+            let response = self.publish_at_root(request);
+            match nonce {
+                Some(nonce) => self.respond_to(origin, nonce, response),
+                None => self.resume_operation(key, Ok(response)),
+            }
         }
     }
 
@@ -93,27 +267,18 @@ impl Dht {
     /// Validates and applies a Publish at the root and replicates the
     /// result to the other replicas.
     fn publish_at_root(&mut self, request: PublishReq) -> rpc::Response {
-        let target = match Target::new(request.entry_type.into(), request.selector.clone().into()) {
-            Ok(target) => target,
+        let publication = match publication(&request) {
+            Ok(publication) => publication,
             Err(e) => return rpc::Response::Error(e),
         };
-        let units = match &target {
+        let units = match &publication.target {
             Target::Pair(id) => Units::Pairs([id.clone()].into()),
             _ => Units::All,
         };
         let refresh = matches!(request.mode, crate::rpc::WirePublishMode::Refresh);
-        let result = self.store.accept(
-            Publication {
-                key: request.key,
-                target,
-                revision: request.revision,
-                lifetime: request.lifetime.into(),
-                token: request.token,
-                mode: PublishMode::from(request.mode.clone()),
-            },
-            self.config.max_lifetime,
-            self.now,
-        );
+        let result = self
+            .store
+            .accept(publication, self.config.max_lifetime, self.now);
         match result {
             Ok(stored) => {
                 if refresh {
@@ -224,7 +389,7 @@ impl Dht {
     /// node never extends a lifetime.
     pub(super) fn replicated(&mut self, request: PublishReq) {
         let sender = self.sender(&request.key, &request.origin.id);
-        let key = request.key;
+        let (key, origin) = (request.key, request.origin);
         let target = match Target::new(request.entry_type.into(), request.selector.into()) {
             Ok(target) => target,
             Err(e) => {
@@ -240,13 +405,17 @@ impl Dht {
             token: request.token,
             mode: PublishMode::from(request.mode),
         };
-        let taken = self.store.replicate(&request, sender, self.now).is_some();
-        if !taken {
-            tracing::debug!(%key, "Replicate not taken");
+        let outcome = self.store.replicate(&request, sender, self.now);
+        if let Some(needed) = outcome.needed {
+            // the element of an Array is no use without the elements of the root's revision
+            tracing::debug!(%key, "Pulling the Array of a Replicate from the root");
+            self.pull(origin, key, needed, None);
         }
         // a newer revision may reach a draining or dislodged entry
-        if taken {
+        if outcome.taken.is_some() {
             self.obtained_values(key);
+        } else {
+            tracing::debug!(%key, "Replicate not taken");
         }
     }
 }

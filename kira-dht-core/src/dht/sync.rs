@@ -59,7 +59,9 @@ impl Dht {
     /// Merges a received Sync and pulls the values this node needs from its sender.
     ///
     /// A Sync asking for an acknowledgement is acknowledged once this node holds the units
-    /// it takes: right away, or after pulling the values it lacks.
+    /// it takes: right away, or after pulling the values it lacks. A one-way Sync of a peer
+    /// carrying older revisions than this node holds is answered with a one-way digest of
+    /// them, which the peer pulls.
     pub(super) fn synced(&mut self, request: SyncReq, acknowledge: Option<Acknowledge>) {
         let sender = self.sender(&request.key, &request.origin.id);
         let outcome = received_entry(request.entry_type, request.content)
@@ -69,6 +71,12 @@ impl Dht {
             (Some(needed), _) => self.pull(request.origin, request.key, needed, acknowledge),
             (None, Some(acknowledge)) => self.acknowledge(acknowledge),
             (None, None) => {}
+        }
+        // a holder that never receives what the root replicates, e.g. a replica by its own
+        // view only, learns of the newer revision when it syncs its own
+        if let (Some(outdated), None) = (outcome.outdated, acknowledge) {
+            tracing::debug!(to = %request.origin.address, key = %request.key, "Syncing back a newer revision");
+            self.sync_one_way(request.origin.address, request.key, &outdated);
         }
         if let Some(units) = outcome.taken {
             self.obtained(request.origin, request.key, &units, request.acknowledge);
@@ -172,7 +180,13 @@ impl Dht {
     ///
     /// A response holds as many units as fit into one datagram, so the remaining pairs are
     /// pulled again as long as some arrive ([Dht::pull_done]).
-    fn pull(&mut self, from: Origin, key: KeyId, needed: Units, acknowledge: Option<Acknowledge>) {
+    pub(super) fn pull(
+        &mut self,
+        from: Origin,
+        key: KeyId,
+        needed: Units,
+        acknowledge: Option<Acknowledge>,
+    ) {
         let Some(origin) = self.origin() else {
             return;
         };

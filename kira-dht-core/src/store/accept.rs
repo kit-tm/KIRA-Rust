@@ -18,6 +18,14 @@ pub enum Target {
 }
 
 impl Target {
+    /// The identifier of a pair.
+    pub fn pair(&self) -> Option<&str> {
+        match self {
+            Self::Pair(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The target of `selector` in an entry of `entry_type`.
     ///
     /// A Single entry takes no selector ([RpcError::Invalid]).
@@ -241,6 +249,8 @@ impl Change<'_> {
                 Ok(Accepted::Updated(unit.meta.remaining(self.now)))
             }
             (PublishMode::Delete, None) => Ok(self.deleted(unit)),
+            // the owner keeps the element alive: it stores it again
+            (PublishMode::Refresh, Some(_)) if current.is_none() => Err(RpcError::NotFound),
             (PublishMode::Refresh, _) => Ok(self.refreshed(&mut unit.meta)),
         }
     }
@@ -303,6 +313,36 @@ impl Change<'_> {
 }
 
 impl Store {
+    /// Whether `request` changes an element of an Array whose preceding revision this
+    /// node lacks.
+    ///
+    /// The root accepts the revisions of one owner one after another, so a gap means that
+    /// it missed some: e.g. a new root that wasn't seeded yet, or a replica that became
+    /// root after missing a Replicate. An element is a change of the whole Array, so
+    /// applying it would create the root's revision without the elements it missed. Other
+    /// units are replaced as a whole.
+    pub fn lacks_base(&self, request: &Publication, now: Instant) -> bool {
+        let element = matches!(
+            (&request.target, &request.mode),
+            (
+                Target::Index(_),
+                PublishMode::Write(_) | PublishMode::Delete
+            )
+        );
+        if !element {
+            return false;
+        }
+        match self.get(&request.key, now) {
+            None => request.revision > 1,
+            Some(StoredEntry::Array(unit)) => {
+                unit.meta.token == request.token
+                    && unit.meta.revision.saturating_add(1) < request.revision
+            }
+            // another type is rejected
+            Some(_) => false,
+        }
+    }
+
     /// Validates and applies a Store, Delete or Refresh at the root.
     ///
     /// The granted lifetime is `min(requested, max_lifetime)`.

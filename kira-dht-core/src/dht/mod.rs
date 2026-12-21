@@ -25,7 +25,7 @@
 //!
 //! | Task | Kind | Entry point |
 //! |---|---|---|
-//! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root` |
+//! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root`; `defer` while the root lacks an Array's base |
 //! | Replication | reactive | `replicate`; received by `replicated` |
 //! | Merge, pull, acknowledge | reactive | `synced`, `pulled`, `pull_done` |
 //! | Seeding | delayed | `seed`, `Scheduled::Seed` |
@@ -52,7 +52,9 @@
 //! * `Pull`: merging the pulled units, pulling again while values arrive, and
 //!   acknowledging the Sync that asked for them;
 //! * `Sync`: the next Sync of a seeding or handover once acknowledged, another attempt
-//!   on a timeout, and the confirmation of a handover at the end.
+//!   on a timeout, and the confirmation of a handover at the end;
+//! * `BasePull`: merging an Array the root pulled from a replica, and accepting the
+//!   deferred publications once it holds their base or all pulls are done.
 
 use std::{
     collections::{
@@ -190,6 +192,13 @@ enum Purpose {
     },
     /// An attempt of an acknowledged sync.
     Sync(AckedSync),
+    /// Pulling `key` from `from`, one of the replicas, for the publications deferred while
+    /// this node, the root, lacks the base of an element ([publication::Deferral]).
+    BasePull {
+        from: Origin,
+        key: KeyId,
+        generation: u64,
+    },
 }
 
 /// A reactive direct message held back before its first send: a jittered delay plus the
@@ -268,6 +277,10 @@ pub struct Dht {
     holding: BTreeMap<KeyId, Holding>,
     /// Handover Syncs sent so far, numbering them.
     handovers: u64,
+    /// Publications this node, the root, accepts once it pulled the base they change.
+    deferred: BTreeMap<KeyId, publication::Deferral>,
+    /// Deferrals so far, numbering them.
+    deferrals: u64,
 }
 
 /// A request routed by key, hop by hop: answered by the root or, for a Fetch, by the
@@ -326,6 +339,9 @@ enum Routed {
     Answer(rpc::Response),
     /// Forwarded to the next hop.
     Forward(Ipv6Addr, KeyRouted),
+    /// A Publish this node, the root, accepts once it holds the base of the element it
+    /// changes ([Dht::defer]).
+    Defer(PublishReq),
 }
 
 impl Dht {
@@ -352,6 +368,8 @@ impl Dht {
             scheduled: Vec::new(),
             holding: BTreeMap::new(),
             handovers: 0,
+            deferred: BTreeMap::new(),
+            deferrals: 0,
             config,
             secret,
             rng,
@@ -608,6 +626,7 @@ impl Dht {
                     tracing::debug!(to = %next_hop, error = %e, "Forwarding failed");
                 }
             }
+            Routed::Defer(request) => self.defer(request, Some(nonce)),
         }
     }
 
@@ -629,6 +648,11 @@ impl Dht {
                 acknowledge,
             } => self.pull_done(from, key, needed, acknowledge, result),
             Purpose::Sync(sync) => self.sync_attempt_done(sync, result),
+            Purpose::BasePull {
+                from,
+                key,
+                generation,
+            } => self.base_pulled(from, key, generation, result),
         }
     }
 
