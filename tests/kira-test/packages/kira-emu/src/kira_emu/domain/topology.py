@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import cached_property, singledispatchmethod
 from typing import ClassVar
 
-from kira_common.domain import NodeID, NodeIP
+from kira_common.domain import NodeID, NodeIP, Path
 from kira_common.node_config import NodeConfig
 from networkx import Graph
 from networkx.classes.reportviews import OutEdgeView
@@ -156,6 +156,12 @@ class KIRATopology[T: str | int]:
             return self.name(self.tid_of(key))
         except KeyError:
             return "???"
+
+    def display_path(self, path: Path | None) -> str:
+        """The names of the nodes of the path, `???` for an unknown path."""
+        if path is None:
+            return "???"
+        return ", ".join(self.display(hop) for hop in path)
 
     def is_local(self, tid: T) -> bool:
         """Whether the node is emulated on this host."""

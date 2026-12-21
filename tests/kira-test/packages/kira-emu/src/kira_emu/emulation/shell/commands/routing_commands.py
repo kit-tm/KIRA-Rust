@@ -59,7 +59,7 @@ class RoutingCommands:
 
         for path in node.reported.paths_routing_table() or []:
             contact = self.test.topology.nodes.get(path[-1]) or "???"
-            path_str = self.test._display_path(path)
+            path_str = self.test.topology.display_path(path)
 
             print(f"{contact:>3} ==> {path_str}")
 
@@ -203,7 +203,7 @@ class RoutingCommands:
             paths = [path]
 
         for path in paths:
-            path_str = self.test._display_path(path)
+            path_str = self.test.topology.display_path(path)
             path_ip = path.to_path_ip()
             print(f"{path_ip} ==> {path_str}")
 

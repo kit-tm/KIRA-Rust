@@ -7,7 +7,6 @@ import pathlib
 import signal
 import time
 import uuid
-from functools import cached_property
 from ipaddress import IPv4Network, IPv6Address
 from subprocess import Popen, TimeoutExpired
 from typing import ClassVar, Self
@@ -19,10 +18,7 @@ from kira_common.domain import (
     ENV_NODE_IP_PREFIX,
     ENV_PATH_IP_PREFIX,
     IPPrefixes,
-    KiraIP,
     NodeIP,
-    Path,
-    PathIP,
     env_flag,
     get_ip_prefixes,
     set_ip_prefixes,
@@ -35,7 +31,6 @@ from ns_emu.cluster import (
     ForeignCableFactory,
     VxlanCableFactory,
 )
-from ns_emu.netns import Namespace, Veth
 from ns_emu.network import (
     Cable,
     EmulatedSegment,
@@ -52,7 +47,9 @@ from kira_emu import requirements
 from kira_emu.domain.node_names import config_names
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.expected import LogicalView, SegmentConnection
+from kira_emu.expected.traceroute import Traceroute
 from kira_emu.node import KIRANode
+from kira_emu.otel import OtelCollector
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +60,6 @@ FORWARDING_SYSCTLS = {
 }
 
 # bridge in the namespace of the OTel switch
-OTEL_BRIDGE = "otelbr"
 
 
 class KIRATest[T]:  # T = topology id type, usually int or str
@@ -122,7 +118,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         dht_binary: pathlib.Path | None = None,
         dns_binary: pathlib.Path | None = None,
     ) -> None:
-        self._otel_ip = otel_ip or IPv4Network("10.42.0.0/24")
 
         # the checks derive NodeIPs and PathIPs with the same prefixes as the nodes
         if ip_prefixes is not None:
@@ -158,12 +153,13 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         # arguments and wrapper of each node's kirad to start it again
         self._daemons: dict = {}
         KIRATest._running.append(self)
-        self._otel_ips = iter(self._otel_ip.hosts())
-        next(self._otel_ips)  # skip IP for host
 
         logger.info("Setting up the network ...")
         # namespaces of concurrent tests and of aborted runs must not collide
         self._ns_prefix = f"kira-{uuid.uuid4().hex[:8]}"
+        self.otel = OtelCollector(
+            self._ns_prefix, otel_ip or IPv4Network("10.42.0.0/24")
+        )
         # deleted on close() from here on, also if the setup fails
         self.network = self._network(cluster)
         self.network.setup()
@@ -358,13 +354,10 @@ class KIRATest[T]:  # T = topology id type, usually int or str
 
     def _delete_namespaces(self) -> None:
         """Deletes the namespaces of the network and of the OTel switch, if created."""
-        namespaces = list(self.network.namespaces) if hasattr(self, "network") else []
-        if "_otel_node" in self.__dict__:
-            namespaces.append(self._otel_node)
-        netns.delete(namespaces)
-        if "_otel_node" in self.__dict__:
-            # the host end of the OTel veth went with its peer in the switch
-            del self.__dict__["_otel_node"]
+        if hasattr(self, "network"):
+            netns.delete(self.network.namespaces)
+        if hasattr(self, "otel"):
+            self.otel.close()
 
     def stop_all_daemons(self, timeout: float = 10.0) -> bool:
         """Stops kirad, kellyd, kira-dht and kira-dns of all nodes, killing those still
@@ -436,89 +429,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         return False
 
     def setup_otel(self, node: KIRANode) -> None:
-        if node.is_up():
-            raise NotImplementedError(
-                "OpenTelemetry must be enabled before kirad is started"
-            )
-
-        otel_ip = next(self._otel_ips, None)
-        assert otel_ip is not None, (
-            f"Run out of IPs in {self._otel_ip} to assign to OTel interfaces"
-        )
-
-        # name in the node and in the switch, unique in both
-        idx = self._namespaces.index(node)
-        if_node, if_switch = f"otel{idx}", f"oteln{idx}"
-        netns.connect([Veth(node, if_node, self._otel_node, if_switch)])
-        self._otel_node.ip("link", "set", "dev", if_switch, "master", OTEL_BRIDGE)
-        self._otel_node.ip("link", "set", "dev", if_switch, "up")
-
-        # no automatic IPv6 address: don't gain KIRA connectivity via the switch
-        node.ip("link", "set", "dev", if_node, "addrgenmode", "none")
-        node.ip("link", "set", "dev", if_node, "up")
-        node.ip(
-            "address",
-            "add",
-            f"{otel_ip.exploded}/{self._otel_ip.prefixlen}",
-            "dev",
-            if_node,
-        )
-        node.ip("route", "add", "default", "dev", if_node)
-
-    @cached_property
-    def _otel_node(self) -> Namespace:
-        """Namespace with a bridge connecting the nodes to the host's OTel collector."""
-        logger.info("Initializing Otel Node ...")
-
-        if all(
-            env not in os.environ
-            for env in [
-                "OTEL_EXPORTER_OTLP_ENDPOINT",
-                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-            ]
-        ):
-            logger.warning(
-                "You haven't set any OTEL_EXPORTER_OTLP*_ENDPOINT environment variable."
-                " OpenTelemetry probably won't work."
-            )
-
-        switch = Namespace(f"{self._ns_prefix}-otel")
-        netns.create([switch])
-        switch.ip("link", "add", OTEL_BRIDGE, "type", "bridge")
-        switch.ip("link", "set", "dev", OTEL_BRIDGE, "up")
-        switch.ip("link", "set", "dev", "lo", "up")
-
-        # the host end stays in the namespace of this process for the connection
-        host_if = f"otel-{self._ns_prefix.removeprefix('kira-')}"[
-            : netns.MAX_IFNAME_LEN
-        ]
-        netns.ip_batch(
-            [
-                f"link add {host_if} type veth peer name otels netns {switch.id}",
-                f"address add {next(iter(self._otel_ip.hosts())).exploded}"
-                f"/{self._otel_ip.prefixlen} dev {host_if}",
-                f"link set dev {host_if} up",
-            ]
-        )
-        switch.ip("link", "set", "dev", "otels", "master", OTEL_BRIDGE)
-        switch.ip("link", "set", "dev", "otels", "up")
-        return switch
-
-    def _display_node(self, node: KIRANode | T | None) -> str:
-        match node:
-            case KIRANode():
-                return str(node)
-            case None:
-                return "???"
-            case key:
-                # also nodes on other hosts
-                return self.topology.display(key)
-
-    def _display_path(self, path: Path | None) -> str:
-        if path is None:
-            return "???"
-        else:
-            return ", ".join(self.topology.display(hop) for hop in path)
+        """Connects the node to the OpenTelemetry collector of the host."""
+        self.otel.connect(node, list(self.network.hosts.values()).index(node))
 
     def remote_host(self, ip: NodeIP) -> str | None:
         """The host emulating the node with the NodeIP, if it is not this one."""
@@ -531,104 +443,15 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         host = self.cluster.host_of(tid)
         return None if host == self.cluster.local else host
 
-    def traceroute(  # noqa: PLR0911,PLR0912,PLR0915
+    def traceroute(
         self, start: KIRANode, dest: KIRANode, maxhops: int = 50, verbose: bool = False
     ) -> bool | None:
+        """Follows the forwarding tables of the nodes from `start` to `dest` (see
+        `Traceroute`).
         """
-        Follows the forwarding tables of the nodes from `start` to `dest`.
-
-        The packet carries a stack of destination IPs: the NodeIP of `dest` at the
-        bottom and on top of it the PathIPs of the path segments it is forwarded on.
-
-        Returns None if the packet is forwarded to a node on another host, whose
-        forwarding tables can't be followed from here.
-        """
-        current_hop = start
-        current_ip = current_hop.node_id.to_node_ip()
-
-        dst_hop = dest
-        dst_ip = dst_hop.node_id.to_node_ip()
-        stack: list[KiraIP] = [dst_ip]
-
-        def log(action: str) -> None:
-            if verbose:
-                print(f"{current_hop:<3} : {action}")
-
-        if verbose:
-            print(f"Tracerouting from {current_hop} to {dst_ip} ({dst_hop}):")
-
-        hc = 0
-        while hc <= maxhops:
-            # process the stack until the packet leaves the node
-            while True:
-                top = stack[-1]
-                if isinstance(top, PathIP):
-                    # PathIPs on arriving packets are swapped or popped
-                    next_ip = current_hop.forwarding.next_ip(top)
-                    if next_ip is None:
-                        log(f"ERR unknown  : {top}")
-                        return False
-                    if next_ip == current_ip:
-                        # end of the path segment
-                        stack.pop()
-                        log(f"POP  Path-ID : {top} --> {stack[-1]}")
-                        continue
-                    path_str = self._display_path(
-                        current_hop.reported.path(next_ip.to_path_id())  # type: ignore -- PathIP
-                    )
-                    log(f"SWAP Path-ID : {top} --> {next_ip} ({path_str})")
-                    stack[-1] = next_ip
-                    break
-
-                if top == current_ip:
-                    if len(stack) == 1:
-                        log("ACK")
-                        return True
-                    log(f"ERR : unexpected encapsulation of own NodeIP: {stack}")
-                    return False
-
-                # overlay hop: encapsulate with the PathIPs of the path segments
-                labels = current_hop.forwarding.encap_labels(top)
-                if labels is None:
-                    log(f"ERR unknown  : {top}")
-                    return False
-                for label in reversed(labels):
-                    path_str = self._display_path(
-                        current_hop.reported.path(label.to_path_id())
-                    )
-                    log(f"PUSH Path-ID : {label} ({path_str})")
-                    stack.append(label)
-                break
-
-            next_ip = current_hop.forwarding.next_hop(stack[-1])
-            if next_ip is None:
-                print(f"{current_hop:<3} : ERR : Can't determine next ip")
-                return False
-            next_hop = self.topology.nodes.get(next_ip)
-            if next_hop is None and (host := self.remote_host(next_ip)) is not None:
-                log(
-                    f"FORWARD to {self.topology.display(next_ip)} on host {host},"
-                    " not traced further"
-                )
-                return None
-            if next_hop is None:
-                print(
-                    f"{current_hop:<3} : ERR :"
-                    f"Can't determine next hop based on IPv6: {next_ip}"
-                )
-                return False
-
-            if current_hop != next_hop:
-                hc += 1
-                log(f"FORWARD to {next_hop}")
-
-            current_hop = next_hop
-            current_ip = next_ip
-
-        # maxhop limit reached
-        if verbose:
-            print(f"{current_hop:<3} : HLIMIT = {maxhops} reached")
-        return False
+        return Traceroute(self.topology, self.remote_host).follow(
+            start, dest, maxhops, verbose
+        )
 
 
 def _is_running(pid: int) -> bool:

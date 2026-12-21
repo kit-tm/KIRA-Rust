@@ -108,20 +108,21 @@ class VicinityCommands:
                     print(f"{n.to_node_ip()}/16 -> fe80::/64")
                 case NodeIDEncapEntry(n, path):
                     path_ip = path.to_path_ip()
-                    path = self.test._display_path(path)  # replace NID with node names
+                    # replace NID with node names
+                    path = self.test.topology.display_path(path)
 
                     print(f"{n.to_node_ip()}/16 -> {path_ip}/16 [ {path} ]")
                 case PathIDFwdEntry(path):
                     path_ip = path.to_path_ip()
                     neighbor_ip = path[0].to_node_ip()
-                    path = self.test._display_path(path)
+                    path = self.test.topology.display_path(path)
 
                     print(f"{path_ip}/16 -> {neighbor_ip}/16 [ {path} ]")
                 case PathIDSwapEntry(in_path, out_path):
                     in_path_ip = in_path.to_path_ip()
                     out_path_ip = out_path.to_path_ip()
-                    in_path = self.test._display_path(in_path)
-                    out_path = self.test._display_path(out_path)
+                    in_path = self.test.topology.display_path(in_path)
+                    out_path = self.test.topology.display_path(out_path)
 
                     print(
                         f"{in_path_ip}/16 -> {out_path_ip}/16 "

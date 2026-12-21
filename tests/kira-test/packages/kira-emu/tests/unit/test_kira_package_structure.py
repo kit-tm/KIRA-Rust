@@ -10,7 +10,14 @@ from pathlib import Path
 import pytest
 
 SOURCES = Path(__file__).parents[2] / "src" / "kira_emu"
-CHECKED = ["clients", "emulation/shell/commands", "expected", "node", "services"]
+CHECKED = [
+    "clients",
+    "emulation/shell/commands",
+    "expected",
+    "node",
+    "otel",
+    "services",
+]
 MAX_LINES = 300
 FILES = sorted(
     path for package in CHECKED for path in (SOURCES / package).rglob("*.py")
