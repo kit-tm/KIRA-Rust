@@ -298,8 +298,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 for interface in json.loads(out or "[]"):
                     for info in interface.get("addr_info", []):
                         if "local" in info:
-                            address = IPv6Address(info["local"])
-                            self._link_local_owners[address] = node
+                            local = IPv6Address(info["local"])
+                            self._link_local_owners[local] = node
         owner = self._link_local_owners.get(address)
         return None if owner is None else owner.node_id.to_node_ip()
 
