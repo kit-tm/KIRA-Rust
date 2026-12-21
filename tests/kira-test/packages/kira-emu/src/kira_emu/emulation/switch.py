@@ -13,12 +13,16 @@ Failures:
 - `KIRASwitch.down()`: the switch loses power, all its ports lose the carrier.
   `KIRASwitch.down(carrier=False)`: the switch stops forwarding, but the ports keep
   their carrier (a hung switch): the nodes only notice that the frames stop.
+- `SwitchPort.down(silent=True)`, `SwitchTrunk.down(silent=True)`: the cable hangs,
+  it drops all frames while the carrier stays.
 - `SwitchTrunk.down()`: the cable between two switches is pulled.
-- `SegmentLink.down()`: only the frames between two ports are dropped (by nftables in
-  the bridges), as if the two members couldn't hear each other while both keep their
-  carrier. This is the failure of one edge of the topology kirad sees, so tests
-  that fail links of the topology work on segments too. It is always silent
-  (`silent` is ignored): the members keep the carrier for the others.
+- `SegmentLink.block(source)`: the bridges drop the frames from one member to the
+  other (by nftables), as if that member couldn't reach the other (a unidirectional
+  link) while both keep their carrier and hear the rest of the segment.
+  `SegmentLink.down()` blocks both directions: the two members can't hear each other.
+  This is the failure of one edge of the topology kirad sees, so tests that fail
+  links of the topology work on segments too. It is always silent (`silent` is
+  ignored): the members keep the carrier for the others.
 """
 
 from __future__ import annotations
@@ -88,7 +92,7 @@ class KIRASwitch:
                 if port.is_up() or port.hung():
                     port.veth.set_up(True)
             for trunk in self.trunks:
-                if trunk.is_up():
+                if trunk.is_up() or trunk.hung():
                     trunk.veth.set_up(True)
         self.ns.ip("link", "set", "dev", BRIDGE, "up")
         self._is_up = True
@@ -207,18 +211,39 @@ class SwitchTrunk:
         self.switches = (x, y)
         self.veth = veth
         self._is_up = True
+        self._silent = False
 
-    def down(self) -> None:
-        self.veth.set_up(False)
+    def __str__(self) -> str:
+        x, y = self.switches
+        return f"trunk {x.tid} - {y.tid}"
+
+    def down(self, silent: bool = False) -> None:
+        """Pulls the cable, or with `silent` lets it hang (see `SwitchPort.down`)."""
+        if not self._is_up:
+            return
+        if silent:
+            for ns, ifname in self.veth.ends():
+                drop_ingress(ns, ifname, True)
+        else:
+            self.veth.set_up(False)
+        self._silent = silent
         self._is_up = False
 
     def up(self) -> None:
-        if all(s.powered() for s in self.switches):
+        if self._is_up:
+            return
+        if self._silent:
+            for ns, ifname in self.veth.ends():
+                drop_ingress(ns, ifname, False)
+        elif all(s.powered() for s in self.switches):
             self.veth.set_up(True)
         self._is_up = True
 
     def is_up(self) -> bool:
         return self._is_up
+
+    def hung(self) -> bool:
+        return not self._is_up and self._silent
 
 
 class EmulatedSegment:
@@ -251,29 +276,53 @@ class SegmentLink(KIRALink):
         self.path = path
         self._ports = tuple(segment.ports[p] for p in path.ports)
         self._nodes = (self._ports[0].node, self._ports[1].node)
-        self._is_up = True  # not blocked
+        # members whose frames to the other member are dropped
+        self._blocked: set[KIRANode] = set()
 
     def __str__(self) -> str:
         a, b = self._ports
         return f"{a.node}/{a.node_ifname} - {b.node}/{b.node_ifname}"
 
-    def _block(self, blocked: bool) -> None:
-        a, b = self._ports
-        b.switch.block(b.bridge_ifname, a.mac, blocked)
-        a.switch.block(a.bridge_ifname, b.mac, blocked)
+    @property
+    def nodes(self) -> tuple[KIRANode, KIRANode]:
+        return self._nodes
+
+    def _set_blocked(self, source: KIRANode, blocked: bool) -> None:
+        if (source in self._blocked) == blocked:
+            return
+        sender, receiver = self._ports
+        if sender.node != source:
+            sender, receiver = receiver, sender
+        receiver.switch.block(receiver.bridge_ifname, sender.mac, blocked)
+        if blocked:
+            self._blocked.add(source)
+        else:
+            self._blocked.discard(source)
+
+    def block(self, source: KIRANode) -> None:
+        """Drops the frames from the member `source` to the other one."""
+        self._set_blocked(source, True)
+
+    def unblock(self, source: KIRANode) -> None:
+        self._set_blocked(source, False)
+
+    def blocked(self) -> set[KIRANode]:
+        """The members whose frames to the other member are dropped."""
+        return set(self._blocked)
 
     def down(self, silent: bool = True) -> None:
-        if self._is_up:
-            self._block(True)
-        self._is_up = False
+        for node in self._nodes:
+            self.block(node)
 
     def up(self) -> None:
-        if not self._is_up:
-            self._block(False)
-        self._is_up = True
+        for node in self._nodes:
+            self.unblock(node)
 
     def is_up(self) -> bool:
-        return self._is_up and self.segment.connected(*self.path.ports)
+        return not self._blocked and self.segment.connected(*self.path.ports)
+
+    def hung(self) -> bool:
+        return bool(self._blocked)
 
     def fails_silently(self) -> bool:
         return True
@@ -315,6 +364,9 @@ class LinkBundle(KIRALink):
 
     def fails_silently(self) -> bool:
         return any(link.fails_silently() for link in self.links)
+
+    def hung(self) -> bool:
+        return not self.is_up() and all(link.hung() for link in self.links)
 
     def id(self, of: KIRANode) -> str | None:
         """The interface of the first link up, of the first one if none is up."""
