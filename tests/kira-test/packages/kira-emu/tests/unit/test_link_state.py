@@ -1,6 +1,3 @@
-import json
-from types import SimpleNamespace
-
 import networkx as nx
 from kira_emu.domain.segments import split_switches
 from kira_emu.emulation.link import KIRALink
@@ -12,39 +9,7 @@ from kira_emu.emulation.switch import (
     SwitchPort,
     SwitchTrunk,
 )
-
-
-class StubNamespace:
-    """Records the commands run in it; `ip link show` answers with a MAC address."""
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.commands: list[tuple[str, ...]] = []
-
-    def __str__(self) -> str:
-        return self.name
-
-    def ip(self, *args: str, check: bool = True) -> SimpleNamespace:
-        _ = check
-        self.commands.append(("ip", *args))
-        return SimpleNamespace(stdout=json.dumps([{"address": f"mac-{self.name}"}]))
-
-    def run(self, *args: str, stdin: str | None = None) -> SimpleNamespace:
-        _ = stdin
-        self.commands.append(args)
-        return SimpleNamespace(stdout="")
-
-
-class StubVeth:
-    def __init__(self, x: StubNamespace, if_x: str, y: StubNamespace, if_y: str):
-        self.ns_x, self.if_x, self.ns_y, self.if_y = x, if_x, y, if_y
-        self.up = True
-
-    def ends(self) -> tuple[tuple[StubNamespace, str], tuple[StubNamespace, str]]:
-        return (self.ns_x, self.if_x), (self.ns_y, self.if_y)
-
-    def set_up(self, up: bool) -> None:
-        self.up = up
+from stubs import StubNamespace, StubVeth
 
 
 def segment() -> tuple[EmulatedSegment, dict[str, StubNamespace]]:
