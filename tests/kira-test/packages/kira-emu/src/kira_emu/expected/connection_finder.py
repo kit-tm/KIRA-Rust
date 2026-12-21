@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ns_emu.network import Network
 
-    from kira_emu.emulation.node import KIRANode
     from kira_emu.expected.connection import Connection
+    from kira_emu.node import KIRANode
 
 # the kirad node of a topology id, None if emulated on another host
 NodeLookup = Callable[[Hashable], "KIRANode | None"]

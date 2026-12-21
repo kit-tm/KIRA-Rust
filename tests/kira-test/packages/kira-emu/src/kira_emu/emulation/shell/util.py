@@ -8,7 +8,7 @@ from typing import Any
 from kira_common.domain import NodeID, NodeIP, PathIP, get_ip_prefixes
 
 from kira_emu.domain.topology import KIRANodeView, KIRATopology
-from kira_emu.emulation.node import KIRANode
+from kira_emu.node import KIRANode
 
 
 def with_argparser[S, R](

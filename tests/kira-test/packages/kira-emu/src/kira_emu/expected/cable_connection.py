@@ -7,7 +7,7 @@ from ns_emu.network import Cable
 from kira_emu.expected.connection import Connection
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.node import KIRANode
+    from kira_emu.node import KIRANode
 
 
 class CableConnection(Connection):

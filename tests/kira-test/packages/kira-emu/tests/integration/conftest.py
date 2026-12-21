@@ -11,8 +11,8 @@ from typing import ClassVar
 import pytest
 from kira_common.paths import REPO_ROOT
 from kira_emu import requirements
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.node import KIRANode
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ class ConnectivityHelpers:
     SERVICES: ClassVar[dict[str, Callable[[KIRANode], bool]]] = {
         "kirad": KIRANode.is_up,
         "kira-dht": lambda node: node.dht.is_up(),
-        "kira-dns": KIRANode.dns_is_up,
+        "kira-dns": lambda node: node.dns.is_up(),
         "kellyd": lambda node: node.api.kelly_is_up(),
     }
 

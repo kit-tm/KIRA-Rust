@@ -32,15 +32,9 @@ from ns_emu.network import Cable
 from PIL import Image
 from term_image.image import AutoImage
 
+from kira_emu.clients import DhtClient, DhtError, EntryType, Selector
 from kira_emu.emulation.imager import KIRAImager
 from kira_emu.emulation.kelly_gui import KellyGuiProxy, component_topology, netns_path
-from kira_emu.emulation.node import (
-    DhtError,
-    EntryType,
-    KIRANode,
-    KIRANodeDht,
-    Selector,
-)
 from kira_emu.emulation.shell.util import (
     StoreEndpoint,
     StoreKIRAIP,
@@ -50,6 +44,7 @@ from kira_emu.emulation.shell.util import (
 )
 from kira_emu.emulation.test import KIRATest
 from kira_emu.expected import SegmentConnection
+from kira_emu.node import KIRANode
 
 RED = "\x01\033[91m\x02"
 GREEN = "\x01\033[92m\x02"
@@ -444,7 +439,7 @@ class DebugShell[T](Cmd):
         Names the actual type on a mismatch.
         """
         self._cmd_failed()
-        if error.error == f"{KIRANodeDht.INTERFACE}.Unsupported" and entry_type:
+        if error.error == f"{DhtClient.INTERFACE}.Unsupported" and entry_type:
             try:
                 actual = node.dht.entry_type(key)
             except DhtError:
@@ -498,7 +493,7 @@ class DebugShell[T](Cmd):
     def do_contacts(self, args: argparse.Namespace) -> None:
         node: KIRANode = args.node
 
-        for path in node.paths_routing_table() or []:
+        for path in node.reported.paths_routing_table() or []:
             contact = self.test.topology.nodes.get(path[-1]) or "???"
             path_str = self.test._display_path(path)
 
@@ -659,7 +654,7 @@ class DebugShell[T](Cmd):
         node = args.node
         kira_ip = args.kira_ip
 
-        next_ip = node.next_ip(kira_ip)
+        next_ip = node.forwarding.next_ip(kira_ip)
         print()
         print(next_ip)
         if next_ip is None:
@@ -687,7 +682,7 @@ class DebugShell[T](Cmd):
         node = args.node
         kira_ip = args.kira_ip
 
-        next_hop = node.next_hop(kira_ip)
+        next_hop = node.forwarding.next_hop(kira_ip)
         print()
         print(next_hop)
         if next_hop is None:
@@ -716,12 +711,12 @@ class DebugShell[T](Cmd):
         ip = args.path_ip
 
         if ip is None:
-            paths = node.paths_routing_table()
+            paths = node.reported.paths_routing_table()
             if paths is None:
                 self._cmd_failed()
                 return
         else:
-            path = node.path(ip.to_path_id())
+            path = node.reported.path(ip.to_path_id())
             if path is None:
                 print(f"ERR: Unknown PathIP: {ip}")
                 self._cmd_failed()
@@ -1084,7 +1079,7 @@ class DebugShell[T](Cmd):
 
     @with_argparser("_start_parser")
     def do_start(self, args: argparse.Namespace) -> None:
-        if args.node.kirad_pids():
+        if args.node.daemons.kirad.pids():
             print(f"{args.node} : ERR kirad is already running")
             self._cmd_failed()
         elif not self.test.start_daemon(args.node):
@@ -1312,7 +1307,7 @@ class DebugShell[T](Cmd):
         unknowns = topo_node.unknown_nodes(node)
         unknowns = set(unknowns)
         if len(unknowns) != 0:
-            dvicinity = node.vicinity()
+            dvicinity = node.reported.vicinity()
             print("Discovered Vicinity:")
             if dvicinity is None:
                 print("ERR: determining known vicinity.")
@@ -1369,7 +1364,7 @@ class DebugShell[T](Cmd):
                         f"[ {in_path} -> {out_path} ]"
                     )
 
-        missing_entries = node.missing_vicinity_path_setups()
+        missing_entries = node.path_setups.missing_vicinity_path_setups()
         if missing_entries is not None:
             missing_entries = list(missing_entries)
             if len(missing_entries) != 0:
@@ -1385,7 +1380,7 @@ class DebugShell[T](Cmd):
             self._cmd_failed()
         print()
 
-        missing_fwd_entries = node.missing_pathsetups_rt()
+        missing_fwd_entries = node.path_setups.missing_pathsetups_rt()
         if missing_fwd_entries is not None:
             missing_fwd_entries = list(missing_fwd_entries)
             if len(missing_fwd_entries) != 0:
@@ -1459,7 +1454,7 @@ class DebugShell[T](Cmd):
             if unknown_edges:
                 fail = True
 
-            missing_pathsetups = node.missing_vicinity_path_setups()
+            missing_pathsetups = node.path_setups.missing_vicinity_path_setups()
             if missing_pathsetups is None:
                 print(f"{node:<3} ERR determining vicinity paths setup.")
                 self._cmd_failed()
@@ -1468,7 +1463,7 @@ class DebugShell[T](Cmd):
             if missing_pathsetups:
                 fail = True
 
-            missing_pathsetups_rt = node.missing_pathsetups_rt()
+            missing_pathsetups_rt = node.path_setups.missing_pathsetups_rt()
             if missing_pathsetups_rt is None:
                 print(f"{node:<3} ERR determining routing table paths setup.")
                 self._cmd_failed()
@@ -1631,7 +1626,7 @@ class DebugShell[T](Cmd):
                 self._cmd_failed()
                 return
             self.kelly_gui.start()
-        if not node.kellyd_pids():
+        if not node.daemons.kellyd.pids():
             print(f"WARN: no kellyd runs on {node} (start kiratest with --kellyd)")
         print(f"KeLLy GUI of {node}: {self.kelly_gui.url}")
 
@@ -1674,8 +1669,8 @@ class DebugShell[T](Cmd):
 
             if self.post_process_log_files:
                 self.process_log_file(node.logfile)
-                if node.dht_logfile.exists():
-                    self.process_log_file(node.dht_logfile)
+                if node.daemons.dht.logfile.exists():
+                    self.process_log_file(node.daemons.dht.logfile)
 
         # TODO: still partially broken, python processes are not killed for some reason
 

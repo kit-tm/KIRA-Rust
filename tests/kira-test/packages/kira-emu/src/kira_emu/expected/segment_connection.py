@@ -8,7 +8,7 @@ from kira_emu.domain.segments import SegmentPath
 from kira_emu.expected.connection import Connection
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.node import KIRANode
+    from kira_emu.node import KIRANode
 
 
 class SegmentConnection(Connection):

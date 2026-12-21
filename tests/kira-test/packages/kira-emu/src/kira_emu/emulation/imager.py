@@ -5,8 +5,8 @@ from typing import Any
 import matplotlib.pyplot as plt
 import networkx as nx
 
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.node import KIRANode
 
 COLOR_VICINITY_NODE = "#8CB63C"  # kit-maygreen
 COLOR_CONTACT_NODE = "#4664AA"  # kit-blue

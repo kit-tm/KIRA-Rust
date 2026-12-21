@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import networkx as nx
 from kira_common.node_config import NodeConfig
 from kira_emu.domain.topology import KIRATopology
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
 from kira_emu.expected import LogicalView
+from kira_emu.node import KIRANode
 from ns_emu.netns import Veth
 from ns_emu.network import Network
 from ns_emu.network.builders import HostBuilder, SwitchBuilder

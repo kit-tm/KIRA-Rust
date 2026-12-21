@@ -1,7 +1,7 @@
 import random
 
 import pytest
-from kira_emu.emulation.node import DhtError, KIRANodeDht
+from kira_emu.clients import DhtClient, DhtError
 from kira_emu.emulation.test import KIRATest
 
 VALUE = "Psssst... This is a secret!"
@@ -72,5 +72,5 @@ def test_dht_entry_types(kirad_small_k, kira_dht, kira_topo, conn_helpers, subte
         with subtests.test(msg="type mismatch", src=str(n_fetch)):
             with pytest.raises(DhtError) as e:
                 n_fetch.dht.get("dict", "array")
-            assert e.value.error == f"{KIRANodeDht.INTERFACE}.Unsupported"
+            assert e.value.error == f"{DhtClient.INTERFACE}.Unsupported"
             assert n_fetch.dht.entry_type("dict") == "dictionary"

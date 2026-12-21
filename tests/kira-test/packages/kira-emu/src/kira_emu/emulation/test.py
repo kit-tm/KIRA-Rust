@@ -51,8 +51,8 @@ from ns_emu.topology import TopologyError
 from kira_emu import requirements
 from kira_emu.domain.node_names import config_names
 from kira_emu.domain.topology import KIRATopology
-from kira_emu.emulation.node import KIRANode
 from kira_emu.expected import LogicalView, SegmentConnection
+from kira_emu.node import KIRANode
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +230,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 )
             else:
                 wrapper = None
-            kira_process = node.start(kirad_binary, *args, wrapper=wrapper)
+            kira_process = node.daemons.kirad.start(
+                kirad_binary, *args, wrapper=wrapper
+            )
             self.processes.append(kira_process)
             self._daemons[tid] = (args, wrapper)
 
@@ -238,19 +240,19 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             logger.info("Starting kellyd ...")
             for node in self.topology.nodes:
                 # kellyd waits for kirad
-                self.processes.append(node.start_kellyd(kellyd_binary))
+                self.processes.append(node.daemons.kellyd.start(kellyd_binary))
 
         # after kirad, so the DHT modules find it without waiting for a retry
         if dht_binary is not None:
             logger.info("Starting DHT modules ...")
             for node in self.topology.nodes:
-                self.processes.append(node.start_dht(dht_binary))
+                self.processes.append(node.daemons.dht.start(dht_binary))
 
         # after kira-dht, which it stores the names in
         if dns_binary is not None:
             logger.info("Starting DNS resolvers ...")
             for node in self.topology.nodes:
-                self.processes.append(node.start_dns(dns_binary))
+                self.processes.append(node.daemons.dns.start(dns_binary))
 
     def _network(self, cluster: Cluster | None) -> Network[T]:
         """The network of the topology, with KIRANodes as hosts that forward packets
@@ -379,12 +381,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         pids = [
             pid
             for node in self.topology.nodes
-            for pid in (
-                *node.select_dns(in_netns[node.id]),
-                *node.select_dht(in_netns[node.id]),
-                *node.select_kellyd(in_netns[node.id]),
-                *node.select_kirad(in_netns[node.id]),
-            )
+            for daemon in node.daemons.all()
+            for pid in daemon.select(in_netns[node.id])
         ]
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid in pids:
@@ -417,7 +415,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
 
         Returns if it is not running anymore.
         """
-        return node.stop_kirad(kill=kill)
+        return node.daemons.kirad.stop(kill=kill)
 
     def start_daemon(self, node: KIRANode, timeout: float = 10.0) -> bool:
         """Starts kirad of the node again with the same NodeID and arguments.
@@ -426,7 +424,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """
         tid = self.topology.tid(node)
         args, wrapper = self._daemons[tid]
-        kira_process = node.start(
+        kira_process = node.daemons.kirad.start(
             self.kirad_binary, *args, wrapper=wrapper, append=True
         )
         self.processes.append(kira_process)
@@ -566,7 +564,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 top = stack[-1]
                 if isinstance(top, PathIP):
                     # PathIPs on arriving packets are swapped or popped
-                    next_ip = current_hop.next_ip(top)
+                    next_ip = current_hop.forwarding.next_ip(top)
                     if next_ip is None:
                         log(f"ERR unknown  : {top}")
                         return False
@@ -576,7 +574,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                         log(f"POP  Path-ID : {top} --> {stack[-1]}")
                         continue
                     path_str = self._display_path(
-                        current_hop.path(next_ip.to_path_id())  # type: ignore -- PathIP
+                        current_hop.reported.path(next_ip.to_path_id())  # type: ignore -- PathIP
                     )
                     log(f"SWAP Path-ID : {top} --> {next_ip} ({path_str})")
                     stack[-1] = next_ip
@@ -590,17 +588,19 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                     return False
 
                 # overlay hop: encapsulate with the PathIPs of the path segments
-                labels = current_hop.encap_labels(top)
+                labels = current_hop.forwarding.encap_labels(top)
                 if labels is None:
                     log(f"ERR unknown  : {top}")
                     return False
                 for label in reversed(labels):
-                    path_str = self._display_path(current_hop.path(label.to_path_id()))
+                    path_str = self._display_path(
+                        current_hop.reported.path(label.to_path_id())
+                    )
                     log(f"PUSH Path-ID : {label} ({path_str})")
                     stack.append(label)
                 break
 
-            next_ip = current_hop.next_hop(stack[-1])
+            next_ip = current_hop.forwarding.next_hop(stack[-1])
             if next_ip is None:
                 print(f"{current_hop:<3} : ERR : Can't determine next ip")
                 return False

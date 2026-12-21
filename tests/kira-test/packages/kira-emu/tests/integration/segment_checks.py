@@ -6,9 +6,9 @@ import json
 import time
 from collections.abc import Callable
 
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
 from kira_emu.expected import Link
+from kira_emu.node import KIRANode
 
 # kirad notices a link that fails without carrier loss (behind a switch) only by the
 # missing messages of the neighbor: it probes a neighbor not heard for 30 s, and hears

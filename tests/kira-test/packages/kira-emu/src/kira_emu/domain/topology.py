@@ -12,7 +12,7 @@ from networkx.classes.reportviews import OutEdgeView
 from ns_emu.topology import PhysicalTopology
 
 from kira_emu.domain.segments import Segment, split_switches
-from kira_emu.emulation.node import KIRANode
+from kira_emu.node import KIRANode
 
 # TODO: This should probably reside in kira_common and be independent of NeST
 

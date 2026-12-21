@@ -11,8 +11,8 @@ from subprocess import PIPE
 
 import pytest
 from kira_common.domain import KeyIP, NodeID, get_ip_prefixes, key_owner
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.node import KIRANode
 
 logger = logging.getLogger(__name__)
 

@@ -7,7 +7,7 @@ import networkx as nx
 from kira_common.domain import VICINITY_RADIUS, NodeID
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.node import KIRANode
+    from kira_emu.node import KIRANode
 
 
 class Vicinity[T: Hashable]:
@@ -56,10 +56,13 @@ class Vicinity[T: Hashable]:
                 yield path_to_v
 
     def known_nodes(self, of: KIRANode) -> Iterator[T]:
-        return map(self.tid_of, of.vicinity() or [])
+        return map(self.tid_of, of.reported.vicinity() or [])
 
     def known_edges(self, of: KIRANode) -> Iterator[tuple[T, T]]:
-        return ((self.tid_of(x), self.tid_of(y)) for x, y in of.vicinity_edges() or [])
+        return (
+            (self.tid_of(x), self.tid_of(y))
+            for x, y in of.reported.vicinity_edges() or []
+        )
 
     def unknown_nodes(self, of: KIRANode) -> Iterator[T]:
         """The nodes of the vicinity the node's kirad doesn't know."""

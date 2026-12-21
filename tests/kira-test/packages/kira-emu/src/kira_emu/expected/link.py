@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 from kira_emu.expected.segment_connection import SegmentConnection
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.node import KIRANode
     from kira_emu.expected.connection import Connection
+    from kira_emu.node import KIRANode
 
 
 class Link:

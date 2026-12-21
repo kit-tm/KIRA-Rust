@@ -16,8 +16,8 @@ from kira_emu.expected.vicinity import Vicinity
 if TYPE_CHECKING:
     from ns_emu.network import Network
 
-    from kira_emu.emulation.node import KIRANode
     from kira_emu.expected.connection import Connection
+    from kira_emu.node import KIRANode
 
 
 def default_finders() -> list[ConnectionFinder]:

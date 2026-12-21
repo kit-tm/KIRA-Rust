@@ -129,12 +129,12 @@ class Peers:
     @staticmethod
     def query(node: Any, op: str, ip: Any) -> Any:
         if op == "next_ip":
-            return _enc(node.next_ip(ip))
+            return _enc(node.forwarding.next_ip(ip))
         if op == "encap_labels":
-            labels = node.encap_labels(ip)
+            labels = node.forwarding.encap_labels(ip)
             return None if labels is None else [_enc(label) for label in labels]
         if op == "next_hop":
-            return _enc(node.next_hop(ip))
+            return _enc(node.forwarding.next_hop(ip))
         raise ValueError(op)
 
     def url(self, host: str) -> str:
@@ -271,7 +271,7 @@ class Bench:
             while True:
                 top = stack[-1]
                 if isinstance(top, PathIP):
-                    nip = cur.next_ip(top)
+                    nip = cur.forwarding.next_ip(top)
                     if nip is None:
                         return None
                     if nip == cur_ip:
@@ -281,12 +281,12 @@ class Bench:
                     break
                 if top == cur_ip:
                     return hops if len(stack) == 1 else None
-                labels = cur.encap_labels(top)
+                labels = cur.forwarding.encap_labels(top)
                 if labels is None:
                     return None
                 stack.extend(reversed(labels))
                 break
-            nip = cur.next_hop(stack[-1])
+            nip = cur.forwarding.next_hop(stack[-1])
             if nip is None:
                 return None
             nxt, nxt_tid = self._handle(nip)

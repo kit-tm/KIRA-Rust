@@ -53,7 +53,7 @@ def resolver_config(nodes):
 
 def resolve_with_retries(src, name):
     for _ in range(RESOLVE_ATTEMPTS):
-        if addrs := src.resolve(name):
+        if addrs := src.dns.resolve(name):
             return addrs
         time.sleep(RESOLVE_COOL_DOWN)
     return []
@@ -63,7 +63,7 @@ def resolve_until(src, name, expected):
     """Resolves the name until the answer is the expected set of addresses."""
     addrs = []
     for _ in range(SERVICE_ATTEMPTS):
-        addrs = src.resolve(name)
+        addrs = src.dns.resolve(name)
         if set(addrs) == expected:
             break
         time.sleep(RESOLVE_COOL_DOWN)
@@ -94,14 +94,15 @@ def test_dns_resolve_node_names(  # noqa: PLR0917
         pairs = random.sample(pairs, min(len(pairs), 30))
 
         for src, dst in pairs:
-            with subtests.test(msg="resolve", src=str(src), dst=dst.fqdn):
-                addrs = resolve_with_retries(src, dst.fqdn)
-                assert addrs == [dst.config.ipv6], (
-                    f"{src} resolved {dst.fqdn} to {addrs}, expected {dst.config.ipv6}"
+            with subtests.test(msg="resolve", src=str(src), dst=dst.dns.fqdn):
+                addrs = resolve_with_retries(src, dst.dns.fqdn)
+                expected = dst.config.ipv6
+                assert addrs == [expected], (
+                    f"{src} resolved {dst.dns.fqdn} to {addrs}, expected {expected}"
                 )
 
             if src != dst:
-                with subtests.test(msg="ping by name", src=str(src), dst=dst.fqdn):
+                with subtests.test(msg="ping by name", src=str(src), dst=dst.dns.fqdn):
                     # via `ip netns exec`, which mounts the resolver configuration
                     # of the namespace (`exec` only enters the network namespace)
                     p = run(
@@ -116,16 +117,16 @@ def test_dns_resolve_node_names(  # noqa: PLR0917
                             "1",
                             "-W",
                             "2",
-                            dst.fqdn,
+                            dst.dns.fqdn,
                         ],
                         timeout=30,
                         check=False,
                     )
-                    assert p.returncode == 0, f"{src}: ping {dst.fqdn} failed"
+                    assert p.returncode == 0, f"{src}: ping {dst.dns.fqdn} failed"
 
         with subtests.test(msg="unknown name"):
             src = random.choice(nodes)
-            assert src.resolve(f"does-not-exist.{src.dns_zone}") == []
+            assert src.dns.resolve(f"does-not-exist.{src.dns.zone}") == []
 
 
 def test_dns_service_names(  # noqa: PLR0917
@@ -149,12 +150,12 @@ def test_dns_service_names(  # noqa: PLR0917
     nodes = max(components.values(), key=len)
     instances = random.sample(nodes, min(len(nodes), SERVICE_INSTANCES))
     clients = random.sample(nodes, min(len(nodes), SERVICE_CLIENTS))
-    fqdn = f"{SERVICE}.{instances[0].dns_zone}"
+    fqdn = f"{SERVICE}.{instances[0].dns.zone}"
     expected = {node.config.ipv6 for node in instances}
 
     with resolver_config(list(test.topology.nodes)):
         for node in instances:
-            response = node.register_name(SERVICE)
+            response = node.dns.register(SERVICE)
             with subtests.test(msg="register", node=str(node)):
                 assert response.rcode == "NOERROR", response
                 assert response.lease, response
@@ -168,8 +169,8 @@ def test_dns_service_names(  # noqa: PLR0917
 
         node = instances[0]
         with subtests.test(msg="invalid name"):
-            assert node.register_name("no_service").rcode == "REFUSED"
+            assert node.dns.register("no_service").rcode == "REFUSED"
         with subtests.test(msg="deregister"):
-            assert node.deregister_name(fqdn).rcode == "NOERROR"
+            assert node.dns.deregister(fqdn).rcode == "NOERROR"
             # deleting a name that is not registered succeeds as well (RFC 2136)
-            assert node.deregister_name(fqdn).rcode == "NOERROR"
+            assert node.dns.deregister(fqdn).rcode == "NOERROR"
