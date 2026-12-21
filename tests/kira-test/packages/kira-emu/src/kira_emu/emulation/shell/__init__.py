@@ -16,12 +16,13 @@ from kira_common.domain import (
     parse_ip_prefix,
 )
 from kira_common.paths import REPO_ROOT
+from ns_emu.netns.unshare import probe_netns_cap, unshare_emulation
+from ns_emu.topology import SWITCH_KEY
 
 from kira_emu import requirements
-from kira_emu.unshare import probe_netns_cap, unshare_emulation
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.cluster import Cluster
+    from ns_emu.cluster import Cluster
 
 # exit codes
 ERR_CMD_FAILED = 1
@@ -185,7 +186,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "TOML file of the hosts emulating the topology together (see"
-            " kira_emu.emulation.cluster): only the nodes of this host are emulated,"
+            " ns_emu.cluster): only the nodes of this host are emulated,"
             " links to nodes on other hosts are VXLAN tunnels"
         ),
     )
@@ -215,7 +216,7 @@ def resolve_binaries(args: argparse.Namespace) -> None:
 def cluster_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace, graph: nx.Graph
 ) -> "Cluster | None":
-    from kira_emu.emulation.cluster import Cluster, ClusterError  # noqa: PLC0415
+    from ns_emu.cluster import Cluster, ClusterError  # noqa: PLC0415
 
     if args.cluster is None:
         if args.host is not None:
@@ -308,12 +309,13 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         # because you'd need veths (requires CAP_NET_ADMIN) or pasta (https://passt.top/passt/about/).
         unshared = False
 
-        # enable OTel for all nodes
-        for _, cfg in graph.nodes(data="config"):
-            cfg["otel"] = True
+        # enable OTel for all nodes, also those without a config; switches run nothing
+        for _, data in graph.nodes(data=True):
+            if not data.get(SWITCH_KEY):
+                data["config"] = {**(data.get("config") or {}), "otel": True}
 
     # import lazily to delay privilege checks of NeST after potential unshare
-    from kira_emu.emulation.shell.debug_shell import DebugShell  # noqa: PLC0415
+    from kira_emu.emulation.shell.kira_shell import KiraShell  # noqa: PLC0415
     from kira_emu.emulation.test import KIRATest  # noqa: PLC0415
 
     # Create and run the test
@@ -331,7 +333,7 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         kellyd_binary=args.kellyd,
         key_routing=not args.no_key_routing,
     )
-    shell = DebugShell(
+    shell = KiraShell(
         test, unshared=unshared, post_process_log_files=args.log_processing
     )
     shell.quiet = args.quiet

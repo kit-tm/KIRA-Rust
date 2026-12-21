@@ -6,9 +6,9 @@ import json
 import time
 from collections.abc import Callable
 
-from kira_emu.emulation.link import KIRALink
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.expected import Link
+from kira_emu.node import KIRANode
 
 # kirad notices a link that fails without carrier loss (behind a switch) only by the
 # missing messages of the neighbor: it probes a neighbor not heard for 30 s, and hears
@@ -16,9 +16,9 @@ from kira_emu.emulation.test import KIRATest
 SILENT_FAILURE_GRACE_SECS = 50.0
 
 
-def failure_grace(links: list[KIRALink]) -> float:
+def failure_grace(links: list[Link]) -> float:
     """Seconds kirad needs in addition to notice the failure or repair of the links,
-    if one of them fails silently (see `KIRALink.fails_silently`).
+    if one of them fails silently (see `Link.fails_silently`).
     """
     return SILENT_FAILURE_GRACE_SECS if any(li.fails_silently() for li in links) else 0
 
@@ -45,7 +45,7 @@ def expected_neighbors(test: KIRATest, node: KIRANode) -> set[str]:
     tid = test.topology.tid(node)
     return {
         test.topology.nodes[other].node_id.hex()
-        for other, link in test.topology.links[tid, ...]
+        for other, link in test.logical.links_of(tid)
         if link.is_up()
     }
 

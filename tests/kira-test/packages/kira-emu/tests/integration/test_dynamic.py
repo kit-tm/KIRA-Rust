@@ -2,8 +2,8 @@ import random
 import time
 
 import networkx as nx
-from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.test import KIRATest
+from kira_emu.expected import Link
 from segment_checks import failure_grace
 
 CONVERGENCE_GRACE_SECS = 5
@@ -15,7 +15,7 @@ RETRIES = 5
 MAX_FAILURE_ROUNDS = 10
 
 
-def wait_converged(links: list[KIRALink]) -> None:
+def wait_converged(links: list[Link]) -> None:
     """Waits for the network to converge after the links failed or were restored."""
     grace = CONVERGENCE_GRACE_SECS + failure_grace(links)
     print(f"Waiting {grace} seconds for network to converge...")
@@ -50,11 +50,11 @@ def test_dynamic_isolated_node_failure(
 
         ### Isolate node ###
 
-        for v, link in test.topology.links[isolated_tid, ...]:
+        for v, link in test.logical.links_of(isolated_tid):
             print(f"{isolated_tid:>2} -✗- {v:>2}")
             link.down()
 
-        wait_converged([link for _, link in test.topology.links[isolated_tid, ...]])
+        wait_converged([link for _, link in test.logical.links_of(isolated_tid)])
 
         # Node is isolated and still running
         for n in test.topology.nodes:
@@ -83,11 +83,11 @@ def test_dynamic_isolated_node_failure(
 
         ### Reconnect node ###
 
-        for v, link in test.topology.links[isolated_tid, ...]:
+        for v, link in test.logical.links_of(isolated_tid):
             print(f"{isolated_tid:>2} -✔- {v:>2}")
             link.up()
 
-        wait_converged([link for _, link in test.topology.links[isolated_tid, ...]])
+        wait_converged([link for _, link in test.logical.links_of(isolated_tid)])
 
         for n in test.topology.nodes:
             with subtests.test(
@@ -108,7 +108,7 @@ def test_dynamic_isolated_node_failure(
 
 def test_dynamic_random_link_failure(kirad_small_k, kira_topo, subtests, conn_helpers):
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
-    links_list = list(test.topology.links)
+    links_list = list(test.logical.links())
 
     # Pick 30 % of the links (at most MAX_FAILURE_ROUNDS) randomly and fail them
     # _individually_.
@@ -165,7 +165,7 @@ def test_dynamic_random_link_failure(kirad_small_k, kira_topo, subtests, conn_he
 
 def test_dynamic_random_link_failures(kirad_small_k, kira_topo, subtests, conn_helpers):
     test = KIRATest[str](kira_topo, kirad_binary=kirad_small_k)
-    links_list = list(test.topology.links)
+    links_list = list(test.logical.links())
 
     # Pick 30 % of the links randomly and fail them _at the same time_.
     candidates = random.sample(links_list, round(0.3 * len(links_list)))
@@ -239,7 +239,7 @@ def test_dynamic_mst(kirad_small_k, kira_topo, subtests, conn_helpers):
 
     print("Failing links not part of MST:")
     failed = []
-    for u, v, link in test.topology.links:
+    for u, v, link in test.logical.links():
         if (u, v) not in mst.edges():
             print(f"{u:>2} -✗- {v:>2}")
             link.down()
@@ -267,7 +267,7 @@ def test_dynamic_mst(kirad_small_k, kira_topo, subtests, conn_helpers):
     ### Restore Links ###
 
     print("Restoring all links:")
-    for u, v, link in test.topology.links:
+    for u, v, link in test.logical.links():
         if (u, v) not in mst.edges():
             print(f"{u:>2} -✔- {v:>2}")
             link.up()

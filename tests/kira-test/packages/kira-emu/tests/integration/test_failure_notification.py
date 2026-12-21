@@ -119,7 +119,7 @@ def _choose_failure(test):
     candidates = {
         pair: sources
         for pair, sources in _candidate_links(test.topology.topology).items()
-        if not test.topology.links.get(*pair).fails_silently()
+        if not test.logical.get(*pair).fails_silently()
     }
     nodes = list(test.topology.nodes)
     names = {n.name: test.topology.tid(n) for n in nodes}
@@ -166,7 +166,7 @@ def test_failure_notification(kirad_small_k, kira_topo, conn_helpers, monkeypatc
         f"(encapsulated by {encapsulator})"
     )
     link = next(
-        link for u, v, link in test.topology.links if {str(u), str(v)} == {x, y}
+        link for u, v, link in test.logical.links() if {str(u), str(v)} == {x, y}
     )
     nodes = list(test.topology.nodes)
     log_offsets = {n: len(n.logfile.read_text(errors="replace")) for n in nodes}

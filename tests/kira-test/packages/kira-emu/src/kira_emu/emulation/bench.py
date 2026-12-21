@@ -52,7 +52,8 @@ import networkx as nx
 from kira_common.domain import NodeIP, PathIP
 
 if TYPE_CHECKING:
-    from kira_emu.emulation.cluster import Cluster
+    from ns_emu.cluster import Cluster
+
     from kira_emu.emulation.test import KIRATest
 
 logger = logging.getLogger(__name__)
@@ -128,12 +129,12 @@ class Peers:
     @staticmethod
     def query(node: Any, op: str, ip: Any) -> Any:
         if op == "next_ip":
-            return _enc(node.next_ip(ip))
+            return _enc(node.forwarding.next_ip(ip))
         if op == "encap_labels":
-            labels = node.encap_labels(ip)
+            labels = node.forwarding.encap_labels(ip)
             return None if labels is None else [_enc(label) for label in labels]
         if op == "next_hop":
-            return _enc(node.next_hop(ip))
+            return _enc(node.forwarding.next_hop(ip))
         raise ValueError(op)
 
     def url(self, host: str) -> str:
@@ -251,7 +252,7 @@ class Bench:
     def _handle(self, ip: NodeIP) -> tuple[Any, Hashable]:
         """The local node or a proxy of the remote node with the NodeIP, and its tid."""
         topo = self.test.topology
-        tid = topo.topology_nodes[ip].tid
+        tid = topo.tid_of(ip)
         node = topo.nodes.get(tid)
         if node is not None:
             return node, tid
@@ -270,7 +271,7 @@ class Bench:
             while True:
                 top = stack[-1]
                 if isinstance(top, PathIP):
-                    nip = cur.next_ip(top)
+                    nip = cur.forwarding.next_ip(top)
                     if nip is None:
                         return None
                     if nip == cur_ip:
@@ -280,12 +281,12 @@ class Bench:
                     break
                 if top == cur_ip:
                     return hops if len(stack) == 1 else None
-                labels = cur.encap_labels(top)
+                labels = cur.forwarding.encap_labels(top)
                 if labels is None:
                     return None
                 stack.extend(reversed(labels))
                 break
-            nip = cur.next_hop(stack[-1])
+            nip = cur.forwarding.next_hop(stack[-1])
             if nip is None:
                 return None
             nxt, nxt_tid = self._handle(nip)
@@ -705,7 +706,7 @@ def _run(args: argparse.Namespace) -> int:
     graph = nx.readwrite.read_gml(args.gml)
     cluster = None
     if args.cluster:
-        from kira_emu.emulation.cluster import Cluster  # noqa: PLC0415
+        from ns_emu.cluster import Cluster  # noqa: PLC0415
 
         cluster = Cluster.load(args.cluster, args.host or socket.gethostname())
     # NodeIDs missing in the GML file are drawn from it: the same on all hosts

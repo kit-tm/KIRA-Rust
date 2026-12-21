@@ -25,8 +25,8 @@ import logging
 import time
 
 import pytest
-from kira_emu.emulation.switch import LinkBundle, SegmentLink
 from kira_emu.emulation.test import KIRATest
+from kira_emu.expected import Link, SegmentConnection
 from segment_checks import (
     knows_neighbors,
     neighbors,
@@ -75,11 +75,9 @@ def multilink(kirad_small_k, topos_dir) -> KIRATest:
     pytest.fail("multilink.gml didn't converge in 3 attempts")
 
 
-def bundles(test: KIRATest) -> list[tuple[str, str, LinkBundle]]:
+def bundles(test: KIRATest) -> list[tuple[str, str, Link]]:
     return [
-        (x, y, link)
-        for x, y, link in test.topology.links
-        if isinstance(link, LinkBundle)
+        (x, y, link) for x, y, link in test.logical.links() if len(link.connections) > 1
     ]
 
 
@@ -100,15 +98,15 @@ def underlay_states(test: KIRATest) -> dict[str, list]:
 
 def test_every_kind_of_parallel_link_is_emulated(multilink: KIRATest):
     kinds = {
-        (x, y): sorted(type(link).__name__ for link in bundle.links)
+        (x, y): sorted(type(c).__name__ for c in bundle.connections)
         for x, y, bundle in bundles(multilink)
     }
     assert kinds == {
-        ("k0", "k1"): ["KIRALink", "KIRALink"],
-        ("k1", "k2"): ["KIRALink", "SegmentLink"],
-        ("k2", "k3"): ["SegmentLink", "SegmentLink"],
-        ("k3", "k4"): ["SegmentLink", "SegmentLink"],
-        ("k4", "k5"): ["SegmentLink", "SegmentLink"],
+        ("k0", "k1"): ["CableConnection", "CableConnection"],
+        ("k1", "k2"): ["CableConnection", "SegmentConnection"],
+        ("k2", "k3"): ["SegmentConnection", "SegmentConnection"],
+        ("k3", "k4"): ["SegmentConnection", "SegmentConnection"],
+        ("k4", "k5"): ["SegmentConnection", "SegmentConnection"],
     }
 
 
@@ -158,11 +156,11 @@ def test_failover_of_the_link_in_use(
     """
     x, y = pair.split("-")
     a, b = multilink.topology.nodes[x], multilink.topology.nodes[y]
-    bundle = multilink.topology.links[x, y]
-    assert isinstance(bundle, LinkBundle)
+    bundle = multilink.logical.link(x, y)
+    assert len(bundle.connections) > 1
     used = route_dev(a, b)
-    link = next(link for link in bundle.links if link.id(a) == used)
-    if isinstance(link, SegmentLink):
+    link = next(c for c in bundle.connections if c.id(a) == used)
+    if isinstance(link, SegmentConnection):
         request.applymarker(pytest.mark.xfail(reason=SILENT_FAILOVER, strict=False))
     record_property("failed_link", str(link))
 
@@ -191,7 +189,7 @@ def test_failover_of_the_link_in_use(
 def test_failing_all_parallel_links(multilink: KIRATest):
     """Without any of their links, two nodes aren't neighbors anymore."""
     a, b = multilink.topology.nodes["k0"], multilink.topology.nodes["k1"]
-    multilink.topology.links["k0", "k1"].down()
+    multilink.logical.link("k0", "k1").down()
     assert wait_until(
         lambda: (
             b.node_id.hex() not in neighbors(a, state=None)

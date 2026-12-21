@@ -11,8 +11,8 @@ from typing import ClassVar
 import pytest
 from kira_common.paths import REPO_ROOT
 from kira_emu import requirements
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.node import KIRANode
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,7 @@ class ConnectivityHelpers:
     SERVICES: ClassVar[dict[str, Callable[[KIRANode], bool]]] = {
         "kirad": KIRANode.is_up,
         "kira-dht": lambda node: node.dht.is_up(),
-        "kira-dns": KIRANode.dns_is_up,
+        "kira-dns": lambda node: node.dns.is_up(),
         "kellyd": lambda node: node.api.kelly_is_up(),
     }
 
@@ -221,7 +221,7 @@ class ConnectivityHelpers:
         node_list = list(topology.nodes)
         # Only apply check function to two nodes in the same connected component
         if respect_connected_components:
-            conn = dict(topology.connected_components())
+            conn = dict(test.logical.connected_components())
             pairs = [
                 (src, dst)
                 for src in node_list
@@ -322,27 +322,6 @@ class ConnectivityHelpers:
 
         return pending
 
-    def converge(self, test, samples=60, timeout=60.0) -> bool:
-        """Waits until pings between random node pairs of the same component succeed.
-
-        Unlike `retry_sweep` it samples the pairs, so it scales to large topologies,
-        and it doesn't fail the test. Returns if a whole round of samples succeeded.
-        """
-        components = dict(test.topology.connected_components())
-        nodes = list(test.topology.nodes)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            pairs = []
-            for _ in range(samples):
-                src = random.choice(nodes)
-                same = [n for n in nodes if components[n] == components[src]]
-                pairs.append((src, random.choice(same)))
-            if all(self.ping_check(src, dst) for src, dst in pairs):
-                return True
-            time.sleep(1)
-        logger.warning("network did not converge within %s s", timeout)
-        return False
-
     @staticmethod
     def converge(test, timeout=60.0, interval=0.5):
         """Waits until every node knows its vicinity of the topology, at most `timeout`
@@ -358,11 +337,11 @@ class ConnectivityHelpers:
         topology = test.topology
 
         def knows_vicinity(node):
-            topo_node = topology.topology_nodes[topology.tid(node)]
+            vicinity = test.logical.vicinity(topology.tid(node))
             # a node whose API doesn't answer knows nothing
             return (
-                next(topo_node.unknown_vicinity(node), None) is None
-                and next(topo_node.unknown_vicinity_edges(node), None) is None
+                next(vicinity.unknown_nodes(node), None) is None
+                and next(vicinity.unknown_edges(node), None) is None
             )
 
         deadline = time.monotonic() + timeout

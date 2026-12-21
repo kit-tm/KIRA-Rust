@@ -11,8 +11,8 @@ from subprocess import PIPE
 
 import pytest
 from kira_common.domain import KeyIP, NodeID, get_ip_prefixes, key_owner
-from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.node import KIRANode
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +121,7 @@ def test_kbr_delivers_to_key_owner(  # noqa: PLR0914
         pytest.skip("KIRA's routing did not converge")
 
     nodes = list(test.topology.nodes)
-    components = dict(test.topology.connected_components())
+    components = dict(test.logical.connected_components())
     by_id = {node.node_id: node for node in nodes}
     receivers = Receivers(test, tmp_path)
     try:

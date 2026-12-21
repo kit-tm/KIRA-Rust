@@ -2,9 +2,9 @@
 with the carrier.
 
 `link.down(silent=True)` keeps the carrier of both ends up and drops the frames (see
-`KIRALink`), like a link over a switch or a medium that fails in between: kirad has no
-carrier loss to react to and notices the failure only by the missing messages of the
-neighbor. `link.down()` takes both ends down.
+`CableConnection`), like a link over a switch or a medium that fails in between: kirad
+has no carrier loss to react to and notices the failure only by the missing messages
+of the neighbor. `link.down()` takes both ends down.
 """
 
 import json
@@ -40,7 +40,7 @@ def triangle(kirad_small_k, topos_dir) -> KIRATest:
 
 def has_carrier(test: KIRATest, x: str, y: str) -> bool:
     node = test.topology.nodes[x]
-    ifname = test.topology.links[x, y].id(node)
+    ifname = test.logical.link(x, y).id(node)
     out = node.ip("-j", "link", "show", "dev", ifname).stdout
     return "LOWER_UP" in json.loads(out)[0]["flags"]
 
@@ -64,7 +64,7 @@ def test_link_down_and_up(triangle: KIRATest, silent: bool):
     """A link down drops the frames between its ends; silently, both keep the carrier.
     Up again, the frames pass.
     """
-    link = triangle.topology.links["0", "1"]
+    link = triangle.logical.link("0", "1")
     k0, k1 = triangle.topology.nodes["0"], triangle.topology.nodes["1"]
     ll_k1 = link_local(k1, link.id(k1))
     link.down(silent=silent)
@@ -87,7 +87,7 @@ def test_link_failure(triangle: KIRATest, silent: bool, record_property):
     and are neighbors again once the link is repaired.
     """
     k0, k1 = triangle.topology.nodes["0"], triangle.topology.nodes["1"]
-    link = triangle.topology.links["0", "1"]
+    link = triangle.logical.link("0", "1")
 
     link.down(silent=silent)
     timeout = SILENT_FAILURE_TIMEOUT if silent else CARRIER_FAILURE_TIMEOUT
@@ -116,7 +116,7 @@ def test_lost_neighbor_leaves_no_direct_route(
             pytest.mark.xfail(reason=STALE_NEIGHBOR_ROUTE, strict=False)
         )
     k0, k1 = triangle.topology.nodes["0"], triangle.topology.nodes["1"]
-    link = triangle.topology.links["0", "1"]
+    link = triangle.logical.link("0", "1")
     ifname = link.id(k0)
 
     link.down(silent=silent)

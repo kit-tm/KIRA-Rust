@@ -3,25 +3,16 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property, singledispatchmethod
-from types import EllipsisType
-from typing import ClassVar, overload
+from typing import ClassVar
 
-import networkx as nx
-from kira_common.domain import NodeID, NodeIP
+from kira_common.domain import NodeID, NodeIP, Path
 from kira_common.node_config import NodeConfig
 from networkx import Graph
 from networkx.classes.reportviews import OutEdgeView
+from ns_emu.topology import PhysicalTopology
 
-from kira_emu.domain.segments import LINKS_KEY as PHYSICAL_LINKS_ID
-from kira_emu.domain.segments import (
-    PointToPoint,
-    Segment,
-    SegmentPath,
-    split_switches,
-)
-from kira_emu.emulation.link import KIRALink
-from kira_emu.emulation.node import KIRANode
-from kira_emu.topology import KIRATopologyNode
+from kira_emu.domain.segments import Segment, split_switches
+from kira_emu.node import KIRANode
 
 # TODO: This should probably reside in kira_common and be independent of NeST
 
@@ -41,7 +32,7 @@ class KIRANodeView[T: str | int]:
         node = self._inner.topology.nodes[key][self._NODE_ID]
         if node is None:
             raise KeyError
-        assert type(node) is KIRANode
+        assert isinstance(node, KIRANode)
         return node
 
     @__getitem__.register
@@ -82,180 +73,13 @@ class KIRANodeView[T: str | int]:
     def __iter__(self) -> Iterator[KIRANode]:  # all initialized KIRANodes
         for _, node in self._inner.topology.nodes.data(self._NODE_ID):
             if node is not None:
-                assert type(node) is KIRANode
+                assert isinstance(node, KIRANode)
                 yield node
 
 
 @dataclass
-class KIRATopologyNodeView[T: str | int]:
-    _NODE_ID: ClassVar[str] = "node"
-    _inner: KIRATopology[T]
-
-    def get[D](self, key: T, default: D = None) -> KIRATopologyNode | D:
-        try:
-            return self[key]
-        except KeyError:
-            return default
-
-    @singledispatchmethod
-    def __getitem__(self, key: T | NodeID | NodeIP) -> KIRATopologyNode:
-        _ = key
-        raise NotImplementedError("__getitem__ only implemented for TID, NID and NIP")
-
-    @__getitem__.register
-    def by_tid(self, key: str | int) -> KIRATopologyNode:
-        return KIRATopologyNode(key, self._inner)
-
-    @__getitem__.register
-    def by_nid(self, key: NodeID) -> KIRATopologyNode:
-        for tid, cfg in self._inner.configs():
-            if cfg.node_id == key:
-                return self[tid]
-        raise KeyError
-
-    @__getitem__.register
-    def by_nip(self, key: NodeIP) -> KIRATopologyNode:
-        for tid, cfg in self._inner.configs():
-            if NodeIP(cfg.ipv6) == key:
-                return self[tid]
-        raise KeyError
-
-    def __iter__(self) -> Iterator[KIRATopologyNode]:
-        for n in self._inner.topology:
-            yield KIRATopologyNode(n, self._inner)
-
-
-@dataclass
-class KIRALinkView[T: str | int]:
-    _LINK_ID: ClassVar[str] = "link"
-    _inner: KIRATopology[T]
-
-    def links_of(self, of: T | None) -> Iterator[tuple[T, KIRALink]]:
-        return (
-            (tid, link)
-            for _, tid, link in self._inner.topology.edges(of, data=self._LINK_ID)
-        )
-
-    def get[D](self, x: T, y: T, default: D = None) -> KIRALink | D:
-        try:
-            return self[x, y]
-        except KeyError:
-            return default
-
-    def weight(self, x: T, y: T) -> int | None:
-        """
-        Returns one if a link between x and y exists and is up otherwise None.
-
-        This function can be used as `weights` argument in NetworkX functions
-        to hide edges in the topology where no KIRALink exists or is down.
-        """
-
-        link = self.get(x, y)
-        if link is not None and link.is_up():
-            return 1
-
-        return None  # disable edge
-
-    @overload
-    def __getitem__(
-        self, key: tuple[T, EllipsisType]
-    ) -> Iterator[tuple[T, KIRALink]]: ...
-
-    @overload
-    def __getitem__(
-        self, key: tuple[EllipsisType, T]
-    ) -> Iterator[tuple[T, KIRALink]]: ...
-
-    @overload
-    def __getitem__(self, key: tuple[T, T]) -> KIRALink: ...
-
-    def __getitem__(self, key):
-        x_tid, y_tid = key
-        if x_tid is ...:
-            assert y_tid is not ...
-            return self.links_of(y_tid)
-        if y_tid is ...:
-            assert x_tid is not ...
-            return self.links_of(x_tid)
-
-        return self._inner.topology.edges[x_tid, y_tid][self._LINK_ID]
-
-    def __setitem__(self, key: tuple[T, T], value: KIRALink) -> None:
-        x_tid, y_tid = key
-        self._inner.topology.edges[x_tid, y_tid][self._LINK_ID] = value
-
-    def __delitem__(self, key: tuple[T, T]) -> None:
-        x_tid, y_tid = key
-        del self._inner.topology.edges[x_tid, y_tid][self._LINK_ID]
-
-    def __iter__(self) -> Iterator[tuple[T, T, KIRALink]]:
-        for x_tid, y_tid, link in self._inner.topology.edges.data(self._LINK_ID):
-            if link is not None:
-                yield x_tid, y_tid, link
-
-
-@dataclass
-class PhysicalLinkView[T: str | int]:
-    """The point-to-point links and segment paths behind the edges of the topology.
-
-    Edges of topologies without switches and parallel links carry no list, as
-    `split_switches` leaves those graphs as they are: each stands for one link.
-    """
-
-    _PHYSICAL_LINKS_ID: ClassVar[str] = PHYSICAL_LINKS_ID
-    _inner: KIRATopology[T]
-
-    @staticmethod
-    def _links(
-        links: list[PointToPoint | SegmentPath[T]] | None,
-    ) -> list[PointToPoint | SegmentPath[T]]:
-        return [PointToPoint()] if links is None else links
-
-    def links_of(
-        self, of: T | None
-    ) -> Iterator[tuple[T, list[PointToPoint | SegmentPath[T]]]]:
-        return (
-            (tid, self._links(links))
-            for _, tid, links in self._inner.topology.edges(
-                of, data=self._PHYSICAL_LINKS_ID
-            )
-        )
-
-    @overload
-    def __getitem__(
-        self, key: tuple[T, EllipsisType]
-    ) -> Iterator[tuple[T, list[PointToPoint | SegmentPath[T]]]]: ...
-
-    @overload
-    def __getitem__(
-        self, key: tuple[EllipsisType, T]
-    ) -> Iterator[tuple[T, list[PointToPoint | SegmentPath[T]]]]: ...
-
-    @overload
-    def __getitem__(self, key: tuple[T, T]) -> list[PointToPoint | SegmentPath[T]]: ...
-
-    def __getitem__(self, key):
-        x_tid, y_tid = key
-        if x_tid is ...:
-            assert y_tid is not ...
-            return self.links_of(y_tid)
-        if y_tid is ...:
-            assert x_tid is not ...
-            return self.links_of(x_tid)
-
-        edge = self._inner.topology.edges[x_tid, y_tid]
-        return self._links(edge.get(self._PHYSICAL_LINKS_ID))
-
-    def __iter__(self) -> Iterator[tuple[T, T, list[PointToPoint | SegmentPath[T]]]]:
-        for x_tid, y_tid, links in self._inner.topology.edges.data(
-            self._PHYSICAL_LINKS_ID
-        ):
-            yield x_tid, y_tid, self._links(links)
-
-
-@dataclass
 class KIRATopology[T: str | int]:
-    """The topology of the kirad nodes and their links.
+    """The topology of the kirad nodes (see `kira_emu.expected` for its state).
 
     `topology` is the graph as kirad should see it: given a graph with switches (see
     `kira_emu.domain.segments`), the members of each segment are connected to each
@@ -290,13 +114,22 @@ class KIRATopology[T: str | int]:
     def nodes(self) -> KIRANodeView[T]:
         return KIRANodeView(self)
 
-    @cached_property
-    def topology_nodes(self) -> KIRATopologyNodeView[T]:
-        return KIRATopologyNodeView(self)
-
-    @cached_property
-    def links(self) -> KIRALinkView[T]:
-        return KIRALinkView(self)
+    def tid_of(self, key: T | NodeID | NodeIP) -> T:
+        """The topology id of the node with the id, NodeID or NodeIP, KeyError if
+        there is none. Nodes emulated on other hosts have one as well.
+        """
+        if isinstance(key, NodeID):
+            matches = (tid for tid, cfg in self.configs() if cfg.node_id == key)
+        elif isinstance(key, NodeIP):
+            matches = (tid for tid, cfg in self.configs() if NodeIP(cfg.ipv6) == key)
+        elif key in self.topology:
+            return key
+        else:
+            raise KeyError(key)
+        tid = next(matches, None)
+        if tid is None:
+            raise KeyError(key)
+        return tid
 
     def configs(self) -> Iterator[tuple[T, NodeConfig]]:
         for tid, cfg in self.topology.nodes.data(self._CONFIG_ID):
@@ -307,8 +140,9 @@ class KIRATopology[T: str | int]:
         return self.topology.edges
 
     @cached_property
-    def physical_links(self) -> PhysicalLinkView[T]:
-        return PhysicalLinkView(self)
+    def physical_topology(self) -> PhysicalTopology[T]:
+        """The nodes by kind and the cables of the graph as given."""
+        return PhysicalTopology(self.physical)
 
     def name(self, tid: T) -> str:
         """Name of the node, also of nodes emulated on other hosts."""
@@ -319,38 +153,16 @@ class KIRATopology[T: str | int]:
     def display(self, key: T | NodeID | NodeIP) -> str:
         """Name of the node with the topology id, NodeID or NodeIP, or `???`."""
         try:
-            return self.name(self.topology_nodes[key].tid)
+            return self.name(self.tid_of(key))
         except KeyError:
             return "???"
+
+    def display_path(self, path: Path | None) -> str:
+        """The names of the nodes of the path, `???` for an unknown path."""
+        if path is None:
+            return "???"
+        return ", ".join(self.display(hop) for hop in path)
 
     def is_local(self, tid: T) -> bool:
         """Whether the node is emulated on this host."""
         return self.nodes.get(tid) is not None
-
-    def component_ids(self) -> dict[T, int]:
-        """Connected component of each node (also remote ones) over links up."""
-        down_edges = list((u, v) for u, v, link in self.links if link.is_down())
-        graph = nx.restricted_view(self.topology, [], down_edges)
-        return {
-            tid: comp_id
-            for comp_id, component in enumerate(nx.connected_components(graph))
-            for tid in component
-        }
-
-    def connected_components(self) -> Iterator[tuple[KIRANode, int]]:
-        """Computes and yields the connected components of the topology.
-
-        This method filters out any links that are currently marked as down
-        using a restricted networkx view, evaluates the remaining connected
-        components, and assigns each node to its respective component ID.
-
-        Yields:
-            tuple[KIRANode, int]: A tuple containing the `KIRANode` instance
-            and its integer component identifier (ID).
-
-        Nodes emulated on other hosts are left out.
-        """
-        for tid, comp_id in self.component_ids().items():
-            node = self.nodes.get(tid)
-            if node is not None:
-                yield node, comp_id

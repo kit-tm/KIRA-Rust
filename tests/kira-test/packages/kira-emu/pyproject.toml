@@ -10,6 +10,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
   "kira-common",
+  "ns-emu",
   "networkx==3.6.1",
   "scipy==1.18.0",
   "term-image==0.7.2",

@@ -71,7 +71,7 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
 
     nodes = list(test.topology.nodes)
     by_id = {node.node_id.hex(): node for node in nodes}
-    components = dict(test.topology.connected_components())
+    components = dict(test.logical.connected_components())
     # the bucket refreshes need a few exploration rounds to find all nodes
     _wait_for_complete_buckets(nodes, components, timeout=60)
 
@@ -99,7 +99,7 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
                     # every hop of the path is a link of the topology
                     hops = [node, *(by_id[hop] for hop in contact["path"])]
                     for a, b in zip(hops, hops[1:], strict=False):
-                        assert test.topology.links.get(
+                        assert test.logical.get(
                             test.topology.tid(a), test.topology.tid(b)
                         ), f"path of {contact['id']} uses missing link {a}-{b}"
             # buckets that aren't full hold all nodes of their range once converged
@@ -143,7 +143,7 @@ def test_control_interface(kirad_small_k, kira_topo, conn_helpers, subtests):  #
         table = notification["underlay_neighbor_table"]
         return {n["id"] for n in table["neighbors"] if n["state"] == "bidirectional"}
 
-    link = test.topology.links.get(a, b)
+    link = test.logical.get(a, b)
     with node.kirad.monitor(
         underlay=True, timeout=10 + failure_grace([link])
     ) as notifications:
