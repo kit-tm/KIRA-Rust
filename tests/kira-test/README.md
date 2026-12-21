@@ -156,19 +156,32 @@ Two nodes may be connected more than once. They can have parallel point-to-point
 (the file then needs `multigraph 1`), a link next to a segment, several segments, or
 several ports in one segment. The test sees one link between them in its topology,
 which fails or repairs all of them (`LinkBundle`); the single links are in
-`link.links`.
+`link.links`. The physical links (veths, switch ports and trunks) are in
+`test.cables`, by their GML edge: `test.cable("k0", "s0")`, `test.cables_of("k0")`.
 
-In the shell, `switches` lists the switches with their ports and the groups learned by
-snooping. `switch s0 down` powers a switch off, so its ports lose the carrier. `switch
-s0 hang` stops it forwarding, while the ports keep the carrier. `switch s0 down k3`
-pulls the cable of k3. `down k0 k1` on two members of a segment drops only the frames
-between them. Switches and parallel links aren't supported with `--cluster`.
+Links can fail silently as well: `link.down(silent=True)` keeps the carrier of both
+ends up and drops every frame arriving at them (nftables, `netdev` ingress hook), like
+a link over a medium or switch that fails in between; `link.down()` takes both ends
+down. kirad notices a silent failure only by the missing messages, after 34–47 s
+(`test_silent.py`).
 
-Point-to-point links can fail silently as well: `link.down(silent=True)` (in the shell
-`down k0 k1 --silent`) keeps the carrier of both ends up and drops every frame arriving
-at them (nftables, `netdev` ingress hook), like a link over a medium or switch that
-fails in between; `link.down()` takes both ends down. kirad notices a silent failure
-only by the missing messages, after 34–47 s (`test_silent.py`).
+The shell works on the physical links. A link is named by its two ends, nodes or
+switches, and with only one end all its links are meant:
+
+- `down k0 s0` pulls the cable of k0 at s0 (the ends lose the carrier), `hang k0 s0`
+  lets it drop all frames while the carrier stays, `up k0 s0` repairs either.
+  `down k0 k1` pulls the veths between k0 and k1 (`--key 1` only the second of
+  parallel ones), `down s0 s1` the trunk, `down k0` all links of k0.
+- `block k0 k1` lets the switches drop the frames between two members of a segment,
+  while both keep their carrier and hear the others; `block --one-way k0 k1` drops
+  only the frames from k0 to k1 (a unidirectional link). `unblock` reverts it.
+- `links [k0]` lists the links with their state (`-` up, `✗` down, `~` hung) and the
+  blocked pairs (`✗` both ways, `✗→` one way).
+- `switch s0 down` powers a switch off, so its ports lose the carrier; `switch s0
+  hang` stops it forwarding while the ports keep the carrier. `switches` lists the
+  switches with their ports and the groups learned by snooping.
+
+Switches and parallel links aren't supported with `--cluster`.
 
 `generate_random_gml --switches N --ports K` adds N switches with ports to K random
 nodes. `test_switch.py` uses `switch-star.gml`, `switch-line.gml`,
@@ -255,7 +268,8 @@ Notes:
   (shown as `↷`). `pingall` pings the NodeIPs of all nodes, also on other hosts
   (`pingall --local` only local ones).
 - `link`, `down` and `up` change only the local end of a tunnel. That is enough to
-  cut the link, but the other host assumes it is still up in its own checks.
+  cut the link, but the other host assumes it is still up in its own checks. Tunnels
+  can't `hang`.
 
 ## Scale benchmark
 
