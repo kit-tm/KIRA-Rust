@@ -1139,7 +1139,7 @@ class DebugShell[T](Cmd):
             if isinstance(cable, VxlanLink):
                 line += f" (on host {cable.remote_host})"  # a is the local end
             print(line)
-        for link in self._blocked_links():
+        for link in self.test.blocked_links():
             a, b = link.nodes
             if x is not None and x not in self._tids(a, b):
                 continue
@@ -1153,13 +1153,6 @@ class DebugShell[T](Cmd):
 
     def _tids(self, *nodes: KIRANode) -> list[T]:
         return [self.test.topology.tid(node) for node in nodes]
-
-    def _blocked_links(self) -> list[SegmentLink]:
-        links = []
-        for _, _, link in self.test.topology.links:
-            parts = link.links if isinstance(link, LinkBundle) else [link]
-            links += [p for p in parts if isinstance(p, SegmentLink) and p.blocked()]
-        return links
 
     @property
     def _edge_parser(self) -> argparse.ArgumentParser:

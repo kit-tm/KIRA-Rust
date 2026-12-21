@@ -430,6 +430,16 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             if x in (a, b)
         ]
 
+    def blocked_links(self) -> list[SegmentLink]:
+        """The ways through segments whose switches drop frames between the members
+        (see `SegmentLink.block`).
+        """
+        links = []
+        for _, _, link in self.topology.links:
+            parts = link.links if isinstance(link, LinkBundle) else [link]
+            links += [p for p in parts if isinstance(p, SegmentLink) and p.blocked()]
+        return links
+
     def switch_port(self, node: T, switch: T, key: int = 0) -> SwitchPort:
         """The port of the node at the switch (the `key`th if there are more)."""
         return next(
