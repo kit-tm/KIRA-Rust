@@ -5,3 +5,12 @@ rustflags = ["--cfg", "tokio_unstable"]
 # https://github.com/flamegraph-rs/flamegraph#linux
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-Clink-arg=-Wl,--no-rosegment", "--cfg", "tokio_unstable"]
+
+# Static musl binaries are linked by Rust's own linker with the C runtime Rust ships for
+# these targets, so they cross-compile without a C toolchain of the target (no
+# dependency compiles C code).
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

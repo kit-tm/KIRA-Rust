@@ -257,7 +257,7 @@ git clone git@gitlab.kit.edu:kit/tm/telematics/kira/kira-rust.git
   Build the daemon and documentation from source (not required for building the container images),
   a full Rust toolchain is recommended.
 - [Docker](https://docs.docker.com/get-docker/):
-  Run examples, build container images, cross compile Debian packages.
+  Run examples, build container images.
 - [m4](https://pkgs.org/search/?q=%2Fusr%2Fbin%2Fm4): Install daemon, build Debian packages.
 - [dpkg-shlibdeps](https://pkgs.org/search/?q=%2Fusr%2Fbin%2Fdpkg-shlibdeps):
   Build Debian packages.
@@ -415,10 +415,7 @@ More information on the Python-based emulation can be found at [`kira-test`](tes
 [ULA]: https://datatracker.ietf.org/doc/html/rfc4193
 [rustdoc]: https://doc.rust-lang.org/rustdoc/index.html
 [Containernet]: https://containernet.github.io
-[cargo-cross]: https://github.com/cross-rs/cross
-[Docker]: https://www.docker.com/
-[Podman]: https://podman.io/
 [uv]: https://docs.astral.sh/uv/
 
 [^prod_executable_path]: The executable can be found at `target/release/kirad`
-[^arch]: `<TARGET>-unknown-linux-musl`, cross compilation is done using [cargo-cross] and requires [Docker] or [Podman].
+[^arch]: `<TARGET>-unknown-linux-musl`, cross-compiled by cargo with `rust-lld` (see `.cargo/config.toml`), no target toolchain or containers needed.
