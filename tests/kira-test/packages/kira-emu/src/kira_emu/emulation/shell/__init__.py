@@ -17,6 +17,7 @@ from kira_common.domain import (
 )
 from kira_common.paths import REPO_ROOT
 from ns_emu.netns.unshare import probe_netns_cap, unshare_emulation
+from ns_emu.topology import SWITCH_KEY
 
 from kira_emu import requirements
 
@@ -308,9 +309,10 @@ def run_shell() -> None:  # noqa: PLR0912, PLR0915
         # because you'd need veths (requires CAP_NET_ADMIN) or pasta (https://passt.top/passt/about/).
         unshared = False
 
-        # enable OTel for all nodes
-        for _, cfg in graph.nodes(data="config"):
-            cfg["otel"] = True
+        # enable OTel for all nodes, also those without a config; switches run nothing
+        for _, data in graph.nodes(data=True):
+            if not data.get(SWITCH_KEY):
+                data["config"] = {**(data.get("config") or {}), "otel": True}
 
     # import lazily to delay privilege checks of NeST after potential unshare
     from kira_emu.emulation.shell.kira_shell import KiraShell  # noqa: PLC0415
