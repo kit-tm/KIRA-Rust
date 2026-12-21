@@ -33,21 +33,23 @@ def with_argparser[S, R](
 
         @wraps(f)  # copy function meta-data like name, docs, ...
         def wrapper(self: S, arg: str | Namespace) -> R | None:
-            nonlocal active_parser
-            if active_parser is None:
-                if isinstance(parser, str):
-                    # dynamically look up parser
-                    active_parser = getattr(self, parser)
-
-                    active_parser.prog = f.__name__.removeprefix("do_")
-                    wrapper.__doc__ = active_parser.format_help()
-                else:
-                    raise ValueError("Unable to obtain active ArgumentParser")
+            if active_parser is not None:
+                instance_parser = active_parser
+            elif isinstance(parser, str):
+                # looked up once per instance: the parser refers to its test
+                parsers = self.__dict__.setdefault("_argparsers", {})
+                if parser not in parsers:
+                    parsers[parser] = getattr(self, parser)
+                    parsers[parser].prog = f.__name__.removeprefix("do_")
+                    wrapper.__doc__ = parsers[parser].format_help()
+                instance_parser = parsers[parser]
+            else:
+                raise ValueError("Unable to obtain active ArgumentParser")
 
             if type(arg) is str:
                 args = shlex.split(arg)
                 try:
-                    parsed_args = active_parser.parse_args(args)
+                    parsed_args = instance_parser.parse_args(args)
                 except SystemExit:  # prevent exit of argument parser
                     return None
                 except (ArgumentError, ArgumentTypeError) as e:
