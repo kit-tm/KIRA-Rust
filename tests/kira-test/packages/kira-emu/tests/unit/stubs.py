@@ -96,7 +96,8 @@ class StubTest:
                 switch.ports[port] = switch_port
                 emulated.ports[port] = switch_port
                 self.cables[port.node, port.switch, port.key] = switch_port
-            for x, y, key in segment.trunks:
+            for trunk_edge in segment.trunks:
+                x, y, key = trunk_edge.x, trunk_edge.y, trunk_edge.key
                 sx, sy = self.switches[x], self.switches[y]
                 trunk = SwitchTrunk(sx, sy, StubVeth(sx.ns, f"t-{y}", sy.ns, f"t-{x}"))
                 sx.trunks.append(trunk)

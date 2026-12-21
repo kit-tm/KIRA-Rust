@@ -30,13 +30,10 @@ from kira_common.domain import (
 from networkx import Graph
 from ns_emu import netns
 from ns_emu.netns import Namespace, Veth, valid_ifname
+from ns_emu.topology import TopologyError, bridge_options
 
 from kira_emu import requirements
-from kira_emu.domain.segments import (
-    SegmentPath,
-    TopologyError,
-    bridge_options,
-)
+from kira_emu.domain.segments import SegmentPath
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.cluster import Cluster
 from kira_emu.emulation.link import Cable, ForeignLink, KIRALink, VxlanLink
@@ -388,7 +385,8 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 switch.ports[port] = sp
                 emulated.ports[port] = sp
                 self.cables[port.node, port.switch, port.key] = sp
-            for x, y, key in segment.trunks:
+            for trunk_edge in segment.trunks:
+                x, y, key = trunk_edge.x, trunk_edge.y, trunk_edge.key
                 sx, sy = self.switches[x], self.switches[y]
                 veth = Veth(
                     sx.ns, bridge_ifname(sx, "t"), sy.ns, bridge_ifname(sy, "t")

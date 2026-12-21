@@ -3,13 +3,11 @@ import pytest
 from kira_emu.domain.segments import (
     LINKS_KEY,
     PointToPoint,
-    Port,
     SegmentPath,
-    TopologyError,
-    bridge_options,
     split_switches,
 )
 from kira_emu.domain.topology import KIRATopology
+from ns_emu.topology import Port, TopologyError
 
 
 def graph(
@@ -48,19 +46,6 @@ def test_members_of_a_segment_form_a_clique() -> None:
     assert segment.members == ["a", "b", "c"]
 
 
-def test_trunks_join_switches_to_one_segment() -> None:
-    g = graph(["a", "b", "c"], {"s0": {}, "s1": {}}, ["a-s0", "s0-s1", "b-s1", "c-s1"])
-    logical, [segment] = split_switches(g)
-
-    assert segment.name == "s0"
-    assert segment.switches == ["s0", "s1"]
-    a, b, c = Port("a", "s0"), Port("b", "s1"), Port("c", "s1")
-    assert segment.ports == [a, b, c]
-    assert segment.switch_path(a, c) == ["s0", "s1"]
-    assert segment.switch_path(b, c) == ["s1"]
-    assert logical.number_of_edges() == 3
-
-
 def test_two_segments_bridged_by_a_node() -> None:
     g = graph(["a", "r", "b"], {"s0": {}, "s1": {}}, ["a-s0", "r-s0", "r-s1", "b-s1"])
     logical, segments = split_switches(g)
@@ -69,29 +54,9 @@ def test_two_segments_bridged_by_a_node() -> None:
     assert nx.shortest_path_length(logical, "a", "b") == 2
 
 
-@pytest.mark.parametrize(
-    ("switches", "edges", "message"),
-    [
-        ({"s0": {"config": {}}}, ["a-s0"], "has a config"),
-        ({"s0": {"stp": 1}}, ["a-s0"], "unknown attributes"),
-        (
-            {"s0": {}, "s1": {}, "s2": {}},
-            ["s0-s1", "s1-s2", "s2-s0", "a-s0"],
-            "loop",
-        ),
-    ],
-)
-def test_topologies_that_cant_be_emulated(
-    switches: dict, edges: list[str], message: str
-) -> None:
-    g = graph(["a", "b"], switches, edges)
-    with pytest.raises(TopologyError, match=message):
-        split_switches(g)
-
-
-def test_parallel_trunks_are_a_loop() -> None:
-    g = graph(["a"], {"s0": {}, "s1": {}}, ["s0-s1", "s0-s1", "a-s0"], multi=True)
-    with pytest.raises(TopologyError, match="loop"):
+def test_switches_run_no_kirad() -> None:
+    g = graph(["a"], {"s0": {"config": {}}}, ["a-s0"])
+    with pytest.raises(TopologyError, match="unknown attributes"):
         split_switches(g)
 
 
@@ -126,24 +91,10 @@ def test_several_ports_in_one_segment() -> None:
     g = graph(["a", "b"], {"s0": {}, "s1": {}}, ["s0-s1", "a-s0", "a-s1", "b-s1"])
     logical, [segment] = split_switches(g)
 
-    assert segment.ports_of("a") == [Port("a", "s0"), Port("a", "s1")]
     paths = logical.edges["a", "b"][LINKS_KEY]
     assert {p.port("a") for p in paths} == {Port("a", "s0"), Port("a", "s1")}
     assert {p.port("b") for p in paths} == {Port("b", "s1")}
     assert not logical.has_edge("a", "a")
-
-
-def test_bridge_options() -> None:
-    assert bridge_options({"switch": 1}) == [
-        "stp_state", "0", "mcast_snooping", "0"
-    ]  # fmt: skip
-    assert bridge_options(
-        {"switch": 1, "snooping": 1, "querier": 1, "membership_interval": 2.5}
-    ) == [
-        "stp_state", "0", "mcast_snooping", "1",
-        "mcast_querier", "1",
-        "mcast_membership_interval", "250",
-    ]  # fmt: skip
 
 
 def test_topology_has_configs_only_of_kirad_nodes() -> None:
@@ -185,4 +136,3 @@ def test_gml_round_trip(tmp_path) -> None:
     )
     topology = KIRATopology(nx.read_gml(path))
     assert topology.segments["s0"].members == ["a", "b"]
-    assert bridge_options(topology.physical.nodes["s0"])[3] == "1"

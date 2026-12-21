@@ -1,5 +1,5 @@
 import networkx as nx
-from kira_emu.domain.segments import split_switches
+from kira_emu.domain.segments import segment_paths, split_switches
 from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.switch import (
     EmulatedSegment,
@@ -39,7 +39,9 @@ def segment() -> tuple[EmulatedSegment, dict[str, StubNamespace]]:
 
 def link_between(emulated: EmulatedSegment, x: str, y: str) -> SegmentLink:
     path = next(
-        p for p in emulated.segment.paths() if {port.node for port in p.ports} == {x, y}
+        p
+        for p in segment_paths(emulated.segment)
+        if {port.node for port in p.ports} == {x, y}
     )
     return SegmentLink(emulated, path)
 
