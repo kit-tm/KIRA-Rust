@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 from kira_emu.domain.segments import SegmentPath
-from kira_emu.emulation.switch import capture
 from kira_emu.emulation.test import KIRATest
+from ns_emu.network import capture
 from segment_checks import (
     expected_neighbors,
     ifindex,

@@ -142,7 +142,7 @@ def test_block_one_way_drops_only_the_frames_from_the_first(test, shell, capsys)
         "add",
         "element",
         "bridge",
-        "kiratest",
+        "nsemu",
         "blocked",
         "{ p0 . mac-k4 }",
     ) in s0

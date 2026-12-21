@@ -1,14 +1,8 @@
 import networkx as nx
 from kira_emu.domain.segments import segment_paths, split_switches
 from kira_emu.emulation.link import KIRALink
-from kira_emu.emulation.switch import (
-    EmulatedSegment,
-    KIRASwitch,
-    LinkBundle,
-    SegmentLink,
-    SwitchPort,
-    SwitchTrunk,
-)
+from kira_emu.emulation.switch import LinkBundle, SegmentLink
+from ns_emu.network import EmulatedSegment, Switch, SwitchPort, Trunk, VethCable
 from stubs import StubNamespace, StubVeth
 
 
@@ -22,7 +16,7 @@ def segment() -> tuple[EmulatedSegment, dict[str, StubNamespace]]:
     emulated = EmulatedSegment(seg)
     namespaces = {n: StubNamespace(n) for n in ("a", "b", "c", "s0", "s1")}
     for tid in seg.switches:
-        emulated.switches[tid] = KIRASwitch(tid, namespaces[tid])
+        emulated.switches[tid] = Switch(tid, namespaces[tid])
     for i, port in enumerate(seg.ports):
         switch = emulated.switches[port.switch]
         veth = StubVeth(namespaces[port.node], "eth", switch.ns, f"p{i}")
@@ -30,7 +24,7 @@ def segment() -> tuple[EmulatedSegment, dict[str, StubNamespace]]:
         switch.ports[port] = switch_port
         emulated.ports[port] = switch_port
     s0, s1 = emulated.switches["s0"], emulated.switches["s1"]
-    trunk = SwitchTrunk(s0, s1, StubVeth(s0.ns, "t0", s1.ns, "t0"))
+    trunk = Trunk(s0, s1, StubVeth(s0.ns, "t0", s1.ns, "t0"))
     s0.trunks.append(trunk)
     s1.trunks.append(trunk)
     emulated.trunks[frozenset(("s0", "s1"))] = trunk
@@ -121,9 +115,7 @@ def test_trunk_hangs_with_the_carrier_and_keeps_it_over_a_power_cycle() -> None:
     trunk.up()
     assert not trunk.hung()
     assert not ac.is_down()
-    assert ("nft", "delete", "chain", "netdev", "kiratest", "silent_t0") in ns[
-        "s0"
-    ].commands
+    assert ("nft", "delete", "chain", "netdev", "nsemu", "drop_t0") in ns["s0"].commands
 
 
 def test_pulled_trunk_loses_the_carrier() -> None:
@@ -139,7 +131,11 @@ def test_pulled_trunk_loses_the_carrier() -> None:
 
 def test_bundle_is_down_once_all_its_links_are() -> None:
     first, second = (
-        KIRALink("a", "b", StubVeth(StubNamespace("a"), "x", StubNamespace("b"), "y"))
+        KIRALink(
+            "a",
+            "b",
+            VethCable(StubVeth(StubNamespace("a"), "x", StubNamespace("b"), "y")),
+        )
         for _ in range(2)
     )
     bundle = LinkBundle([first, second])

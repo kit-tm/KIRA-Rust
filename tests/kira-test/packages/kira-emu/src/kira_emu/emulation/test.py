@@ -30,23 +30,26 @@ from kira_common.domain import (
 from networkx import Graph
 from ns_emu import netns
 from ns_emu.netns import Namespace, Veth, valid_ifname
+from ns_emu.network import (
+    BRIDGE,
+    Cable,
+    EmulatedSegment,
+    ForeignCable,
+    Switch,
+    SwitchPort,
+    Trunk,
+    VethCable,
+    VxlanCable,
+)
 from ns_emu.topology import TopologyError, bridge_options
 
 from kira_emu import requirements
 from kira_emu.domain.segments import SegmentPath
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.cluster import Cluster
-from kira_emu.emulation.link import Cable, ForeignLink, KIRALink, VxlanLink
+from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
-from kira_emu.emulation.switch import (
-    BRIDGE,
-    EmulatedSegment,
-    KIRASwitch,
-    LinkBundle,
-    SegmentLink,
-    SwitchPort,
-    SwitchTrunk,
-)
+from kira_emu.emulation.switch import LinkBundle, SegmentLink
 
 logger = logging.getLogger(__name__)
 
@@ -206,9 +209,9 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                 veths.append(veth)
                 interfaces[nx].append(if_x)
                 interfaces[ny].append(if_y)
-                link = KIRALink(nx, ny, veth)
-                self.cables[x, y, spec.key] = link
-                links.append(link)
+                cable = VethCable(veth)
+                self.cables[x, y, spec.key] = cable
+                links.append(KIRALink(nx, ny, cable))
             self.topology.links[x, y] = (
                 links[0] if len(links) == 1 else LinkBundle(links)
             )
@@ -333,7 +336,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         and a list of all veth pairs to connect.
         """
 
-        self.switches: dict[T, KIRASwitch] = {}
+        self.switches: dict[T, Switch] = {}
         self.segments: dict[str, EmulatedSegment] = {}
         physical = self.topology.physical
 
@@ -343,7 +346,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             self.segments[segment.name] = emulated
             for tid in segment.switches:
                 ns = Namespace(f"{self._ns_prefix}-s{len(self.switches)}")
-                switch = KIRASwitch(tid, ns)
+                switch = Switch(tid, ns)
                 self.switches[tid] = switch
                 emulated.switches[tid] = switch
         if not self.switches:
@@ -359,7 +362,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             netns.ip_batch([f"link add {BRIDGE} type bridge {options}"], switch.ns)
             switch_interfaces[switch.ns] = [BRIDGE]
 
-        def bridge_ifname(switch: KIRASwitch, prefix: str) -> str:
+        def bridge_ifname(switch: Switch, prefix: str) -> str:
             # ports and trunks numbered in the bridge's namespace
             ifname = f"{prefix}{len(switch_interfaces[switch.ns])}"
             switch_interfaces[switch.ns].append(ifname)
@@ -392,7 +395,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
                     sx.ns, bridge_ifname(sx, "t"), sy.ns, bridge_ifname(sy, "t")
                 )
                 veths.append(veth)
-                trunk = SwitchTrunk(sx, sy, veth)
+                trunk = Trunk(sx, sy, veth)
                 self.cables[x, y, key] = trunk
                 sx.trunks.append(trunk)
                 sy.trunks.append(trunk)
@@ -455,15 +458,17 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         for link in cross_links:
             node = self.topology.nodes[link.local_tid]
             ifname = cluster.create_vxlan(link, node)
-            vxlan = VxlanLink(node, ifname, link.remote_host.name)
-            self.topology.links[link.local_tid, link.remote_tid] = vxlan
+            vxlan = VxlanCable(node, ifname, link.remote_host.name)
+            self.topology.links[link.local_tid, link.remote_tid] = KIRALink(
+                node, None, vxlan
+            )
             self.cables[link.local_tid, link.remote_tid, 0] = vxlan
 
         # the theoretical view of the vicinities needs the links beyond this host
         for x, y in graph.edges():
             if not (cluster.is_local(x) or cluster.is_local(y)):
-                foreign = ForeignLink(cluster.host_of(x), cluster.host_of(y))
-                self.topology.links[x, y] = foreign
+                foreign = ForeignCable(cluster.host_of(x), cluster.host_of(y))
+                self.topology.links[x, y] = KIRALink(None, None, foreign)
                 self.cables[x, y, 0] = foreign
 
     def __enter__(self) -> Self:

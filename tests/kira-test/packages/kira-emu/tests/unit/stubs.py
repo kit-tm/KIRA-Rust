@@ -11,15 +11,9 @@ from kira_emu.domain.segments import SegmentPath
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
-from kira_emu.emulation.switch import (
-    EmulatedSegment,
-    KIRASwitch,
-    LinkBundle,
-    SegmentLink,
-    SwitchPort,
-    SwitchTrunk,
-)
+from kira_emu.emulation.switch import LinkBundle, SegmentLink
 from kira_emu.emulation.test import KIRATest
+from ns_emu.network import EmulatedSegment, Switch, SwitchPort, Trunk, VethCable
 
 
 class StubNamespace:
@@ -82,7 +76,7 @@ class StubTest:
             emulated = EmulatedSegment(segment)
             self.segments[segment.name] = emulated
             for tid in segment.switches:
-                switch = KIRASwitch(tid, self.ns(tid))
+                switch = Switch(tid, self.ns(tid))
                 self.switches[tid] = switch
                 emulated.switches[tid] = switch
             for i, port in enumerate(segment.ports):
@@ -99,7 +93,7 @@ class StubTest:
             for trunk_edge in segment.trunks:
                 x, y, key = trunk_edge.x, trunk_edge.y, trunk_edge.key
                 sx, sy = self.switches[x], self.switches[y]
-                trunk = SwitchTrunk(sx, sy, StubVeth(sx.ns, f"t-{y}", sy.ns, f"t-{x}"))
+                trunk = Trunk(sx, sy, StubVeth(sx.ns, f"t-{y}", sy.ns, f"t-{x}"))
                 sx.trunks.append(trunk)
                 sy.trunks.append(trunk)
                 emulated.trunks[frozenset((x, y))] = trunk
@@ -114,9 +108,9 @@ class StubTest:
                     links.append(SegmentLink(self.segments[spec.segment], spec))
                     continue
                 veth = StubVeth(self.ns(x), f"to-{y}", self.ns(y), f"to-{x}")
-                link = KIRALink(nodes[x], nodes[y], veth)
-                self.cables[x, y, spec.key] = link
-                links.append(link)
+                cable = VethCable(veth)
+                self.cables[x, y, spec.key] = cable
+                links.append(KIRALink(nodes[x], nodes[y], cable))
             self.topology.links[x, y] = (
                 links[0] if len(links) == 1 else LinkBundle(links)
             )

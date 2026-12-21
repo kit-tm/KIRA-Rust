@@ -28,12 +28,13 @@ from kira_common.domain.forwarding import (
     PathIDSwapEntry,
 )
 from ns_emu import netns
+from ns_emu.network import Cable, ForeignCable, VxlanCable
 from PIL import Image
 from term_image.image import AutoImage
 
 from kira_emu.emulation.imager import KIRAImager
 from kira_emu.emulation.kelly_gui import KellyGuiProxy, component_topology, netns_path
-from kira_emu.emulation.link import Cable, ForeignLink, KIRALink, VxlanLink
+from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import (
     DhtError,
     EntryType,
@@ -1131,12 +1132,12 @@ class DebugShell[T](Cmd):
     def do_links(self, args: argparse.Namespace) -> None:
         x = args.x
         for (a, b, key), cable in self.test.cables.items():
-            if isinstance(cable, ForeignLink):
+            if isinstance(cable, ForeignCable):
                 continue  # listed by the other hosts
             if x is not None and x not in (a, b):
                 continue
             line = self._cable_name(a, b, key, self._symbol(cable))
-            if isinstance(cable, VxlanLink):
+            if isinstance(cable, VxlanCable):
                 line += f" (on host {cable.remote_host})"  # a is the local end
             print(line)
         for link in self.test.blocked_links():
