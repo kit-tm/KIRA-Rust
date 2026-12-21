@@ -24,6 +24,7 @@ use std::{
         Write,
     },
     net::Ipv6Addr,
+    time::Duration,
 };
 
 use binrw::{
@@ -402,6 +403,25 @@ pub enum SyncContent {
     /// With their values.
     #[brw(magic = 2u8)]
     Values(List<WireUnit>),
+}
+
+impl Request {
+    /// The request `elapsed` later: the remaining lifetimes it carries are that much
+    /// shorter, so that a repeated request extends no lifetime.
+    pub fn age(&mut self, elapsed: Duration) {
+        let Self::Sync(sync) = self else {
+            return;
+        };
+        let age = |digest: &mut WireDigest| {
+            digest.remaining = Duration::from(digest.remaining)
+                .saturating_sub(elapsed)
+                .into();
+        };
+        match &mut sync.content {
+            SyncContent::Digest(digests) => digests.0.iter_mut().for_each(age),
+            SyncContent::Values(units) => units.0.iter_mut().for_each(|unit| age(&mut unit.digest)),
+        }
+    }
 }
 
 /// Metadata of a unit in a digest.
