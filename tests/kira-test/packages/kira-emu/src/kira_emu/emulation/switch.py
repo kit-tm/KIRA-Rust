@@ -36,10 +36,11 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 from functools import cached_property
 
+from ns_emu.netns import Namespace, Veth
+
 from kira_emu.domain.segments import Port, Segment, SegmentPath
 from kira_emu.emulation.link import KIRALink, drop_ingress
 from kira_emu.emulation.node import KIRANode
-from kira_emu.netns import Namespace, Veth
 
 logger = logging.getLogger(__name__)
 

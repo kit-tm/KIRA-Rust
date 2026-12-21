@@ -59,9 +59,8 @@ from kira_common.domain.forwarding import (
 )
 from kira_common.node_config import NodeConfig
 from networkx import Graph
-
-from kira_emu import netns
-from kira_emu.netns import Namespace
+from ns_emu import netns
+from ns_emu.netns import Namespace
 
 logger = logging.getLogger(__name__)
 

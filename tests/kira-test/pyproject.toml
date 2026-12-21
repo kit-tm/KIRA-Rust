@@ -20,6 +20,7 @@ members = ["packages/*"]
 kira-emu = { workspace = true }
 kira-common = { workspace = true }
 kira-gml = { workspace = true }
+ns-emu = { workspace = true }
 
 [[tool.uv.index]]
 name = "gitlab"

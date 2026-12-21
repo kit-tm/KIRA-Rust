@@ -1,16 +1,17 @@
+"""Running the emulation rootless, in user, network and mount namespaces of its own."""
+
 import ctypes
 import ctypes.util
 import os
 import subprocess
 import sys
-from pathlib import Path
+
+from ns_emu.netns.namespace import NETNS_DIR
 
 # exit codes
 ERR_CMD_FAILED = 1
 ERR_UNSHARE_FAILED = 2
 ERR_PERM = 3
-
-IP_NETNS_PINS_DIR = Path("/var/run/netns")
 
 
 def probe_netns_cap() -> bool:
@@ -72,7 +73,7 @@ def unshare_emulation() -> bool:
 
     # create mount-point
     try:
-        IP_NETNS_PINS_DIR.mkdir(parents=True, exist_ok=True)
+        NETNS_DIR.mkdir(parents=True, exist_ok=True)
     except PermissionError:
         print(
             "Error: Unable to create mount-point /var/run/netns. ",
@@ -92,7 +93,7 @@ def unshare_emulation() -> bool:
     #           const char *filesystemtype, unsigned long mountflags,
     #           const void *_Nullable data);
     source = "tmpfs"
-    target = IP_NETNS_PINS_DIR.as_posix()
+    target = NETNS_DIR.as_posix()
     filesystemtype = "tmpfs"
     mountflags = 0
     data = None

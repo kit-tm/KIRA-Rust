@@ -16,9 +16,9 @@ from kira_common.domain import (
     parse_ip_prefix,
 )
 from kira_common.paths import REPO_ROOT
+from ns_emu.netns.unshare import probe_netns_cap, unshare_emulation
 
 from kira_emu import requirements
-from kira_emu.unshare import probe_netns_cap, unshare_emulation
 
 if TYPE_CHECKING:
     from kira_emu.emulation.cluster import Cluster

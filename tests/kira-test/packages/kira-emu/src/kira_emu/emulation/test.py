@@ -28,8 +28,10 @@ from kira_common.domain import (
     set_ip_prefixes,
 )
 from networkx import Graph
+from ns_emu import netns
+from ns_emu.netns import Namespace, Veth, valid_ifname
 
-from kira_emu import netns, requirements
+from kira_emu import requirements
 from kira_emu.domain.segments import (
     SegmentPath,
     TopologyError,
@@ -48,7 +50,6 @@ from kira_emu.emulation.switch import (
     SwitchPort,
     SwitchTrunk,
 )
-from kira_emu.netns import Namespace, Veth, valid_ifname
 
 logger = logging.getLogger(__name__)
 

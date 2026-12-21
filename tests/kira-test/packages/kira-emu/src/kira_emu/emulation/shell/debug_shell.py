@@ -27,10 +27,10 @@ from kira_common.domain.forwarding import (
     PathIDFwdEntry,
     PathIDSwapEntry,
 )
+from ns_emu import netns
 from PIL import Image
 from term_image.image import AutoImage
 
-from kira_emu import netns
 from kira_emu.emulation.imager import KIRAImager
 from kira_emu.emulation.kelly_gui import KellyGuiProxy, component_topology, netns_path
 from kira_emu.emulation.link import Cable, ForeignLink, KIRALink, VxlanLink

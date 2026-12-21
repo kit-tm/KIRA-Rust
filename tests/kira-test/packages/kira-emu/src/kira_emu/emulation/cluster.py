@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, Any
 import networkx as nx
 
 if TYPE_CHECKING:
-    from kira_emu.netns import Namespace
+    from ns_emu.netns import Namespace
 
 logger = logging.getLogger(__name__)
 

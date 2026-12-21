@@ -3,8 +3,9 @@ from __future__ import annotations
 import re
 from typing import Protocol
 
+from ns_emu.netns import Namespace, Veth
+
 from kira_emu.emulation.node import KIRANode
-from kira_emu.netns import Namespace, Veth
 
 # nftables table in the namespaces of the nodes that drops the frames of silently
 # failed links

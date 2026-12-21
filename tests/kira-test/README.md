@@ -2,7 +2,16 @@
 
 This is a Python project managed by [uv] for testing the behavior of the
 `kirad` Rust daemon in emulated topologies: every node is a network [namespace][namespaces]
-running `kirad`, every link a veth pair (see `kira_emu/netns.py`).
+running `kirad`, every link a veth pair.
+
+The workspace has four packages:
+
+- `ns-emu`: the generic emulation of networks in Linux network namespaces, free of
+  anything specific to KIRA (see its [README](packages/ns-emu/README.md)).
+- `kira-emu`: the emulation of KIRA networks on top of it, the `kiratest` shell and
+  the integration tests.
+- `kira-common`: the definitions of KIRA the other packages share (NodeIDs, IPs).
+- `kira-gml`: tools to generate and alter GML topologies.
 
 # Dependencies
 
