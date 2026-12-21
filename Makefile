@@ -105,8 +105,9 @@ cargo-%:
 
 .PHONY: build-debian-%
 build-debian-%: override PREFIX = /usr
-build-debian-%: cargo-cross $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(DNS_PKG_PREFIX)/kira-dns.service
-	cross build --target $*-unknown-linux-musl --release --package kirad --package kira-dht --package kira-dns
+build-debian-%: $(KIRAD_PKG_PREFIX)/kirad.service $(KIRAD_PKG_PREFIX)/kirad@.service $(DHT_PKG_PREFIX)/kira-dht.service $(DNS_PKG_PREFIX)/kira-dns.service
+	rustup target add $*-unknown-linux-musl
+	cargo build --target $*-unknown-linux-musl --release --package kirad --package kira-dht --package kira-dns
 
 .PHONY: pkg-debian-%
 pkg-debian-%: build-debian-% cargo-cargo-deb
