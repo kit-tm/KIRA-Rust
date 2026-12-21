@@ -168,9 +168,10 @@ impl Dht {
         let (Some(own), false) = (self.origin(), holders.is_empty()) else {
             return self.undefer(key);
         };
-        // the owner waits: one retry, as a replica that doesn't answer may be gone
+        // done before the owner gives up, as a replica that doesn't answer may be gone; but
+        // if all pulls got lost, the element would start the Array anew
         let policy = RetryPolicy {
-            retries: 1,
+            retries: self.config.direct_retry.retries.min(3),
             ..self.config.direct_retry
         };
         for from in holders {

@@ -511,7 +511,7 @@ one before, or none while the revision is above 1, missed revisions: e.g. a new 
 seeded yet, or a replica that became root after missing a `Replicate`. Applying the element would
 create the root's revision without the elements it missed, which its replicas then take as
 authoritative. So the root MUST defer the `Publish` instead: it pulls the entry from its *k* closest
-contacts to the key, each `Pull` retried once, and applies the `Publish` once it holds the revision
+contacts to the key, each `Pull` retried 3 times, and applies the `Publish` once it holds the revision
 before, or once all pulls are done: then the base is gone, e.g. expired, and the element starts the
 Array anew. A repeated `Publish` of the origin replaces the deferred one, and later publications of
 the key wait behind it.
