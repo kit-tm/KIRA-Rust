@@ -252,7 +252,7 @@ class Bench:
     def _handle(self, ip: NodeIP) -> tuple[Any, Hashable]:
         """The local node or a proxy of the remote node with the NodeIP, and its tid."""
         topo = self.test.topology
-        tid = topo.topology_nodes[ip].tid
+        tid = topo.tid_of(ip)
         node = topo.nodes.get(tid)
         if node is not None:
             return node, tid

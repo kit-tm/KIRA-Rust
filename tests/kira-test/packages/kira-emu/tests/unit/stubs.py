@@ -10,6 +10,7 @@ from kira_common.node_config import NodeConfig
 from kira_emu.domain.topology import KIRATopology
 from kira_emu.emulation.node import KIRANode
 from kira_emu.emulation.test import KIRATest
+from kira_emu.expected import LogicalView
 from ns_emu.netns import Veth
 from ns_emu.network import Network
 from ns_emu.network.builders import HostBuilder, SwitchBuilder
@@ -82,7 +83,6 @@ class StubTest:
     cables = KIRATest.cables
     switches = KIRATest.switches
     segments = KIRATest.segments
-    _link_topology = KIRATest._link_topology
     cluster = None
 
     def __init__(self, graph: nx.Graph) -> None:
@@ -106,7 +106,12 @@ class StubTest:
             steps=[BuildDevices(), BuildSegments(), BuildCables()],
         )
         self.network.setup()
-        self._link_topology()
+        self.logical = LogicalView(
+            self.topology.topology,
+            self.network,
+            self.topology.nodes.get,
+            self.topology.tid_of,
+        )
 
     def ns(self, name: str) -> StubNamespace | StubNode:
         return self.namespaces.setdefault(name, StubNamespace(name))

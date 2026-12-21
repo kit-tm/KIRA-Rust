@@ -133,11 +133,10 @@ class KIRAImager[T]:
 
     def image_vicinity(self, of: T, dpi: int = 200) -> io.BytesIO:
         topology = self.test.topology.topology
-        node = self.test.topology.topology_nodes[of]
-        vicinity = list(node.vicinity())
-        vicinity_edges = list(node.vicinity_edges())
+        expected = self.test.logical.vicinity(of)
+        vicinity = list(expected.nodes())
+        vicinity_edges = list(expected.edges())
         root = of
-        assert root == node.tid
 
         # draw other parts with their defaults first
         nx.draw_networkx(self.test.topology.topology, pos=self.pos, font_color="w")
@@ -167,12 +166,12 @@ class KIRAImager[T]:
 
     def image_node(self, node: KIRANode, dpi: int = 200) -> io.BytesIO:
         root = self.test.topology.tid(node)
-        tnode = self.test.topology.topology_nodes[root]
+        expected = self.test.logical.vicinity(root)
 
-        known_vicinity = tnode.known_vicinity(node)
-        unknown_vicinity = tnode.unknown_vicinity(node)
-        known_edges = tnode.known_vicinity_edges(node)
-        unknown_edges = tnode.unknown_vicinity_edges(node)
+        known_vicinity = expected.known_nodes(node)
+        unknown_vicinity = expected.unknown_nodes(node)
+        known_edges = expected.known_edges(node)
+        unknown_edges = expected.unknown_edges(node)
 
         # draw other parts with their defaults first
         nx.draw_networkx(self.test.topology.topology, pos=self.pos, font_color="w")

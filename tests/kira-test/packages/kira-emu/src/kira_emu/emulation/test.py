@@ -50,11 +50,9 @@ from ns_emu.topology import TopologyError
 
 from kira_emu import requirements
 from kira_emu.domain.node_names import config_names
-from kira_emu.domain.segments import SegmentPath
 from kira_emu.domain.topology import KIRATopology
-from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import KIRANode
-from kira_emu.emulation.switch import LinkBundle, SegmentLink
+from kira_emu.expected import LogicalView, SegmentConnection
 
 logger = logging.getLogger(__name__)
 
@@ -169,11 +167,16 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         # deleted on close() from here on, also if the setup fails
         self.network = self._network(cluster)
         self.network.setup()
-        self._link_topology()
+        self.logical: LogicalView[T] = LogicalView(
+            self.topology.topology,
+            self.network,
+            self.topology.nodes.get,
+            self.topology.tid_of,
+        )
 
         # an entry for every neighbor and the multicast group on each interface
         neighbor_entries = sum(
-            len(links) for _, _, links in self.topology.physical_links
+            len(link.connections) for _, _, link in self.logical.links()
         )
         for problem in requirements.neighbor_limits(
             len(self.network.hosts), 2 * neighbor_entries
@@ -276,30 +279,6 @@ class KIRATest[T]:  # T = topology id type, usually int or str
             steps=steps,
         )
 
-    def _link_topology(self) -> None:
-        """Gives each edge of the topology as kirad sees it its link over the cables
-        and segments of the network.
-        """
-        for x, y, specs in self.topology.physical_links:
-            # the node emulated here first, if only one is (VXLAN cables)
-            a, b = sorted((x, y), key=lambda tid: tid not in self.network.hosts)
-            na, nb = (
-                self.topology.nodes[t] if t in self.network.hosts else None
-                for t in (a, b)
-            )
-            links: list[KIRALink] = []
-            for spec in specs:
-                if isinstance(spec, SegmentPath):
-                    segment = self.network.segments[spec.segment]
-                    links.append(SegmentLink(segment, spec))
-                else:
-                    cable = self.network.cable(x, y, spec.key)
-                    assert cable is not None
-                    links.append(KIRALink(na, nb, cable))
-            self.topology.links[a, b] = (
-                links[0] if len(links) == 1 else LinkBundle(links)
-            )
-
     @property
     def cables(self) -> dict[tuple[T, T, int], Cable]:
         """The physical links by their edge (x, y, key) of the GML graph."""
@@ -336,15 +315,16 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         """The physical links of the node or switch x: the other end, key, link."""
         return self.network.cables_of(x)
 
-    def blocked_links(self) -> list[SegmentLink]:
+    def blocked_links(self) -> list[SegmentConnection]:
         """The ways through segments whose switches drop frames between the members
-        (see `SegmentLink.block`).
+        (see `SegmentConnection.block`).
         """
-        links = []
-        for _, _, link in self.topology.links:
-            parts = link.links if isinstance(link, LinkBundle) else [link]
-            links += [p for p in parts if isinstance(p, SegmentLink) and p.blocked()]
-        return links
+        return [
+            connection
+            for _, _, link in self.logical.links()
+            for connection in link.segment_connections()
+            if connection.blocked()
+        ]
 
     def switch_port(self, node: T, switch: T, key: int = 0) -> SwitchPort:
         """The port of the node at the switch (the `key`th if there are more)."""
@@ -547,7 +527,7 @@ class KIRATest[T]:  # T = topology id type, usually int or str
         if self.cluster is None:
             return None
         try:
-            tid = self.topology.topology_nodes[ip].tid
+            tid = self.topology.tid_of(ip)
         except KeyError:
             return None
         host = self.cluster.host_of(tid)

@@ -1,13 +1,10 @@
 import networkx as nx
 import pytest
-from kira_emu.domain.segments import (
-    LINKS_KEY,
-    PointToPoint,
-    SegmentPath,
-    split_switches,
-)
+from kira_emu.domain.segments import SegmentPath, split_switches
 from kira_emu.domain.topology import KIRATopology
+from kira_emu.expected import SegmentConnection
 from ns_emu.topology import Port, TopologyError
+from stubs import StubTest
 
 
 def graph(
@@ -21,6 +18,17 @@ def graph(
         g.add_node(s, switch=1, **attributes)
     g.add_edges_from(edge.split("-") for edge in edges)
     return g
+
+
+def connections(g: nx.Graph, x: str, y: str) -> list[SegmentPath | str]:
+    """What the edge between x and y stands for: "cable" or a path through a
+    segment.
+    """
+    link = StubTest(g).logical.link(x, y)
+    return [
+        c.path if isinstance(c, SegmentConnection) else "cable"
+        for c in link.connections
+    ]
 
 
 def test_without_switches_the_graph_is_kept() -> None:
@@ -38,10 +46,10 @@ def test_members_of_a_segment_form_a_clique() -> None:
     assert {frozenset(e) for e in logical.edges} == {
         frozenset(e) for e in [("a", "b"), ("a", "c"), ("b", "c"), ("c", "d")]
     }
-    assert logical.edges["a", "b"][LINKS_KEY] == [
+    assert connections(g, "a", "b") == [
         SegmentPath("s0", (Port("a", "s0"), Port("b", "s0")))
     ]
-    assert logical.edges["c", "d"][LINKS_KEY] == [PointToPoint()]
+    assert connections(g, "c", "d") == ["cable"]
     assert logical.nodes["a"]["config"] == {"name": "a"}
     assert segment.members == ["a", "b", "c"]
 
@@ -65,16 +73,14 @@ def test_parallel_point_to_point_links() -> None:
     logical, segments = split_switches(g)
 
     assert not logical.is_multigraph()
-    assert logical.edges["a", "b"][LINKS_KEY] == [PointToPoint(0), PointToPoint(1)]
+    assert connections(g, "a", "b") == ["cable", "cable"]
     assert segments == []
 
 
 def test_link_and_segment_in_parallel() -> None:
     g = graph(["a", "b", "c"], {"s0": {}}, ["a-b", "a-s0", "b-s0", "c-s0"])
-    logical, _ = split_switches(g)
-
-    assert logical.edges["a", "b"][LINKS_KEY] == [
-        PointToPoint(),
+    assert connections(g, "a", "b") == [
+        "cable",
         SegmentPath("s0", (Port("a", "s0"), Port("b", "s0"))),
     ]
 
@@ -84,14 +90,14 @@ def test_two_segments_in_parallel() -> None:
     logical, segments = split_switches(g)
 
     assert [s.name for s in segments] == ["s0", "s1"]
-    assert [p.segment for p in logical.edges["a", "b"][LINKS_KEY]] == ["s0", "s1"]
+    assert [p.segment for p in connections(g, "a", "b")] == ["s0", "s1"]
 
 
 def test_several_ports_in_one_segment() -> None:
     g = graph(["a", "b"], {"s0": {}, "s1": {}}, ["s0-s1", "a-s0", "a-s1", "b-s1"])
     logical, [segment] = split_switches(g)
 
-    paths = logical.edges["a", "b"][LINKS_KEY]
+    paths = connections(g, "a", "b")
     assert {p.port("a") for p in paths} == {Port("a", "s0"), Port("a", "s1")}
     assert {p.port("b") for p in paths} == {Port("b", "s1")}
     assert not logical.has_edge("a", "a")
@@ -103,24 +109,6 @@ def test_topology_has_configs_only_of_kirad_nodes() -> None:
 
     assert [tid for tid, _ in topology.configs()] == ["a", "b", "c"]
     assert topology.physical is g
-    [path] = topology.physical_links["a", "b"]
-    assert isinstance(path, SegmentPath)
-    assert path.segment == "s0"
-    assert topology.physical_links["b", "c"] == [PointToPoint()]
-
-
-def test_every_link_of_a_topology_without_switches_is_point_to_point() -> None:
-    topology = KIRATopology(graph(["a", "b", "c"], {}, ["a-b", "b-c"]))
-
-    assert list(topology.physical_links) == [
-        ("a", "b", [PointToPoint()]),
-        ("b", "c", [PointToPoint()]),
-    ]
-    assert topology.physical_links["a", "b"] == [PointToPoint()]
-    assert list(topology.physical_links["b", ...]) == [
-        ("a", [PointToPoint()]),
-        ("c", [PointToPoint()]),
-    ]
 
 
 def test_gml_round_trip(tmp_path) -> None:

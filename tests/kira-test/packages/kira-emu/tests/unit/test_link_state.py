@@ -1,7 +1,6 @@
 import networkx as nx
 from kira_emu.domain.segments import segment_paths, split_switches
-from kira_emu.emulation.link import KIRALink
-from kira_emu.emulation.switch import LinkBundle, SegmentLink
+from kira_emu.expected import CableConnection, Link, SegmentConnection
 from ns_emu.network import EmulatedSegment, Switch, SwitchPort, Trunk, VethCable
 from stubs import StubNamespace, StubVeth
 
@@ -31,13 +30,13 @@ def segment() -> tuple[EmulatedSegment, dict[str, StubNamespace]]:
     return emulated, namespaces
 
 
-def link_between(emulated: EmulatedSegment, x: str, y: str) -> SegmentLink:
+def link_between(emulated: EmulatedSegment, x: str, y: str) -> SegmentConnection:
     path = next(
         p
         for p in segment_paths(emulated.segment)
         if {port.node for port in p.ports} == {x, y}
     )
-    return SegmentLink(emulated, path)
+    return SegmentConnection(emulated, path)
 
 
 def test_segment_link_is_down_with_its_switch_or_port() -> None:
@@ -131,14 +130,14 @@ def test_pulled_trunk_loses_the_carrier() -> None:
 
 def test_bundle_is_down_once_all_its_links_are() -> None:
     first, second = (
-        KIRALink(
+        CableConnection(
             "a",
             "b",
             VethCable(StubVeth(StubNamespace("a"), "x", StubNamespace("b"), "y")),
         )
         for _ in range(2)
     )
-    bundle = LinkBundle([first, second])
+    bundle = Link([first, second])
 
     first.down()
     assert not bundle.is_down()

@@ -121,7 +121,7 @@ def test_kbr_delivers_to_key_owner(  # noqa: PLR0914
         pytest.skip("KIRA's routing did not converge")
 
     nodes = list(test.topology.nodes)
-    components = dict(test.topology.connected_components())
+    components = dict(test.logical.connected_components())
     by_id = {node.node_id: node for node in nodes}
     receivers = Receivers(test, tmp_path)
     try:

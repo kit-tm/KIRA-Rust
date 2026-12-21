@@ -163,9 +163,10 @@ set the MLD timers of the bridge.
 
 Two nodes may be connected more than once. They can have parallel point-to-point links
 (the file then needs `multigraph 1`), a link next to a segment, several segments, or
-several ports in one segment. The test sees one link between them in its topology,
-which fails or repairs all of them (`LinkBundle`); the single links are in
-`link.links`. The physical links (veths, switch ports and trunks) are in
+several ports in one segment. The test sees one link between them,
+`test.logical.link("k0", "k1")`, which fails or repairs all of them; the single
+connections are in `link.connections`. Their state is always derived from the
+emulated network (`kira_emu.expected`). The physical links (veths, switch ports and trunks) are in
 `test.cables`, by their GML edge: `test.cable("k0", "s0")`, `test.cables_of("k0")`.
 
 Links can fail silently as well: `link.down(silent=True)` keeps the carrier of both

@@ -14,7 +14,6 @@ import time
 from pathlib import Path
 
 import pytest
-from kira_emu.domain.segments import SegmentPath
 from kira_emu.emulation.test import KIRATest
 from ns_emu.network import capture
 from segment_checks import (
@@ -57,11 +56,8 @@ def test_segment_neighbors_on_their_interface(kirad_small_k, topos_dir, topo, su
         str(n): (neighbors(n), expected_neighbors(test, n)) for n in test.topology.nodes
     }
 
-    for x, y, link in test.topology.links:
-        paths = [
-            p for p in test.topology.physical_links[x, y] if isinstance(p, SegmentPath)
-        ]
-        if not paths:
+    for x, y, link in test.logical.links():
+        if not link.segment_connections():
             continue
         nx_, ny = test.topology.nodes[x], test.topology.nodes[y]
         with subtests.test(msg="interface", x=x, y=y):
@@ -270,7 +266,7 @@ def test_members_that_cant_hear_each_other(kirad_small_k, topos_dir, record_prop
     assert wait_until(lambda: knows_neighbors(test), 30) is not None
     k0, k1 = test.topology.nodes["k0"], test.topology.nodes["k1"]
 
-    test.topology.links["k0", "k1"].down()
+    test.logical.link("k0", "k1").down()
     detected = wait_until(lambda: knows_neighbors(test), SILENT_FAILURE_TIMEOUT)
     record_property("detection_s", detected)
     assert detected is not None, {
@@ -278,7 +274,7 @@ def test_members_that_cant_hear_each_other(kirad_small_k, topos_dir, record_prop
     }
     assert wait_until(lambda: k0.ping(k1.node_id.to_node_ip(), 1, 1, 0), 30)
 
-    test.topology.links["k0", "k1"].up()
+    test.logical.link("k0", "k1").up()
     rediscovered = wait_until(lambda: knows_neighbors(test), SILENT_REPAIR_TIMEOUT)
     record_property("rediscovery_s", rediscovered)
     assert rediscovered is not None
@@ -292,7 +288,7 @@ def test_one_way_link_isnt_a_neighborship(kirad_small_k, topos_dir, record_prope
     test = start(kirad_small_k, topos_dir / "switch-star.gml")
     assert wait_until(lambda: knows_neighbors(test), 30) is not None
     k0, k1 = test.topology.nodes["k0"], test.topology.nodes["k1"]
-    link = test.topology.links["k0", "k1"]
+    link = test.logical.link("k0", "k1")
 
     link.block(k0)  # k1 doesn't hear k0 anymore, k0 still hears k1
     assert link.is_down()

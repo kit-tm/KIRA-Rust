@@ -19,7 +19,7 @@ def test_dht_store_fetch(kirad_small_k, kira_dht, kira_topo, conn_helpers, subte
     # doesn't converge, the sweep fails
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
-    comps = dict(test.topology.connected_components())
+    comps = dict(test.logical.connected_components())
 
     for key in KEYS:
         # Choice random nodes as store/fetch targets
@@ -49,7 +49,7 @@ def test_dht_entry_types(kirad_small_k, kira_dht, kira_topo, conn_helpers, subte
     conn_helpers.checkup_timeout(test, "kira-dht", timeout=1)
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
-    comps = dict(test.topology.connected_components())
+    comps = dict(test.logical.connected_components())
 
     n_store = random.choice(node_list)
     n_store.dht.store("list", "zero", "array", 0)

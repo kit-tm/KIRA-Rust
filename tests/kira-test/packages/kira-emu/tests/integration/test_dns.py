@@ -84,7 +84,7 @@ def test_dns_resolve_node_names(  # noqa: PLR0917
     conn_helpers.checkup_timeout(test, "kira-dns", timeout=1)
     conn_helpers.converge(test)
     conn_helpers.retry_sweep(test, conn_helpers.ping_check, test_msg="ping")
-    comps = dict(test.topology.connected_components())
+    comps = dict(test.logical.connected_components())
 
     with resolver_config(nodes):
         # random pairs of nodes in the same connected component (max 30)
@@ -144,7 +144,7 @@ def test_dns_service_names(  # noqa: PLR0917
 
     # instances and clients in the largest connected component
     components: dict[int, list] = {}
-    for node, comp in test.topology.connected_components():
+    for node, comp in test.logical.connected_components():
         components.setdefault(comp, []).append(node)
     nodes = max(components.values(), key=len)
     instances = random.sample(nodes, min(len(nodes), SERVICE_INSTANCES))

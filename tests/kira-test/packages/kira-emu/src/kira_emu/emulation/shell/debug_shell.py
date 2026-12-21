@@ -18,7 +18,6 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-import networkx as nx
 from kira_common.domain import NodeID, NodeIP, PathIP
 from kira_common.domain.forwarding import (
     FwdEntry,
@@ -35,7 +34,6 @@ from term_image.image import AutoImage
 
 from kira_emu.emulation.imager import KIRAImager
 from kira_emu.emulation.kelly_gui import KellyGuiProxy, component_topology, netns_path
-from kira_emu.emulation.link import KIRALink
 from kira_emu.emulation.node import (
     DhtError,
     EntryType,
@@ -50,8 +48,8 @@ from kira_emu.emulation.shell.util import (
     init_argparser,
     with_argparser,
 )
-from kira_emu.emulation.switch import LinkBundle, SegmentLink
 from kira_emu.emulation.test import KIRATest
+from kira_emu.expected import SegmentConnection
 
 RED = "\x01\033[91m\x02"
 GREEN = "\x01\033[92m\x02"
@@ -183,7 +181,7 @@ class DebugShell[T](Cmd):
         verbose = 2 if args.verbose else 0
 
         topology = self.test.topology
-        conn = topology.component_ids()
+        conn = self.test.logical.component_ids()
         component_sizes = Counter(conn.values())
         # destinations: also the nodes on other hosts, by their configured NodeIP
         destinations = [
@@ -771,7 +769,7 @@ class DebugShell[T](Cmd):
         specific_trace = src is not None and dst is not None
         srcs = [src] if src is not None else self.test.topology.nodes
         dsts = [dst] if dst is not None else self.test.topology.nodes
-        conn = dict(self.test.topology.connected_components())
+        conn = dict(self.test.logical.connected_components())
 
         for src in srcs:
             for dst in dsts:
@@ -936,14 +934,10 @@ class DebugShell[T](Cmd):
             print(f"  links of {self._endpoint_name(x)}: {ends}")
         self._cmd_failed()
 
-    def _segment_links(self, x: T, y: T) -> list[SegmentLink]:
+    def _segment_links(self, x: T, y: T) -> list[SegmentConnection]:
         """The ways between the nodes x and y through the segments they share."""
-        link = self.test.topology.links.get(x, y)
-        if isinstance(link, SegmentLink):
-            return [link]
-        if isinstance(link, LinkBundle):
-            return [li for li in link.links if isinstance(li, SegmentLink)]
-        return []
+        link = self.test.logical.get(x, y)
+        return link.segment_connections() if link is not None else []
 
     @property
     def _block_parser(self) -> argparse.ArgumentParser:
@@ -1220,13 +1214,12 @@ class DebugShell[T](Cmd):
             ys_tid = [y_tid]
         else:
             # capture all links of x
-            ys_tid = [y_tid for y_tid, _ in self.test.topology.links[x_tid, ...]]
+            ys_tid = [y_tid for y_tid, _ in self.test.logical.links_of(x_tid)]
 
         interfaces_str = ""
         for y_tid in ys_tid:
             node_y = self.test.topology.name(y_tid)
-            link = self.test.topology.links[x_tid, y_tid]
-            assert isinstance(link, KIRALink)
+            link = self.test.logical.link(x_tid, y_tid)
             interface = link.id(node_x)
             if interface is None:
                 print(f"Can't determine interface of {node_x} to {node_y}")
@@ -1286,7 +1279,7 @@ class DebugShell[T](Cmd):
     def do_vicinity(self, args: argparse.Namespace) -> None:  # noqa: PLR0915, PLR0912
         node = args.node
         tid = self.test.topology.tid(node)
-        topo_node = self.test.topology.topology_nodes[tid]
+        topo_node = self.test.logical.vicinity(tid)
 
         # sort names like `k17` in expected order
         def _srt(name: str) -> tuple[str, int]:
@@ -1316,7 +1309,7 @@ class DebugShell[T](Cmd):
             self.current_image.set_size(height=20)
             self.current_image.draw(h_align="left", v_align="top", pad_height=1)
 
-        unknowns = topo_node.unknown_vicinity(node)
+        unknowns = topo_node.unknown_nodes(node)
         unknowns = set(unknowns)
         if len(unknowns) != 0:
             dvicinity = node.vicinity()
@@ -1337,7 +1330,7 @@ class DebugShell[T](Cmd):
             print("All vicinity nodes were discovered.")
         print()
 
-        unknown_edges = topo_node.unknown_vicinity_edges(node)
+        unknown_edges = topo_node.unknown_edges(node)
         unknown_edges = set(unknown_edges)
         if len(unknown_edges) != 0:
             print("Unknown Vicinity Edges:")
@@ -1409,7 +1402,7 @@ class DebugShell[T](Cmd):
             self._cmd_failed()
         print()
 
-        additional_vicinity = topo_node.additional_vicinity(node)
+        additional_vicinity = topo_node.additional_nodes(node)
         additional_vicinity = set(additional_vicinity)
         if len(additional_vicinity) != 0:
             self._cmd_failed()
@@ -1455,13 +1448,13 @@ class DebugShell[T](Cmd):
             # TODO: Check if all discovered neighbors of a vicinity node match
 
             tid = self.test.topology.tid(node)
-            topo_node = self.test.topology.topology_nodes[tid]
-            unknown_vicinity = topo_node.unknown_vicinity(node)
+            topo_node = self.test.logical.vicinity(tid)
+            unknown_vicinity = topo_node.unknown_nodes(node)
             unknown_vicinity = next(unknown_vicinity, None) is not None
             if unknown_vicinity:
                 fail = True
 
-            unknown_edges = topo_node.unknown_vicinity_edges(node)
+            unknown_edges = topo_node.unknown_edges(node)
             unknown_edges = next(unknown_edges, None) is not None
             if unknown_edges:
                 fail = True
@@ -1484,7 +1477,7 @@ class DebugShell[T](Cmd):
             if missing_pathsetups_rt:
                 fail = True
 
-            additional_vicinity = topo_node.additional_vicinity(node)
+            additional_vicinity = topo_node.additional_nodes(node)
             try:
                 next(additional_vicinity)
                 additional_vicinity = True
@@ -1617,12 +1610,10 @@ class DebugShell[T](Cmd):
         topology = self.test.topology
         node_ids = {tid: cfg.node_id.hex() for tid, cfg in topology.configs()}
         names = {node_ids[tid]: cfg.name for tid, cfg in topology.configs()}
-        start = topology.topology_nodes[node.node_id].tid
+        start = topology.tid_of(node.node_id)
 
         def emulated() -> dict[str, list]:
-            down = [(x, y) for x, y, link in topology.links if link.is_down()]
-            graph = nx.restricted_view(topology.topology, [], down)
-            return component_topology(graph, node_ids, start)
+            return component_topology(self.test.logical.up_graph(), node_ids, start)
 
         netns = netns_path(node.id)
         if self.kelly_gui is not None and self.kelly_gui.server_address[1] == args.port:

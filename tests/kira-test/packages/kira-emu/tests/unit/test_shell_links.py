@@ -79,7 +79,7 @@ def test_key_selects_one_of_parallel_links(test, shell, capsys):
     assert run(shell, capsys, "down k0 k1 --key 1") == ["k0 -✗-  k1 #1"]
     assert test.cable("k0", "k1", 0).is_up()
     assert not test.cable("k0", "k1", 1).is_up()
-    assert test.topology.links["k0", "k1"].is_up()
+    assert test.logical.link("k0", "k1").is_up()
 
 
 def test_one_end_means_all_its_links(test, shell, capsys):
@@ -115,13 +115,13 @@ def test_the_other_links_of_an_end_are_named(shell, capsys):
 
 def test_block_stops_the_switches_between_two_members(test, shell, capsys):
     # k3 has a port at s0 and at s1, one segment: two ways between k2 and k3
-    k2k3 = test.topology.links["k2", "k3"]
-    assert len(k2k3.links) == 2
+    k2k3 = test.logical.link("k2", "k3")
+    assert len(k2k3.connections) == 2
 
     assert run(shell, capsys, "block k2 k3") == ["k2 -✗-  k3"]
-    assert all(way.blocked() == set(way.nodes) for way in k2k3.links)
+    assert all(way.blocked() == set(way.nodes) for way in k2k3.connections)
     assert not k2k3.is_up()
-    assert test.topology.links["k1", "k2"].is_up()
+    assert test.logical.link("k1", "k2").is_up()
     assert run(shell, capsys, "links k2")[1:] == ["k2 -✗-  k3 (blocked in s0)"] * 2
 
     assert run(shell, capsys, "unblock k2 k3") == ["k2 -✔-  k3"]
@@ -130,14 +130,15 @@ def test_block_stops_the_switches_between_two_members(test, shell, capsys):
 
 
 def test_block_one_way_drops_only_the_frames_from_the_first(test, shell, capsys):
-    link = test.topology.links["k1", "k4"]
+    link = test.logical.link("k1", "k4")
+    [way] = link.segment_connections()
     k1, k4 = test.topology.nodes["k1"], test.topology.nodes["k4"]
 
     assert run(shell, capsys, "block --one-way k4 k1") == ["k4 -✗→  k1"]
     assert link.blocked() == {k4}
     # dropped where the frames of k4 leave s0 to k1
     s0 = test.ns("s0").commands
-    ports = {link.segment.ports[p].node: link.segment.ports[p] for p in link.path.ports}
+    ports = {way.segment.ports[p].node: way.segment.ports[p] for p in way.path.ports}
     element = f"{{ {ports[k1].bridge_ifname} . {ports[k4].mac} }}"
     assert ("nft", "add", "element", "bridge", "nsemu", "blocked", element) in s0
     assert run(shell, capsys, "links k1")[-1] == "k4 -✗→  k1 (blocked in s0)"
@@ -158,6 +159,6 @@ def test_switch_powers_off_and_hangs(test, shell, capsys):
     assert run(shell, capsys, "switch s1 hang") == ["switch s1: hang"]
     assert not switch.is_up()
     assert switch.powered()
-    assert not test.topology.links["k3", "k4"].is_up()
+    assert not test.logical.link("k3", "k4").is_up()
     run(shell, capsys, "switch s1 up")
     assert switch.is_up()

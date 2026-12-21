@@ -18,7 +18,7 @@ def kirad_binary(request):
 
 def _component(test: KIRATest, node) -> tuple[set[str], set[frozenset[str]]]:
     """The NodeIDs and links of the connected component of the node."""
-    components = dict(test.topology.connected_components())
+    components = dict(test.logical.connected_components())
     members = {n for n in test.topology.nodes if components[n] == components[node]}
     ids = {n.node_id.hex() for n in members}
     links = set()
@@ -84,7 +84,7 @@ def test_kelly_monitors_link_changes(kellyd, kirad_small_k, kira_topo, conn_help
     assert result["monitoring"]["relays"] > 0
 
     # a link of the monitor's component that doesn't disconnect it
-    components = dict(test.topology.connected_components())
+    components = dict(test.logical.connected_components())
     candidates = [
         (x, y)
         for x, y in test.topology.edges()
@@ -96,7 +96,7 @@ def test_kelly_monitors_link_changes(kellyd, kirad_small_k, kira_topo, conn_help
     assert link in _links(result)
 
     def wait_for(present: bool) -> bool:
-        deadline = time.time() + 15 + failure_grace([test.topology.links.get(x, y)])
+        deadline = time.time() + 15 + failure_grace([test.logical.get(x, y)])
         while time.time() < deadline:
             topology = monitor.api.kelly_topology()
             if topology is not None and (link in _links(topology)) == present:
@@ -104,7 +104,7 @@ def test_kelly_monitors_link_changes(kellyd, kirad_small_k, kira_topo, conn_help
             time.sleep(0.5)
         return False
 
-    test.topology.links.get(x, y).down()
+    test.logical.get(x, y).down()
     assert wait_for(False), f"monitor {monitor} still has the failed link {a}-{b}"
-    test.topology.links.get(x, y).up()
+    test.logical.get(x, y).up()
     assert wait_for(True), f"monitor {monitor} misses the restored link {a}-{b}"
