@@ -1,6 +1,7 @@
 import pathlib
 import shutil
 import subprocess
+import sys
 import time
 
 from ns_emu.host import Service
@@ -34,7 +35,8 @@ class FakeHost:
 
 def test_processes_are_found_by_command_then_by_binary_and_stopped():
     host = FakeHost()
-    other = subprocess.Popen(["cat"], stdin=subprocess.PIPE)
+    # not cat or the like: BusyBox runs them and sleep from the same binary
+    other = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
     host.processes.append(other)
     sleep = Sleep(host)  # pyright: ignore[reportArgumentType]
     assert sleep.pids() == []
