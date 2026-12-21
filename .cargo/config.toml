@@ -7,10 +7,9 @@ rustflags = ["--cfg", "tokio_unstable"]
 rustflags = ["-Clink-arg=-Wl,--no-rosegment", "--cfg", "tokio_unstable"]
 
 # Static musl binaries are linked by Rust's own linker with the C runtime Rust ships for
-# these targets, so they cross-compile without a C toolchain of the target (no
-# dependency compiles C code).
+# the target, so they cross-compile without a C toolchain of the target (no dependency
+# compiles C code).
+# Not for x86_64-unknown-linux-musl: it is the host of the Alpine images, and the setting
+# would also link the proc macros, for which rust-lld doesn't find the system's libc.
 [target.aarch64-unknown-linux-musl]
-linker = "rust-lld"
-
-[target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
