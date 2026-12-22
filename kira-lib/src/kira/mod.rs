@@ -239,8 +239,9 @@ where
 
             yield_now().await;
 
+            let timeout_due = r2kad.poll_timeout();
             let timeout_fut = async {
-                match r2kad.poll_timeout() {
+                match timeout_due {
                     Some(due) => time::sleep_until(due.into()).await,
                     // sleep forever in the rare case that the protocol instance does not utilize a single timer
                     None => std::future::pending().await,
@@ -251,21 +252,25 @@ where
             tokio::select! {
                 biased; // poll in order since we check timers on handling input regardlessly
 
-                Some(received) = channels::input_fan_in(rx_channels) => {
+                received = channels::input_fan_in(rx_channels) => {
+                    let Some(received) = received else {
+                        tracing::info!(target: "kira", "Fan in channel closed");
+                        return;
+                    };
+
                     cause = debug_span!(target: "kira", "process_input", ?received);
                     if let Err(e) = cause.in_scope(|| Self::process(r2kad, subscriptions, received)) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_input");
                         return;
                     }
                 }
-                _ = timeout_fut => {
+                _ = timeout_fut, if timeout_due.is_some() => {
                     cause = debug_span!(target: "kira", "process_timeout");
                     if let Err(e) = cause.in_scope(|| r2kad.handle_timeout(Instant::now())) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_timeout");
                         return;
                     }
                 }
-                // no else required because timer MUST complete
             }
         }
     }
