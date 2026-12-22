@@ -68,7 +68,7 @@ impl Dht {
         if self.overlay.is_root(&key) {
             let replicas: Vec<_> = self
                 .overlay
-                .other_replicas(&key, self.config.redundancy)
+                .other_replicas(&key, self.redundancy())
                 .into_iter()
                 .filter(|contact| !from.contains(&contact.id))
                 .map(|contact| contact.address)
@@ -79,7 +79,7 @@ impl Dht {
             }
             return;
         }
-        if !self.overlay.is_replica(&key, self.config.redundancy) {
+        if !self.overlay.is_replica(&key, self.redundancy()) {
             return;
         }
         let Some(closest) = self.overlay.closest(&key, 1).first().copied() else {

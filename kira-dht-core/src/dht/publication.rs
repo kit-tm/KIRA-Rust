@@ -85,7 +85,7 @@ impl Dht {
         // a value or a tombstone, as replica, otherwise it forwards it; a draining or
         // dislodged entry may be outdated, so it isn't used
         if let KeyRouted::Fetch(fetch) = &request
-            && self.overlay.is_replica(&key, self.config.redundancy)
+            && self.overlay.is_replica(&key, self.redundancy())
             && self.store.holds(
                 &key,
                 Option::<Selector>::from(fetch.selector.clone()).as_ref(),
@@ -158,7 +158,7 @@ impl Dht {
         );
         let holders: Vec<Origin> = self
             .overlay
-            .closest(&key, self.config.redundancy)
+            .closest(&key, self.redundancy())
             .into_iter()
             .map(|contact| Origin {
                 id: contact.id,
@@ -343,7 +343,7 @@ impl Dht {
     /// The *k* closest contacts to `key`, if this node is a replica of `key`.
     fn other_replicas(&self, key: &KeyId) -> Vec<Ipv6Addr> {
         self.overlay
-            .other_replicas(key, self.config.redundancy)
+            .other_replicas(key, self.redundancy())
             .into_iter()
             .map(|contact| contact.address)
             .collect()

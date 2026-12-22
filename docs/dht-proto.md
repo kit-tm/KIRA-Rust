@@ -349,8 +349,8 @@ Limits:
   wrongly. It stops as soon as it knows more than *k* closer contacts, and drains its entries.
 * If more than `bucket_size` nodes are on the other side of a split and few on the root's, a
   replica may still be excluded ([Section 20](#20-open-issues)).
-* `bucket_size` has to match kirad's: a larger one extends the neighborhood to nodes that kirad
-  doesn't know.
+* `bucket_size` is kirad's (K1 of [Section 7](#7-kira-interface)): a larger one would extend the
+  neighborhood to nodes that kirad doesn't know.
 
 # 6. Application Interface
 
@@ -424,8 +424,9 @@ the error of the same name.
 
 The DHT module needs from kirad:
 
-* **K1 Own node.** Its NodeID and NodeIP, and whether its fast forwarding tier supports key-based
-  routing ([Section 9](#9-routing-of-requests)), with the prefix of the KeyIPs.
+* **K1 Own node.** Its NodeID and NodeIP, whether its fast forwarding tier supports key-based
+  routing ([Section 9](#9-routing-of-requests)), with the prefix of the KeyIPs, and the bucket size
+  of its routing table ([Section 5.4](#54-replica-decision)).
 * **K2 Contact notifications.** A notification whenever a contact becomes valid, becomes invalid,
   is removed or is replaced; on connecting, one for every valid contact.
 * **K3 Delivery.** Datagrams to the NodeIP of a contact are delivered along the overlay path, by the
@@ -937,7 +938,7 @@ Parameters MAY differ between nodes.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `bucket_size` | 20 | kirad's bucket size, which it MUST match; the size of the neighborhood ([Section 5.4](#54-replica-decision)). |
+| `bucket_size` | kirad's | Bucket size of kirad's routing table, reported by kirad (K1 of [Section 7](#7-kira-interface)); the size of the neighborhood ([Section 5.4](#54-replica-decision)). Not configurable. |
 | *k* (`redundancy`) | `max(3, bucket_size / 2)` | Replicas per entry, excluding the root. |
 | `default_lifetime` | 4 h | Lifetime of a put that requests none. |
 | `max_lifetime` | 7 d | Largest lifetime the root grants. |

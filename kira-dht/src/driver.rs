@@ -256,6 +256,7 @@ mod tests {
             id: NodeId::from(1),
             address: Ipv6Addr::LOCALHOST,
             key_ip_prefix: None,
+            bucket_size: 20,
         }))
         .unwrap();
 

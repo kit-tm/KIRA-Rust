@@ -75,7 +75,10 @@ pub use config::{
     RetryPolicy,
 };
 use holding::Holding;
-use kira_r2kad::domain::NodeId;
+use kira_r2kad::domain::{
+    NodeId,
+    bucket::DEFAULT_BUCKET_SIZE,
+};
 use rand::{
     RngExt as _,
     SeedableRng as _,
@@ -478,8 +481,13 @@ impl Dht {
         let was_root = self.roots();
         let appeared = match event {
             KiraEvent::Connected(node) => {
-                tracing::info!(node_id = %node.id, "Joined the overlay");
-                self.overlay = Overlay::new(node, self.config.bucket_size);
+                self.overlay = Overlay::new(node);
+                tracing::info!(
+                    node_id = %self.overlay.local().expect("connected").id,
+                    bucket_size = self.bucket_size(),
+                    k = self.redundancy(),
+                    "Joined the overlay"
+                );
                 None
             }
             KiraEvent::Disconnected => {
@@ -491,9 +499,7 @@ impl Dht {
                 if let Some(rank) = self.changed_rank(&event) {
                     // logged beyond the observed contacts, to evaluate other neighborhoods
                     tracing::debug!(rank, "Contact change among the closest contacts");
-                    if rank
-                        < neighborhood_churn::NeighborhoodChurn::observed(self.config.bucket_size)
-                    {
+                    if rank < neighborhood_churn::NeighborhoodChurn::observed(self.bucket_size()) {
                         self.neighborhood_churn.record(self.now);
                     }
                 }
@@ -508,7 +514,22 @@ impl Dht {
 
     /// The neighborhood churn signal, from 0 to 1.
     fn neighborhood_churn_signal(&self) -> f64 {
-        self.neighborhood_churn.signal(self.now)
+        self.neighborhood_churn.signal(self.now, self.redundancy())
+    }
+
+    /// The bucket size kirad reports; its default while not connected.
+    fn bucket_size(&self) -> usize {
+        self.overlay
+            .local()
+            .map_or(DEFAULT_BUCKET_SIZE, |node| node.bucket_size.max(1))
+    }
+
+    /// The redundancy factor *k*: configured, or derived from kirad's bucket size.
+    fn redundancy(&self) -> usize {
+        self.config
+            .redundancy
+            .unwrap_or_else(|| Config::redundancy_for(self.bucket_size()))
+            .max(1)
     }
 
     /// The churn delay: [Config::max_churn_delay] scaled by the neighborhood churn signal.

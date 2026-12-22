@@ -27,6 +27,9 @@ pub struct Node {
     /// Prefix of the KeyIPs if the fast forwarding tier of this node routes them
     /// (key-based routing); [`None`] otherwise.
     pub key_ip_prefix: Option<Ipv6Prefix16>,
+    /// Bucket size of kirad's routing table: this node's `bucket_size` closest contacts
+    /// are its neighborhood (docs/dht-proto.md, Section 5.4).
+    pub bucket_size: usize,
 }
 
 impl Node {
@@ -83,18 +86,14 @@ pub struct Overlay {
     /// [`None`] while not connected to kirad.
     local: Option<Node>,
     contacts: BTreeMap<NodeId, Contact>,
-    /// How many of its closest contacts form this node's neighborhood, which it knows well.
-    neighborhood: usize,
 }
 
 impl Overlay {
-    /// The view of `local` without contacts, whose neighborhood are its `neighborhood`
-    /// closest contacts.
-    pub fn new(local: Node, neighborhood: usize) -> Self {
+    /// The view of `local` without contacts.
+    pub fn new(local: Node) -> Self {
         Self {
             local: Some(local),
             contacts: BTreeMap::new(),
-            neighborhood,
         }
     }
 
@@ -189,7 +188,7 @@ impl Overlay {
         let (Some(local), Some(closest)) = (&self.local, self.next_hop(key)) else {
             return true;
         };
-        self.closer_than(&local.id, &closest.id) < self.neighborhood
+        self.closer_than(&local.id, &closest.id) < local.bucket_size
             && self.closer_than(key, &local.id) <= k
     }
 
@@ -214,6 +213,7 @@ mod tests {
             id: NodeId::from(id),
             address: Ipv6Addr::from_bits(id),
             key_ip_prefix: None,
+            bucket_size: 3,
         }
     }
 
@@ -233,7 +233,7 @@ mod tests {
     }
 
     fn overlay(local: u128, contacts: &[u128]) -> Overlay {
-        let mut overlay = Overlay::new(node(local), 3);
+        let mut overlay = Overlay::new(node(local));
         for id in contacts {
             overlay.apply(ContactEvent::Valid(contact(*id)));
         }
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn follows_contact_events() {
-        let mut overlay = Overlay::new(node(0b1000), 3);
+        let mut overlay = Overlay::new(node(0b1000));
         assert!(overlay.contacts.is_empty());
         assert!(overlay.apply(ContactEvent::Valid(contact(1))).is_some());
         // already known
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(ids(overlay.closest(&NodeId::from(0b1000), 1)), vec![0b1100]);
         assert!(overlay.is_replica(&key, 1));
         // without contacts, this node is the root of every key
-        assert!(Overlay::new(node(0b1000), 3).is_replica(&key, 1));
+        assert!(Overlay::new(node(0b1000)).is_replica(&key, 1));
 
         // the closest contact is authoritative, the others aren't
         let key = NodeId::from(0b0000);

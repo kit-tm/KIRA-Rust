@@ -23,7 +23,10 @@ use std::{
     },
 };
 
-use kira_r2kad::domain::NodeId;
+use kira_r2kad::domain::{
+    NodeId,
+    bucket::DEFAULT_BUCKET_SIZE,
+};
 use rand::rngs::StdRng;
 
 use super::{
@@ -123,6 +126,8 @@ struct Sim {
     /// Whether nodes spawned from now on support key-based routing: datagrams to a KeyIP
     /// are delivered to the running node closest to the key.
     key_routing: bool,
+    /// The bucket size kirad reports to the nodes spawned next.
+    bucket_size: usize,
     /// The node KeyIPs are delivered to instead of the closest one, e.g. while kirad's view
     /// lags behind.
     key_owner: Option<Ipv6Addr>,
@@ -152,6 +157,7 @@ impl Sim {
             client: BTreeMap::new(),
             next_nonce: 0,
             key_routing: false,
+            bucket_size: DEFAULT_BUCKET_SIZE,
             key_owner: None,
             fault: None,
             held: Vec::new(),
@@ -178,6 +184,7 @@ impl Sim {
                 id: NodeId::from(id),
                 address: address(id),
                 key_ip_prefix,
+                bucket_size: self.bucket_size,
             }),
         );
     }
@@ -606,7 +613,7 @@ const KEY: u128 = 0;
 /// The chain 8 -> 2 -> 1 towards [KEY]: 1 is the root, 2 a replica (k = 2).
 fn chain(sim: &mut Sim, config: Config) {
     let config = Config {
-        redundancy: 2,
+        redundancy: Some(2),
         ..config
     };
     for id in [8, 2, 1] {
@@ -621,7 +628,7 @@ fn chain(sim: &mut Sim, config: Config) {
 /// k = 3
 fn config3() -> Config {
     Config {
-        redundancy: 3,
+        redundancy: Some(3),
         ..Config::default()
     }
 }
@@ -645,6 +652,7 @@ fn rejoin_128(sim: &mut Sim, config: &Config) {
             id: NodeId::from(128),
             address: address(128),
             key_ip_prefix: None,
+            bucket_size: sim.bucket_size,
         }),
     );
     sim.knows(128, &[1, 129, 130, 131]);
@@ -666,13 +674,13 @@ impl Sim {
 /// unreachable.
 fn failed_handover_from_128(sim: &mut Sim) {
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         // no re-replication rounds within the test
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     sim.spawn(1, &config);
     sim.set_down(1, true);
     rejoin_128(sim, &config);
@@ -834,6 +842,7 @@ fn entries_stored_while_disconnected_reach_the_root() {
             id: NodeId::from(9),
             address: address(9),
             key_ip_prefix: None,
+            bucket_size: sim.bucket_size,
         }),
     );
     // 1 is the root of KEY and appears first
@@ -851,7 +860,7 @@ fn simulations_repeat_exactly() {
     fn run() -> (Vec<(Ipv6Addr, usize)>, Vec<api::LocalEntry>) {
         let mut sim = Sim::new();
         let config = Config {
-            redundancy: 3,
+            redundancy: Some(3),
             restore_interval: Duration::from_secs(60),
             ..Config::default()
         };
@@ -1298,7 +1307,7 @@ fn large_seedings_are_sent_in_chunks() {
 fn large_digests_are_pulled_in_rounds() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(60),
         ..Config::default()
     };
@@ -1377,7 +1386,7 @@ fn seeding_reaches_a_contact_whose_dht_starts_late() {
     let mut sim = Sim::new();
     // no re-replication within the test
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
@@ -1408,11 +1417,11 @@ fn churn_doesnt_delay_replication() {
     let mut sim = Sim::new();
     // 4 observed contacts; no re-replication within the test
     let config = Config {
-        redundancy: 3,
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
+    sim.bucket_size = 1;
     sim.mesh(&[2, 3, 4, 5], &config);
 
     // the contact 3 of the root 2 flaps 5 times: 10 changes saturate the signal
@@ -1436,11 +1445,11 @@ fn churn_delays_seeding() {
     let mut sim = Sim::new();
     // 4 observed contacts; no re-replication within the test
     let config = Config {
-        redundancy: 3,
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
+    sim.bucket_size = 1;
     sim.mesh(&[2, 3, 4, 5], &config);
     sim.put(5, KEY, EntryType::Single, None, b"v").unwrap();
 
@@ -1467,7 +1476,7 @@ fn seeding_backs_off() {
     let mut sim = Sim::new();
     // no re-replication within the test
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
@@ -1512,7 +1521,7 @@ fn seeding_backs_off() {
 fn seeding_reaches_a_contact_up_late() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
@@ -1539,7 +1548,7 @@ fn seeding_reaches_a_contact_up_late() {
 fn root_seeding_a_closer_contact_stays_replica() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(60),
         ..Config::default()
     };
@@ -1682,6 +1691,7 @@ fn received_elements_are_forwarded_at_once() {
             id: NodeId::from(8),
             address: address(8),
             key_ip_prefix: None,
+            bucket_size: sim.bucket_size,
         }),
     );
 
@@ -1703,7 +1713,7 @@ fn re_replication_repairs_a_replica() {
     let mut sim = Sim::new();
     // well below the lifetime of the entry
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(60),
         ..Config::default()
     };
@@ -1728,7 +1738,7 @@ fn re_replication_repairs_a_replica() {
 fn acknowledged_syncs_suppress_re_replication_once_acknowledged() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
@@ -1768,13 +1778,13 @@ fn acknowledged_syncs_suppress_re_replication_once_acknowledged() {
 fn received_entries_of_no_replica_drain_to_the_root() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     // 1 is the root of KEY; 16 knows it, but 17, 18 and 19 are its closest contacts
     for id in [1, 16, 17, 18, 19, 32] {
         sim.spawn(id, &config);
@@ -1790,6 +1800,7 @@ fn received_entries_of_no_replica_drain_to_the_root() {
             id: NodeId::from(32),
             address: address(32),
             key_ip_prefix: None,
+            bucket_size: sim.bucket_size,
         }),
     );
     // 32 seeds the entry at 16, which it takes for the new root; 16 drains it on
@@ -1817,13 +1828,13 @@ fn received_entries_of_no_replica_drain_to_the_root() {
 fn draining_entries_are_kept_until_confirmed() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(20),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     // the DHT module of 1 isn't running: no handover is acknowledged
     rejoin_128(&mut sim, &config);
     assert_eq!(sim.dump(128)[0].role, api::Role::Draining);
@@ -1901,12 +1912,12 @@ fn draining_entries_return_to_root() {
 fn only_the_latest_handover_confirms() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     sim.spawn(1, &config);
     sim.set_down(1, true);
     rejoin_128(&mut sim, &config);
@@ -1934,12 +1945,12 @@ fn only_the_latest_handover_confirms() {
 fn handover_of_a_former_root_carries_the_values() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     sim.mesh(&[129, 130, 131], &config);
     sim.spawn(128, &config);
     sim.knows(128, &[129, 130, 131]);
@@ -1969,13 +1980,13 @@ fn handover_of_a_former_root_carries_the_values() {
 fn dislodged_entries_drain_back_to_replica() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     // 16 holds KEY as replica while it only knows 1, the root
     for id in [1, 16] {
         sim.spawn(id, &config);
@@ -2012,13 +2023,13 @@ fn dislodged_entries_drain_back_to_replica() {
 fn dislodged_entries_drain_again_on_newer_values() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(3600),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     sim.spawn(1, &config);
     rejoin_128(&mut sim, &config);
     sim.advance(Duration::from_secs(10));
@@ -2050,13 +2061,13 @@ fn dislodged_entries_drain_again_on_newer_values() {
 fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         restore_interval: Duration::from_secs(3600),
         collect_interval: Duration::from_secs(60),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     sim.spawn(1, &config);
     rejoin_128(&mut sim, &config);
     sim.wait_for(|sim| sim.holds(1, KEY));
@@ -2082,11 +2093,11 @@ fn dislodged_entries_are_deleted_once_the_closest_node_holds_them() {
 fn dislodged_entries_answer_no_fetches() {
     let mut sim = Sim::new();
     let config = Config {
-        redundancy: 3,
-        // the root is beyond the neighborhood of the draining node
-        bucket_size: 1,
+        redundancy: Some(3),
         ..Config::default()
     };
+    // the root is beyond the neighborhood of the draining node
+    sim.bucket_size = 1;
     sim.mesh(&[1, 2, 3, 129, 130, 131], &config);
     sim.put(3, KEY, EntryType::Single, None, b"net").unwrap();
 
@@ -2101,6 +2112,7 @@ fn dislodged_entries_answer_no_fetches() {
             id: NodeId::from(128),
             address: address(128),
             key_ip_prefix: None,
+            bucket_size: sim.bucket_size,
         }),
     );
     // the replicas 1, 2 and 3 reject its sync: the entry has another owner

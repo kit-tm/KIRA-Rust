@@ -64,14 +64,9 @@ struct Args {
     #[arg(long, env = "KIRA_DHT_SECRET_FILE")]
     secret_file: Option<PathBuf>,
 
-    /// Bucket size of kirad, which it has to match: a node decides by its this many closest
-    /// contacts whether it is a replica.
-    #[arg(long, env = "KIRA_DHT_BUCKET_SIZE", default_value_t = Config::default().bucket_size)]
-    bucket_size: usize,
-
     /// Redundancy factor k: number of replicas storing an entry, excluding the root.
     ///
-    /// Defaults to half the bucket size, at least 3.
+    /// Defaults to half the bucket size of kirad's routing table, at least 3.
     #[arg(long, env = "KIRA_DHT_REDUNDANCY")]
     redundancy: Option<usize>,
 
@@ -117,11 +112,7 @@ struct Args {
 impl Args {
     fn config(&self) -> Config {
         Config {
-            bucket_size: self.bucket_size.max(1),
-            redundancy: self
-                .redundancy
-                .unwrap_or_else(|| Config::redundancy_for(self.bucket_size))
-                .max(1),
+            redundancy: self.redundancy,
             default_lifetime: Duration::from_secs(self.default_lifetime),
             max_lifetime: Duration::from_secs(self.max_lifetime),
             keepalive_interval: Duration::from_secs(self.keepalive_interval),
@@ -198,11 +189,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(
-        port = args.port,
-        k = config.redundancy,
-        "Talking to other DHT modules"
-    );
+    tracing::info!(port = args.port, "Talking to other DHT modules");
 
     let (calls, receiver) = driver::channel();
     let (kira_events, kira) = mpsc::unbounded_channel();
@@ -237,7 +224,7 @@ async fn follow_kirad(address: &str, core: mpsc::UnboundedSender<KiraEvent>) {
             Ok((node, mut monitor)) => {
                 tracing::info!(node_id = %node.id, address = %node.address, "Connected to kirad");
                 delay = MIN_RECONNECT_DELAY;
-                let _ = core.send(KiraEvent::Connected(self::node(node)));
+                let _ = core.send(KiraEvent::Connected(node));
                 match watch_overlay(&mut monitor, &core).await {
                     Ok(()) => tracing::warn!(address, "Connection to kirad closed"),
                     Err(e) => tracing::warn!(address, error = %e, "Lost kirad"),
@@ -254,9 +241,11 @@ async fn follow_kirad(address: &str, core: mpsc::UnboundedSender<KiraEvent>) {
 }
 
 /// Connects to kirad: this node and a client for monitoring the contacts.
-async fn connect_kirad(address: &str) -> Result<(kira::NodeInfo, KiraClient), kira::ClientError> {
-    let node = KiraClient::connect(address)?.node_info().await?;
-    Ok((node, KiraClient::connect(address)?))
+async fn connect_kirad(address: &str) -> Result<(dht::Node, KiraClient), kira::ClientError> {
+    let mut client = KiraClient::connect(address)?;
+    let info = client.node_info().await?;
+    let bucket_size = client.routing_table().await?.bucket_size;
+    Ok((node(info, bucket_size), KiraClient::connect(address)?))
 }
 
 /// Passes the contact events to the DHT core until the connection to kirad ends.
@@ -273,12 +262,13 @@ async fn watch_overlay(
 }
 
 /// This node in the types of the DHT core, with the KeyIP prefix if its forwarding tier
-/// routes KeyIPs.
-fn node(node: kira::NodeInfo) -> dht::Node {
+/// routes KeyIPs, and the bucket size of kirad's routing table.
+fn node(node: kira::NodeInfo, bucket_size: usize) -> dht::Node {
     dht::Node {
         id: node.id,
         address: node.address,
         key_ip_prefix: node.key_routing.then_some(node.key_ip_prefix),
+        bucket_size,
     }
 }
 

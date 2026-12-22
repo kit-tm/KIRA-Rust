@@ -482,9 +482,9 @@ fn replicas(sim: &Sim, key: u128) -> Vec<u128> {
         .find(|(_, dht)| dht.overlay.is_root(&key))
         .expect("a root");
     let mut holders = vec![id_of(root)];
-    for contact in dht.overlay.other_replicas(&key, dht.config.redundancy) {
+    for contact in dht.overlay.other_replicas(&key, dht.redundancy()) {
         let replica = &sim.nodes[&contact.address];
-        if replica.overlay.is_replica(&key, replica.config.redundancy) {
+        if replica.overlay.is_replica(&key, replica.redundancy()) {
             holders.push(id_of(&contact.address));
         }
     }
@@ -1041,7 +1041,7 @@ fn churn_run(seed: u64, loss: f64) {
                 join(&mut sim, id, &config);
                 alive.insert(id);
             }
-            2 if crashes < config.redundancy - 1 => {
+            2 if crashes < config.redundancy.expect("set") - 1 => {
                 heal(&mut sim);
                 sim.advance(config.restore_interval * 2);
                 model.check_safety(&sim, all());
