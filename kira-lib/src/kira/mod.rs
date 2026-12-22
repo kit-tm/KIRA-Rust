@@ -239,27 +239,15 @@ where
 
             yield_now().await;
 
-            // handle the rare case that the protocol instance does not utilize a single timer
-            let Some(timer_due) = r2kad.poll_timeout() else {
-                log::warn!(target: "kira", "R²/KAD has no timeout");
-                log::trace!(target: "kira", "Waiting for new input events");
-
-                // only process Input events then
-                let Some(received) = channels::input_fan_in(rx_channels).await else {
-                    log::info!(target: "kira", "Fan in channel closed and no timers left");
-                    return;
-                };
-                cause = debug_span!(target: "kira", "process_input", ?received);
-                if let Err(e) = cause.in_scope(|| Self::process(r2kad, subscriptions, received)) {
-                    log::error!(target: "kira", "Error on handle_input: {e}");
-                    return;
+            let timeout_fut = async {
+                match r2kad.poll_timeout() {
+                    Some(due) => time::sleep_until(due.into()).await,
+                    // sleep forever in the rare case that the protocol instance does not utilize a single timer
+                    None => std::future::pending().await,
                 }
-
-                continue;
             };
 
-            //time::sleep(Duration::from_secs(2)).await;
-            log::trace!(target: "kira", "Waiting for new input events or timeout ({timer_due:?})");
+            log::trace!(target: "kira", "Waiting for new input events or timeout");
             tokio::select! {
                 biased; // poll in order since we check timers on handling input regardlessly
 
@@ -270,7 +258,7 @@ where
                         return;
                     }
                 }
-                _ = time::sleep_until(timer_due.into()) => {
+                _ = timeout_fut => {
                     cause = debug_span!(target: "kira", "process_timeout");
                     if let Err(e) = cause.in_scope(|| r2kad.handle_timeout(Instant::now())) {
                         tracing::error!(target: "kira", error=%e, "Error on handle_timeout");
