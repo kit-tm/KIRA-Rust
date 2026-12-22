@@ -25,7 +25,7 @@ impl Dht {
 
         let now = self.now;
         let interval = self.config.restore_interval;
-        let k = self.config.redundancy;
+        let k = self.redundancy();
         let syncs: Vec<(KeyId, Vec<Ipv6Addr>)> = {
             let (store, overlay) = (&self.store, &self.overlay);
             store

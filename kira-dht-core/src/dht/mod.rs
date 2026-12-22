@@ -25,7 +25,7 @@
 //!
 //! | Task | Kind | Entry point |
 //! |---|---|---|
-//! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root` |
+//! | Answer or forward `Publish` / `Fetch` | reactive | `route`, `publish_at_root`; `defer` while the root lacks an Array's base |
 //! | Replication | reactive | `replicate`; received by `replicated` |
 //! | Merge, pull, acknowledge | reactive | `synced`, `pulled`, `pull_done` |
 //! | Seeding | delayed | `seed`, `Scheduled::Seed` |
@@ -52,7 +52,9 @@
 //! * `Pull`: merging the pulled units, pulling again while values arrive, and
 //!   acknowledging the Sync that asked for them;
 //! * `Sync`: the next Sync of a seeding or handover once acknowledged, another attempt
-//!   on a timeout, and the confirmation of a handover at the end.
+//!   on a timeout, and the confirmation of a handover at the end;
+//! * `BasePull`: merging an Array the root pulled from a replica, and accepting the
+//!   deferred publications once it holds their base or all pulls are done.
 
 use std::{
     collections::{
@@ -73,7 +75,10 @@ pub use config::{
     RetryPolicy,
 };
 use holding::Holding;
-use kira_r2kad::domain::NodeId;
+use kira_r2kad::domain::{
+    NodeId,
+    bucket::DEFAULT_BUCKET_SIZE,
+};
 use rand::{
     RngExt as _,
     SeedableRng as _,
@@ -190,6 +195,13 @@ enum Purpose {
     },
     /// An attempt of an acknowledged sync.
     Sync(AckedSync),
+    /// Pulling `key` from `from`, one of the replicas, for the publications deferred while
+    /// this node, the root, lacks the base of an element ([publication::Deferral]).
+    BasePull {
+        from: Origin,
+        key: KeyId,
+        generation: u64,
+    },
 }
 
 /// A reactive direct message held back before its first send: a jittered delay plus the
@@ -268,6 +280,10 @@ pub struct Dht {
     holding: BTreeMap<KeyId, Holding>,
     /// Handover Syncs sent so far, numbering them.
     handovers: u64,
+    /// Publications this node, the root, accepts once it pulled the base they change.
+    deferred: BTreeMap<KeyId, publication::Deferral>,
+    /// Deferrals so far, numbering them.
+    deferrals: u64,
 }
 
 /// A request routed by key, hop by hop: answered by the root or, for a Fetch, by the
@@ -326,6 +342,9 @@ enum Routed {
     Answer(rpc::Response),
     /// Forwarded to the next hop.
     Forward(Ipv6Addr, KeyRouted),
+    /// A Publish this node, the root, accepts once it holds the base of the element it
+    /// changes ([Dht::defer]).
+    Defer(PublishReq),
 }
 
 impl Dht {
@@ -352,6 +371,8 @@ impl Dht {
             scheduled: Vec::new(),
             holding: BTreeMap::new(),
             handovers: 0,
+            deferred: BTreeMap::new(),
+            deferrals: 0,
             config,
             secret,
             rng,
@@ -460,8 +481,13 @@ impl Dht {
         let was_root = self.roots();
         let appeared = match event {
             KiraEvent::Connected(node) => {
-                tracing::info!(node_id = %node.id, "Joined the overlay");
                 self.overlay = Overlay::new(node);
+                tracing::info!(
+                    node_id = %self.overlay.local().expect("connected").id,
+                    bucket_size = self.bucket_size(),
+                    k = self.redundancy(),
+                    "Joined the overlay"
+                );
                 None
             }
             KiraEvent::Disconnected => {
@@ -473,9 +499,7 @@ impl Dht {
                 if let Some(rank) = self.changed_rank(&event) {
                     // logged beyond the observed contacts, to evaluate other neighborhoods
                     tracing::debug!(rank, "Contact change among the closest contacts");
-                    if rank
-                        < neighborhood_churn::NeighborhoodChurn::observed(self.config.bucket_size)
-                    {
+                    if rank < neighborhood_churn::NeighborhoodChurn::observed(self.bucket_size()) {
                         self.neighborhood_churn.record(self.now);
                     }
                 }
@@ -490,7 +514,22 @@ impl Dht {
 
     /// The neighborhood churn signal, from 0 to 1.
     fn neighborhood_churn_signal(&self) -> f64 {
-        self.neighborhood_churn.signal(self.now)
+        self.neighborhood_churn.signal(self.now, self.redundancy())
+    }
+
+    /// The bucket size kirad reports; its default while not connected.
+    fn bucket_size(&self) -> usize {
+        self.overlay
+            .local()
+            .map_or(DEFAULT_BUCKET_SIZE, |node| node.bucket_size.max(1))
+    }
+
+    /// The redundancy factor *k*: configured, or derived from kirad's bucket size.
+    fn redundancy(&self) -> usize {
+        self.config
+            .redundancy
+            .unwrap_or_else(|| Config::redundancy_for(self.bucket_size()))
+            .max(1)
     }
 
     /// The churn delay: [Config::max_churn_delay] scaled by the neighborhood churn signal.
@@ -608,6 +647,7 @@ impl Dht {
                     tracing::debug!(to = %next_hop, error = %e, "Forwarding failed");
                 }
             }
+            Routed::Defer(request) => self.defer(request, Some(nonce)),
         }
     }
 
@@ -629,6 +669,11 @@ impl Dht {
                 acknowledge,
             } => self.pull_done(from, key, needed, acknowledge, result),
             Purpose::Sync(sync) => self.sync_attempt_done(sync, result),
+            Purpose::BasePull {
+                from,
+                key,
+                generation,
+            } => self.base_pulled(from, key, generation, result),
         }
     }
 

@@ -31,9 +31,6 @@ const NEGLIGIBLE: f64 = 0.01;
 #[derive(Debug, Clone)]
 pub struct NeighborhoodChurn {
     time_constant: Duration,
-    /// The level at which the signal reaches 1: twice the redundancy, at least
-    /// [MIN_SATURATION].
-    saturation: f64,
     /// The decayed number of changes as of `updated`.
     level: f64,
     updated: Instant,
@@ -42,17 +39,13 @@ pub struct NeighborhoodChurn {
 impl NeighborhoodChurn {
     /// No churn yet.
     pub fn new(config: &Config, now: Instant) -> Self {
-        let saturation = (2 * config.redundancy).max(MIN_SATURATION) as f64;
         tracing::debug!(
             time_constant = ?config.neighborhood_churn_time_constant,
-            saturation,
-            observed = Self::observed(config.bucket_size),
             max_delay = ?config.max_churn_delay,
             "Neighborhood churn signal"
         );
         Self {
             time_constant: config.neighborhood_churn_time_constant,
-            saturation,
             level: 0.0,
             updated: now,
         }
@@ -67,16 +60,13 @@ impl NeighborhoodChurn {
     pub fn record(&mut self, now: Instant) {
         self.level = self.level_at(now) + 1.0;
         self.updated = now;
-        tracing::debug!(
-            level = self.level,
-            signal = self.signal(now),
-            "Counted a neighborhood change"
-        );
+        tracing::debug!(level = self.level, "Counted a neighborhood change");
     }
 
-    /// The neighborhood churn signal, from 0 (no churn) to 1.
-    pub fn signal(&self, now: Instant) -> f64 {
-        (self.level_at(now) / self.saturation).min(1.0)
+    /// The neighborhood churn signal for the redundancy `k`, from 0 (no churn) to 1.
+    pub fn signal(&self, now: Instant, k: usize) -> f64 {
+        let saturation = (2 * k).max(MIN_SATURATION) as f64;
+        (self.level_at(now) / saturation).min(1.0)
     }
 
     /// The level decayed until `now`.
@@ -96,11 +86,11 @@ mod tests {
     use super::*;
 
     const TAU: Duration = Duration::from_secs(2);
+    /// Saturates at the minimum of 10 changes.
+    const K: usize = 3;
 
-    /// k = 3: saturates at the minimum of 10 changes.
     fn churn(now: Instant) -> NeighborhoodChurn {
         let config = Config {
-            redundancy: 3,
             neighborhood_churn_time_constant: TAU,
             ..Config::default()
         };
@@ -111,11 +101,11 @@ mod tests {
     fn rises_with_each_change() {
         let start = Instant::now();
         let mut churn = churn(start);
-        assert_eq!(churn.signal(start), 0.0);
+        assert_eq!(churn.signal(start, K), 0.0);
         churn.record(start);
-        assert!((churn.signal(start) - 1.0 / 10.0).abs() < 1e-12);
+        assert!((churn.signal(start, K) - 1.0 / 10.0).abs() < 1e-12);
         churn.record(start);
-        assert!((churn.signal(start) - 2.0 / 10.0).abs() < 1e-12);
+        assert!((churn.signal(start, K) - 2.0 / 10.0).abs() < 1e-12);
     }
 
     #[test]
@@ -124,21 +114,21 @@ mod tests {
         let mut churn = churn(start);
         churn.record(start);
         // reading in steps or at once gives the same value
-        let stepped = churn.signal(start + TAU);
+        let stepped = churn.signal(start + TAU, K);
         assert!(
             (stepped - (-1.0f64).exp() / 10.0).abs() < 1e-12,
             "{stepped}"
         );
         churn.record(start + TAU);
         let level = (-1.0f64).exp() + 1.0;
-        let later = churn.signal(start + TAU * 3);
+        let later = churn.signal(start + TAU * 3, K);
         assert!(
             (later - level * (-2.0f64).exp() / 10.0).abs() < 1e-12,
             "{later}"
         );
         // almost nothing is left 4 time constants after the last change, none soon after
-        assert!(churn.signal(start + TAU * 5) < 0.02 * level / 10.0 + 1e-12);
-        assert_eq!(churn.signal(start + TAU * 7), 0.0);
+        assert!(churn.signal(start + TAU * 5, K) < 0.02 * level / 10.0 + 1e-12);
+        assert_eq!(churn.signal(start + TAU * 7, K), 0.0);
     }
 
     #[test]
@@ -148,20 +138,12 @@ mod tests {
         for _ in 0..10 {
             churn.record(start);
         }
-        assert_eq!(churn.signal(start), 1.0);
+        assert_eq!(churn.signal(start, K), 1.0);
 
-        let config = Config {
-            redundancy: 10,
-            ..Config::default()
-        };
-        let mut wide = NeighborhoodChurn::new(&config, start);
-        for _ in 0..10 {
-            wide.record(start);
-        }
-        assert!((wide.signal(start) - 0.5).abs() < 1e-12);
+        assert!((churn.signal(start, 10) - 0.5).abs() < 1e-12);
         for _ in 0..100 {
             churn.record(start);
         }
-        assert_eq!(churn.signal(start), 1.0);
+        assert_eq!(churn.signal(start, K), 1.0);
     }
 }

@@ -139,6 +139,7 @@ impl<P> Transport<P> {
                 policy,
                 attempt: 0,
                 deadline: now,
+                sent: now,
                 purpose,
             },
             now,
@@ -159,6 +160,7 @@ impl<P> Transport<P> {
             return Err((pending.purpose, e));
         }
         pending.deadline = now + pending.policy.wait(pending.attempt, &mut self.rng);
+        pending.sent = now;
         self.pending.insert(nonce, pending);
         Ok(())
     }
@@ -207,6 +209,9 @@ impl<P> Transport<P> {
             // Datagrams may get lost on the way, and a new contact may be valid before its
             // DHT module or its path is up, e.g. right after it (re)started.
             pending.attempt += 1;
+            pending
+                .request
+                .age(now.saturating_duration_since(pending.sent));
             if let Err(failure) = self.dispatch(pending, now) {
                 failed.push(failure);
             }
@@ -235,6 +240,8 @@ struct Pending<P> {
     attempt: u32,
     /// When the current attempt times out.
     deadline: Instant,
+    /// When the current attempt was sent.
+    sent: Instant,
     purpose: P,
 }
 
@@ -390,6 +397,38 @@ mod tests {
         assert_eq!(nonces.len(), 4);
         assert_eq!(pending(&transport), 0);
         assert_eq!(transport.poll_timeout(), None);
+    }
+
+    /// A repeated Sync carries the lifetimes remaining when it is repeated: one that
+    /// carried those of the first attempt would extend them by the waits.
+    #[test]
+    fn repeated_syncs_carry_the_remaining_lifetimes() {
+        let start = Instant::now();
+        let unit = |remaining| crate::rpc::WireUnit {
+            digest: crate::rpc::WireDigest {
+                key: crate::rpc::WireOption(None),
+                revision: 1,
+                exists: true,
+                remaining,
+                token: crate::token::Token([0; 32]),
+            },
+            value: crate::rpc::WireUnitValue::Bytes(crate::rpc::Bytes(vec![1])),
+        };
+        let mut transport = Transport::new(1);
+        let body = sync(vec![unit(crate::rpc::Millis(10_000))]);
+        transport
+            .request(B, body, RetryPolicy::DEFAULT, "sync", start)
+            .unwrap();
+        sent(&mut transport);
+
+        let now = transport.poll_timeout().expect("waiting");
+        transport.handle_timeout(now);
+        let [(_, message)] = sent(&mut transport).try_into().unwrap();
+        let remaining = Duration::from_secs(10).saturating_sub(now - start);
+        assert_eq!(
+            message.body,
+            Body::Request(sync(vec![unit(remaining.into())]))
+        );
     }
 
     #[test]

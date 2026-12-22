@@ -205,7 +205,7 @@ impl Dht {
     ///   received: ROOT or REPLICA → DRAINING.
     pub(super) fn reestablish(&mut self, was_root: &BTreeSet<KeyId>) {
         let (store, overlay, now) = (&self.store, &self.overlay, self.now);
-        let k = self.config.redundancy;
+        let k = self.redundancy();
         self.holding.retain(|key, _| {
             store.get(key, now).is_some() && !overlay.is_root(key) && !overlay.is_replica(key, k)
         });
@@ -222,7 +222,7 @@ impl Dht {
 
     /// Whether this node is neither root nor replica of `key`; never without kirad.
     fn is_no_replica(&self, key: &KeyId) -> bool {
-        !self.overlay.is_root(key) && !self.overlay.is_replica(key, self.config.redundancy)
+        !self.overlay.is_root(key) && !self.overlay.is_replica(key, self.redundancy())
     }
 
     /// H1: every entry this node is neither root nor replica of drains or was confirmed.
@@ -238,7 +238,7 @@ impl Dht {
             _ if self.overlay.is_root(key) => Role::Root,
             Some(Holding::Draining(_)) => Role::Draining,
             Some(Holding::Dislodged(_)) => Role::Dislodged,
-            None if self.overlay.is_replica(key, self.config.redundancy) => Role::Replica,
+            None if self.overlay.is_replica(key, self.redundancy()) => Role::Replica,
             // H1 is established after every event
             None => Role::Draining,
         }

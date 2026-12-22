@@ -98,9 +98,13 @@ Root
 : The root of a key, from a node's view: the node itself if no valid contact is closer to the key.
 
 Replica
-: A node is a replica of a key if the closest node to the key it knows is the node itself or one of
-  its *k* closest contacts. The root is a replica. *k* is the redundancy factor
+: A node is a replica of a key if it is the root, or if the closest node to the key it knows is in
+  its neighborhood and at most *k* of its valid contacts are closer to the key than itself
+  ([Section 5.4](#54-replica-decision)). *k* is the redundancy factor
   ([Section 18](#18-parameters)).
+
+Neighborhood
+: The `bucket_size` closest contacts of a node to its own NodeID.
 
 Authoritative sender
 : From a receiver's view, the sender of a message is authoritative for a key if neither the receiver
@@ -249,7 +253,7 @@ other nodes confirmed:
 | State | Derived or stored | Condition |
 |---|---|---|
 | ROOT | derived | No valid contact is closer to the key. |
-| REPLICA | derived | Not ROOT; the closest contact to the key is among the node's *k* closest contacts. |
+| REPLICA | derived | Not ROOT; the closest contact to the key is in the node's neighborhood, and at most *k* contacts are closer to the key than the node ([Section 5.4](#54-replica-decision)). |
 | DRAINING | stored, with its target | Neither ROOT nor REPLICA; the handover is not confirmed yet. |
 | DISLODGED | stored | Neither ROOT nor REPLICA; the closest contact confirmed that it holds the entry. |
 
@@ -295,6 +299,58 @@ Without a connection to kirad, the view is empty: the node is root of every key 
 operations, and takes part in no replication.
 
 The view also yields the **churn level** ([Section 12.6](#126-churn-delay)).
+
+## 5.4 Replica Decision
+
+No message tells a node that it is a replica: it decides on its own overlay view. The decision has
+to agree with the root, which replicates to its *k* closest contacts to the key
+([Section 11](#11-replication-by-the-root)): a node that receives an entry without considering
+itself a replica hands it over and deletes it ([Section 13](#13-draining-and-handover)), so a wrong
+decision costs a copy. A node is a replica of a key if it is the root, or if both hold:
+
+1. **Neighborhood:** the closest contact to the key is among its `bucket_size` closest contacts:
+   `closest(key, 1) ∈ closest(own NodeID, bucket_size)`.
+2. **Rank:** at most *k* of its valid contacts are closer to the key than itself.
+
+Neither condition suffices alone, as each makes up for what the other can't tell.
+
+**Why the rank.** It is the root's own criterion, seen from the other side: exactly the *k* closest
+nodes to the key besides the root have at most *k* nodes closer to it, the root included. The
+neighborhood doesn't tell this: that the root is close to a node doesn't mean that the node is among
+the closest ones to the key. Without the rank, nodes near the key that no root replicates to would
+keep entries as well, and answer `Fetch`es from copies that nothing but re-replication updates.
+
+**Why the neighborhood.** The rank counts the contacts a node *knows*, so it is reliable only where
+the node knows all nodes, or at least more than *k* closer ones. kirad splits only the bucket that
+covers a node's own NodeID. All nodes of a distant part of the ID space share one bucket. A full one
+suffices to tell, but it holds fewer than `bucket_size` contacts while the node hasn't discovered them. A distant node
+that knows at most *k* nodes there would count itself among the closest ones, however many there
+are: the less it knows, the more often it would claim to be a replica, and keep and serve entries
+instead of handing them over. Close to its own NodeID, buckets split and kirad knows the nodes well.
+So a node only counts there and is no replica of any other key.
+
+**Why `bucket_size` contacts.** The neighborhood has to be larger than *k*. Distances are symmetric,
+but being among the closest contacts isn't: with *k* = 10, let 6 nodes including the root share the
+key's side of a split of the ID space, and 15 nodes be on the other side. The root replicates to 5
+of those 15, each of which has 14 contacts closer to itself than the root. A neighborhood of *k*
+contacts excludes the root there, and only 6 of the 11 copies remain. It must not be much larger
+than what a node knows well either, as then the rank misleads again: `bucket_size` is what the
+bucket of the node's own NodeID holds.
+
+In simulated networks of 20 to 2000 nodes with random NodeIDs, `bucket_size` 20 and *k* = 10, the
+nodes keep 11 copies of almost every entry; the neighborhood alone, with *k* contacts, keeps 9.4 on
+average and for some entries only the root's. If a node knows its 20 closest nodes but only 3 nodes
+per distant bucket, the rank alone makes up to about 160 distant nodes per key claim to be replicas, both
+conditions together none.
+
+Limits:
+
+* A node that doesn't know its neighborhood yet, e.g. at start-up, may consider itself a replica
+  wrongly. It stops as soon as it knows more than *k* closer contacts, and drains its entries.
+* If more than `bucket_size` nodes are on the other side of a split and few on the root's, a
+  replica may still be excluded ([Section 20](#20-open-issues)).
+* `bucket_size` is kirad's (K1 of [Section 7](#7-kira-interface)): a larger one would extend the
+  neighborhood to nodes that kirad doesn't know.
 
 # 6. Application Interface
 
@@ -368,8 +424,9 @@ the error of the same name.
 
 The DHT module needs from kirad:
 
-* **K1 Own node.** Its NodeID and NodeIP, and whether its fast forwarding tier supports key-based
-  routing ([Section 9](#9-routing-of-requests)), with the prefix of the KeyIPs.
+* **K1 Own node.** Its NodeID and NodeIP, whether its fast forwarding tier supports key-based
+  routing ([Section 9](#9-routing-of-requests)), with the prefix of the KeyIPs, and the bucket size
+  of its routing table ([Section 5.4](#54-replica-decision)).
 * **K2 Contact notifications.** A notification whenever a contact becomes valid, becomes invalid,
   is removed or is replaced; on connecting, one for every valid contact.
 * **K3 Delivery.** Datagrams to the NodeIP of a contact are delivered along the overlay path, by the
@@ -460,7 +517,8 @@ A `Publish` is only answered by the root.
 
 **Retries.** A request without a response is sent again under a new nonce right away, waiting twice
 as long as the attempt before: attempt *i* (from 0) waits `first_wait × 2^i`, jittered by ±50 %,
-and the request fails after `retries` retries. Requests are retried by one of two policies, as they
+and the request fails after `retries` retries. A repeated `Sync` carries the lifetimes remaining when
+it is repeated: those of the first attempt would extend them by the waits (G2). Requests are retried by one of two policies, as they
 travel differently:
 
 * **Key-routed** (`key_routed_retry`): `Publish` and `Fetch` of the origin, refreshes included. They
@@ -497,17 +555,31 @@ granted lifetime; a refresh fails with `NotFound`.
   element removes the element and keeps the unit; the unit becomes a tombstone when its last element
   is removed. A delete of an element of an Array that doesn't exist fails with `NotFound`.
 * A **refresh** sets the deadline from the granted lifetime and touches nothing else, also of a
-  tombstone.
+  tombstone. A refresh that selects an element of an Array fails with `NotFound` if the Array
+  lacks the element: the data owner writes it again ([Section 10.4](#104-keep-alive)).
 
 The root grants `min(requested, max_lifetime)`.
 An accepted write or delete is replicated ([Section 11](#11-replication-by-the-root)).
+
+**Missing base.** A write or delete of an Array element changes the whole Array from the revision
+before. The root accepts the revisions of one owner one after another
+([Section 10.2](#102-revisions)), so a root that holds an older revision of the owner's Array than the
+one before, or none while the revision is above 1, missed revisions: e.g. a new root that wasn't
+seeded yet, or a replica that became root after missing a `Replicate`. Applying the element would
+create the root's revision without the elements it missed, which its replicas then take as
+authoritative. So the root MUST defer the `Publish` instead: it pulls the entry from its *k* closest
+contacts to the key, each `Pull` retried 3 times, and applies the `Publish` once it holds the revision
+before, or once all pulls are done: then the base is gone, e.g. expired, and the element starts the
+Array anew. A repeated `Publish` of the origin replaces the deferred one, and later publications of
+the key wait behind it.
 
 ## 10.2 Revisions
 
 The data owner keeps the last revision of each key it owns. An update carries the last revision plus
 one; a refresh carries the last revision. If it doesn't know the revision, e.g. after a restart, it
 MUST learn it with a `Fetch` (Stat) first. If the root answers `Outdated`, the data owner MAY retry
-once with the stored revision plus one.
+once with the stored revision plus one, a refresh with the stored revision: the data owner missed
+the response to an update the root accepted, as the root checks the token first.
 
 Revisions never wrap: a data owner whose last revision is `u64::MAX` answers an update with
 `Conflict` without sending it, and recovers by letting the entry expire.
@@ -521,7 +593,9 @@ own ([Section 14](#14-merging)).
 ## 10.4 Keep Alive
 
 For a kept-alive element, value or tombstone, the data owner sends a refresh every
-`keepalive_interval` (jittered), and never later than half the granted lifetime. If the root answers
+`keepalive_interval` (jittered), and never later than half the granted lifetime. The refresh of a
+kept-alive Array element selects the element, so that the root tells whether it lost it; that of a
+deleted Array element refreshes the whole Array. If the root answers
 `NotFound`, the data owner writes the value, or deletes the element, again. If the root answers `Conflict` or `PermissionDenied`, it stops refreshing (G3).
 Other failures are retried after the longest wait of the key-routed policy, jittered by ±50 %.
 
@@ -545,7 +619,14 @@ The root answers the origin and replicates at once, also while its contacts chur
 
 A receiver applies a `Replicate` from an authoritative sender as is, including token and lifetime;
 otherwise, e.g. while the overlay views differ, it merges it like a `Sync` with values
-([Section 14](#14-merging)): a non-root never extends a lifetime.
+([Section 14](#14-merging)): a non-root never extends a lifetime. Two exceptions:
+
+* A `Replicate` of an older revision than the receiver holds of the same owner arrived late, after
+  a newer one, and is ignored.
+* A `Replicate` of an Array element is the change from the revision before. The receiver applies it
+  only to that revision of the owner's Array; on another one it would hold the root's revision with
+  other elements, which no digest reveals, as the revisions are equal. Lacking the revision before,
+  it pulls the Array from the root instead ([Section 12.1](#121-the-sync-exchange)).
 
 Replication counts as a sync of the entry: it suppresses re-replication ([Section 12.4](#124-re-replication)).
 
@@ -570,6 +651,10 @@ A `Sync` carries units either as a **digest** (metadata without values) or **wit
    the sender retries. A `Pulled` without any of the needed units, or `NotFound`, is a failed pull.
 4. A receiver that obtained values of an acknowledged `Sync`, with values or by pulling, forwards
    them ([Section 12.3](#123-forwarding)).
+5. A receiver of a one-way `Sync` from a sender that isn't authoritative, carrying units of the same
+   owner in older revisions than the receiver holds, sends a one-way digest `Sync` of its units back:
+   the sender pulls them. This repairs holders that no replication reaches, e.g. a replica by its
+   own view that isn't among the root's *k* closest contacts ([Section 5.4](#54-replica-decision)).
 
 A receiver that already holds every unit in that revision pulls nothing and forwards nothing,
 which ends every chain of syncs.
@@ -766,6 +851,7 @@ Delayed reactive tasks wait for a timer, but are triggered by an event.
 | Task | Kind | Trigger | Runs at | Section |
 |---|---|---|---|---|
 | Answer or forward `Publish` / `Fetch` | reactive | message | every hop | [9](#9-routing-of-requests), [10.1](#101-acceptance-at-the-root) |
+| Pull the base of a deferred `Publish` | reactive | element of an Array without the revision before | root | [10.1](#101-acceptance-at-the-root) |
 | Replication | reactive | accepted publication | root | [11](#11-replication-by-the-root) |
 | Merge, pull, acknowledge | reactive | `Replicate`, `Sync`, `Pulled` | any holder | [12.1](#121-the-sync-exchange), [14](#14-merging) |
 | Seeding | reactive, delayed by churn | contact appears | root | [12.2](#122-seeding) |
@@ -852,7 +938,7 @@ Parameters MAY differ between nodes.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `bucket_size` | 20 | kirad's bucket size. |
+| `bucket_size` | kirad's | Bucket size of kirad's routing table, reported by kirad (K1 of [Section 7](#7-kira-interface)); the size of the neighborhood ([Section 5.4](#54-replica-decision)). Not configurable. |
 | *k* (`redundancy`) | `max(3, bucket_size / 2)` | Replicas per entry, excluding the root. |
 | `default_lifetime` | 4 h | Lifetime of a put that requests none. |
 | `max_lifetime` | 7 d | Largest lifetime the root grants. |
@@ -883,6 +969,10 @@ acknowledgements. A `Stat` never reveals the token, only whether the requester o
   distance to the root.
 * Publish and subscribe to keys.
 * Key-based routing of `Fetch` by KeyIP: it skips the per-hop lookup and the caching above.
+* A root can still have replicas that don't consider themselves such: if few nodes are on its side
+  of a split of the ID space and more than `bucket_size` on the other, the root is beyond the
+  neighborhood of its replicas there ([Section 5.4](#54-replica-decision)). A larger neighborhood
+  avoids that, but only if nodes know it well.
 
 # Appendix A. Correspondence to the Requirements Draft
 

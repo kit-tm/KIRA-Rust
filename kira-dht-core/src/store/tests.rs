@@ -488,7 +488,7 @@ fn authoritative_replicate_ignores_token_and_revision() {
     let mut write = owner.write(Target::Single, 1, b"new");
     write.lifetime = HOUR;
     assert_eq!(
-        replica.replicate(&write, Sender::Authoritative, now),
+        replica.replicate(&write, Sender::Authoritative, now).taken,
         Some(Units::All)
     );
     let entry = replica.fetch(&KEY, None, None, now).unwrap();
@@ -517,8 +517,33 @@ fn authoritative_replicate_ignores_token_and_revision() {
     let refresh = owner.request(Target::Single, 2, PublishMode::Refresh);
     assert_eq!(
         replica.replicate(&refresh, Sender::Authoritative, later),
-        None
+        MergeOutcome::default()
     );
+}
+
+#[test]
+fn late_replicates_are_ignored() {
+    let owner = Owner::new();
+    let now = Instant::now();
+    let mut replica = Store::new(100);
+    for (target, older) in [
+        (Target::Single, owner.write(Target::Single, 1, b"old")),
+        (pair("a"), owner.write(pair("a"), 1, b"old")),
+        (
+            pair("a"),
+            owner.request(Target::AllPairs, 1, PublishMode::Delete),
+        ),
+    ] {
+        let newer = owner.write(target, 2, b"new");
+        replica.replicate(&newer, Sender::Authoritative, now);
+        assert_eq!(
+            replica.replicate(&older, Sender::Authoritative, now),
+            MergeOutcome::default()
+        );
+        let entry = replica.fetch(&KEY, None, None, now).unwrap();
+        assert_eq!(entry.elements[0].value, b"new");
+        replica.remove(&KEY);
+    }
 }
 
 #[test]
@@ -533,23 +558,114 @@ fn authoritative_replicate_of_elements() {
     // a missing tombstone is created with the root's remaining lifetime
     let mut delete = alice.request(pair("a"), 3, PublishMode::Delete);
     delete.lifetime = Duration::from_secs(50);
-    assert!(replicate(delete).is_some());
-    assert!(replicate(alice.write(pair("b"), 4, b"1")).is_some());
-    assert!(replicate(bob.write(pair("c"), 1, b"2")).is_some());
-    assert!(replicate(alice.request(Target::AllPairs, 5, PublishMode::Delete)).is_some());
+    assert!(replicate(delete).taken.is_some());
+    assert!(replicate(alice.write(pair("b"), 4, b"1")).taken.is_some());
+    assert!(replicate(bob.write(pair("c"), 1, b"2")).taken.is_some());
+    assert!(
+        replicate(alice.request(Target::AllPairs, 5, PublishMode::Delete))
+            .taken
+            .is_some()
+    );
 
-    // another type replaces the entry; arrays need the rest from syncs
-    assert!(replicate(alice.write(Target::Index(2), 6, b"x")).is_some());
-    assert!(replicate(alice.request(Target::Index(7), 7, PublishMode::Delete)).is_some());
-    assert!(replicate(alice.write(Target::Index(3), 8, &[0; 100])).is_none());
-
-    let stat = replica
-        .stat(&KEY, None, None, &alice.token.fingerprint(), now)
-        .unwrap();
-    assert_eq!(stat.entry_type, EntryType::Array);
+    // an element of an Array needs the rest of the root's Array
+    let needed = MergeOutcome {
+        needed: Some(Units::All),
+        ..MergeOutcome::default()
+    };
+    assert_eq!(replicate(alice.write(Target::Index(2), 6, b"x")), needed);
     assert_eq!(
-        values(replica.fetch(&KEY, None, None, now).unwrap()),
-        vec![(index(2), b"x".to_vec())]
+        replica.fetch(&KEY, None, None, now).unwrap().entry_type,
+        EntryType::Dictionary
+    );
+}
+
+/// An element of an authoritative Replicate is the change from the preceding revision
+/// of the Array: it is taken on that revision only. Otherwise the replica would hold the
+/// root's revision without the elements it missed.
+#[test]
+fn elements_are_replicated_on_the_preceding_revision() {
+    let alice = Owner::new();
+    let bob = Owner::new();
+    let now = Instant::now();
+    let later = now + Duration::from_secs(10);
+    let mut replica = Store::new(100);
+    let replicate = |replica: &mut Store, request: Publication, now| {
+        let outcome = replica.replicate(&request, Sender::Authoritative, now);
+        let held = replica.fetch(&KEY, None, None, now).ok().map(values);
+        (outcome, held)
+    };
+    let taken = MergeOutcome {
+        taken: Some(Units::All),
+        ..MergeOutcome::default()
+    };
+    let needed = MergeOutcome {
+        needed: Some(Units::All),
+        ..MergeOutcome::default()
+    };
+    let elements = |elements: &[(u32, &[u8])]| {
+        Some(
+            elements
+                .iter()
+                .map(|(i, value)| (index(*i), value.to_vec()))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    // without the Array, only the first revision is complete
+    assert_eq!(
+        replicate(&mut replica, alice.write(Target::Index(1), 2, b"b"), now),
+        (needed.clone(), None)
+    );
+    assert_eq!(
+        replicate(&mut replica, alice.write(Target::Index(0), 1, b"a"), now),
+        (taken.clone(), elements(&[(0, b"a")]))
+    );
+    assert_eq!(
+        replicate(&mut replica, alice.write(Target::Index(1), 2, b"b"), now),
+        (taken.clone(), elements(&[(0, b"a"), (1, b"b")]))
+    );
+    // a missed revision
+    assert_eq!(
+        replicate(&mut replica, alice.write(Target::Index(3), 4, b"d"), now),
+        (needed.clone(), elements(&[(0, b"a"), (1, b"b")]))
+    );
+    // a late or repeated Replicate changes no element
+    assert_eq!(
+        replicate(&mut replica, alice.write(Target::Index(0), 1, b"a"), now),
+        (MergeOutcome::default(), elements(&[(0, b"a"), (1, b"b")]))
+    );
+    let mut repeated = alice.write(Target::Index(1), 2, b"b");
+    repeated.lifetime = HOUR;
+    assert_eq!(
+        replicate(&mut replica, repeated, later),
+        (MergeOutcome::default(), elements(&[(0, b"a"), (1, b"b")]))
+    );
+    assert_eq!(
+        replica.fetch(&KEY, None, None, later).unwrap().elements[0].lifetime,
+        HOUR
+    );
+    // deletions follow the same rule
+    assert_eq!(
+        replicate(
+            &mut replica,
+            alice.request(Target::Index(0), 3, PublishMode::Delete),
+            later
+        ),
+        (taken.clone(), elements(&[(1, b"b")]))
+    );
+    // an element over the size limit isn't taken
+    assert_eq!(
+        replicate(
+            &mut replica,
+            alice.write(Target::Index(3), 4, &[0; 100]),
+            later
+        ),
+        (MergeOutcome::default(), elements(&[(1, b"b")]))
+    );
+    // another owner's Array lacks everything
+    assert_eq!(
+        replicate(&mut replica, bob.write(Target::Index(5), 4, b"x"), later),
+        (needed, elements(&[(1, b"b")]))
     );
 }
 
@@ -672,10 +788,13 @@ fn merge_by_revision() {
         vec![(None, b"b".to_vec())]
     );
 
-    // an older revision is ignored
+    // an older revision is ignored, and its sender told
     assert_eq!(
         replica.merge(KEY, full, Sender::Peer, now),
-        MergeOutcome::default()
+        MergeOutcome {
+            outdated: Some(Units::All),
+            ..MergeOutcome::default()
+        }
     );
     assert_eq!(
         values(replica.fetch(&KEY, None, None, now).unwrap()),
@@ -775,7 +894,7 @@ fn replicates_of_peers_are_merged() {
     let mut replica = Store::new(100);
     let write = owner.write(Target::Single, 1, b"a");
     assert_eq!(
-        replica.replicate(&write, Sender::Peer, now),
+        replica.replicate(&write, Sender::Peer, now).taken,
         Some(Units::All)
     );
 
@@ -784,13 +903,19 @@ fn replicates_of_peers_are_merged() {
         lifetime: HOUR,
         ..owner.write(Target::Single, 1, b"a")
     };
-    assert_eq!(replica.replicate(&repeated, Sender::Peer, now), None);
+    assert_eq!(
+        replica.replicate(&repeated, Sender::Peer, now),
+        MergeOutcome::default()
+    );
     let lifetime = replica.fetch(&KEY, None, None, now).unwrap().elements[0].lifetime;
     assert_eq!(lifetime, Duration::from_secs(100));
 
     // an element of an Array is only part of its unit
     let element = owner.write(Target::Index(0), 2, b"x");
-    assert_eq!(replica.replicate(&element, Sender::Peer, now), None);
+    assert_eq!(
+        replica.replicate(&element, Sender::Peer, now),
+        MergeOutcome::default()
+    );
 }
 
 #[test]

@@ -26,7 +26,7 @@ impl Dht {
     /// closer, it is the new root and is seeded alike: this node keeps the entry as long as
     /// it is a replica, so re-replication repairs a failed seeding.
     pub(super) fn seed(&mut self, contact: &Contact, was_root: &BTreeSet<KeyId>) {
-        let k = self.config.redundancy;
+        let k = self.redundancy();
         // the contact is already among the contacts; this node doesn't count
         let keys: Vec<KeyId> = was_root
             .iter()

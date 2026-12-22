@@ -5,8 +5,6 @@
 
 use std::time::Duration;
 
-use kira_r2kad::domain::bucket::DEFAULT_BUCKET_SIZE;
-
 pub use crate::transport::RetryPolicy;
 
 /// Delay of forwarding received elements and of the first handover, jittered, fixed by the
@@ -17,12 +15,10 @@ pub(super) const FORWARD_DELAY: Duration = Duration::from_secs(3);
 /// Configuration of the DHT module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Bucket size of kirad.
-    pub bucket_size: usize,
     /// Redundancy factor *k*: the number of replicas, excluding the root.
     ///
-    /// Defaults to [Config::redundancy_for] the bucket size.
-    pub redundancy: usize,
+    /// [`None`]: [Config::redundancy_for] the bucket size kirad reports.
+    pub redundancy: Option<usize>,
     /// Lifetime of entries whose put doesn't request one.
     pub default_lifetime: Duration,
     /// Maximum lifetime the root grants.
@@ -63,8 +59,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            bucket_size: DEFAULT_BUCKET_SIZE,
-            redundancy: Self::redundancy_for(DEFAULT_BUCKET_SIZE),
+            redundancy: None,
             default_lifetime: Duration::from_secs(4 * 60 * 60),
             // no limit configured by the operator
             max_lifetime: Duration::from_secs(7 * 24 * 60 * 60),
@@ -90,6 +85,5 @@ mod tests {
         assert_eq!(Config::redundancy_for(20), 10);
         assert_eq!(Config::redundancy_for(40), 20);
         assert_eq!(Config::redundancy_for(3), 3);
-        assert_eq!(Config::default().redundancy, 10);
     }
 }
